@@ -2,16 +2,12 @@ name: TB710FU macOS 27 Data seed and userdata root image
 on:
   workflow_dispatch:
     inputs:
-      unique_chip_id:
-        description: Device-specific platform seed as hex (from /sys/devices/soc0/serial_number)
-        required: true
-        default: "0x30c18713"
       data_gib:
         description: Data volume logical size in GiB (empty derives the largest the unixnu partition holds)
         required: false
         default: ""
       data_user:
-        description: Local administrator NAME:PASSWORD for the seed (empty = no account)
+        description: Local administrator NAME:PASSWORD for the seed (empty = no account). Run inputs are public on this fork; leave empty
         required: false
         default: ""
       auto_login:
@@ -39,6 +35,11 @@ on:
         type: boolean
         required: false
         default: false
+      runner:
+        description: Hosted macOS 26 image; intel when arm64 capacity is short
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26
       include_iris_firmware:
         description: Stage the verified Lenovo Iris VPU firmware in the boot-shims addon
         type: boolean
@@ -129,7 +130,7 @@ jobs:
           retention-days: 7
   seed:
     if: ${{ inputs.build_data_seed }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -169,7 +170,7 @@ jobs:
           test -x "$(command -v ipsw)"
       - name: Build the writable Data seed
         env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.TB710FU_UNIQUE_CHIP_ID }}
           DATA_GIB: ${{ inputs.data_gib }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -185,7 +186,7 @@ jobs:
             EXTRA_ARGS+=(--auto-login)
           fi
           python3 tools/ci_userdata.py seed \
-            --data-gib "${DATA_GIB:-120}" \
+            --data-gib "${DATA_GIB:-0}" \
             --data-user "${{ inputs.data_user }}" \
             "${EXTRA_ARGS[@]}" \
             --volume-uuid "A7B710F0-8650-4D27-9A01-26C5035F0001" \
@@ -193,18 +194,43 @@ jobs:
       - name: Collect seed evidence
         if: always()
         run: python3 tools/ci_userdata.py collect || true
+      # This fork is public: anyone signed in to GitHub can download its artifacts.
+      # The device serial (TB710FU_UNIQUE_CHIP_ID) shapes the seed and the reports,
+      # and the root image is IPSW-derived, so only ciphertext leaves the runner.
+      # Decrypt with: openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 -pass file:artifact.key
+      - name: Encrypt private outputs
+        if: always()
+        env:
+          KEY: ${{ secrets.TB710FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$KEY"
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          "$OPENSSL" version
+          enc() { "$OPENSSL" enc -aes-256-ctr -pbkdf2 -iter 200000 -salt -pass env:KEY "$@"; }
+          mkdir -p .work/private
+          WORK=$(cat .work/resolved-work.txt 2>/dev/null || true)
+          ROOT_IMG="$WORK/userdata/userdata-root.img"
+          if [ "${UPLOAD_ROOT_IMAGE:-false}" = "true" ] && [ -n "$WORK" ] && [ -f "$ROOT_IMG" ]; then
+            ( cd "$(dirname "$ROOT_IMG")" && shasum -a 256 userdata-root.img ) > .work/private/userdata-root.img.sha256
+            stat -f %z "$ROOT_IMG" > .work/private/userdata-root.img.bytes
+            enc -in "$ROOT_IMG" -out .work/private/userdata-root.img.enc
+          fi
+          tar -C .work/artifacts -cf - . | enc -out .work/private/outputs.tar.enc
+          ls -l .work/private
       - name: Upload Data seed
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tb710fu-data-seed-${{ github.run_id }}
-          path: .work/artifacts/
+          path: .work/private/
           if-no-files-found: error
+          compression-level: 0
           retention-days: 14
 
   userdata:
     if: ${{ inputs.build_root_image }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -246,13 +272,13 @@ jobs:
           test -x "$(command -v ipsw)"
       - name: Dry-run the userdata build (IPSW identity, members, capacity)
         env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.TB710FU_UNIQUE_CHIP_ID }}
         run: |
           set -euo pipefail
           python3 tools/ci_userdata.py dry-run
       - name: Build the userdata root image
         env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.TB710FU_UNIQUE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -268,16 +294,40 @@ jobs:
           # only when explicitly asked for. The seed and the reports always go up:
           # they are the output this workflow exists to produce.
           WORK=$(cat .work/resolved-work.txt 2>/dev/null || true)
-          if [ "${UPLOAD_ROOT_IMAGE:-false}" = "true" ] && [ -n "$WORK" ] \
-             && [ -f "$WORK/userdata/userdata-root.img" ]; then
-            cp "$WORK/userdata/userdata-root.img" .work/artifacts/userdata-root.img
+          # The image itself is encrypted straight from the work tree in the next step.
+          test -n "$WORK" || true
+      # This fork is public: anyone signed in to GitHub can download its artifacts.
+      # The device serial (TB710FU_UNIQUE_CHIP_ID) shapes the seed and the reports,
+      # and the root image is IPSW-derived, so only ciphertext leaves the runner.
+      # Decrypt with: openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 -pass file:artifact.key
+      - name: Encrypt private outputs
+        if: always()
+        env:
+          UPLOAD_ROOT_IMAGE: ${{ inputs.upload_root_image }}
+          KEY: ${{ secrets.TB710FU_ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$KEY"
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          "$OPENSSL" version
+          enc() { "$OPENSSL" enc -aes-256-ctr -pbkdf2 -iter 200000 -salt -pass env:KEY "$@"; }
+          mkdir -p .work/private
+          WORK=$(cat .work/resolved-work.txt 2>/dev/null || true)
+          ROOT_IMG="$WORK/userdata/userdata-root.img"
+          if [ "${UPLOAD_ROOT_IMAGE:-false}" = "true" ] && [ -n "$WORK" ] && [ -f "$ROOT_IMG" ]; then
+            ( cd "$(dirname "$ROOT_IMG")" && shasum -a 256 userdata-root.img ) > .work/private/userdata-root.img.sha256
+            stat -f %z "$ROOT_IMG" > .work/private/userdata-root.img.bytes
+            enc -in "$ROOT_IMG" -out .work/private/userdata-root.img.enc
           fi
+          tar -C .work/artifacts -cf - . | enc -out .work/private/outputs.tar.enc
+          ls -l .work/private
       - name: Upload private userdata evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tb710fu-macos-userdata-${{ github.run_id }}
-          path: .work/artifacts/
+          path: .work/private/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 3
 
