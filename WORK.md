@@ -100,6 +100,28 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
     - `tools/locked/write_slot_b.sh`: `*_b`만 쓰고 다시 읽어 대조한다. 슬롯 속성은 바꾸지 않는다.
   - 쓰기 전 검증은 `tools/locked/verify_install.py`로 한다. rollback 하한을 덤프에서 계산하고, RESULT OK, 5/5 로드, ABL 속성을 모두 확인해야 한다.
   - 사용자가 슬롯을 바꿀 때 boot_b 속성은 0x3F로 한다. 지금은 0x00 그대로다.
+  - **12-23 결과 (사용자가 18:30에 중단, 이어서 12-24에 설치):**
+    - 산출물:
+      - 루트 이미지: run 51288437431 (Intel). 평문 17466130432 B, sha `221d18c7…`.
+      - Data 시드: run 51289222678 (Intel).
+      - prelink: run 51283725321.
+    - 첫 스트림 쓰기는 **스트림 해시 불일치로 실패**했다. 원인은 병렬 다운로드 창을 채울 때 `zip()`이 범위 하나를 버린 것이다. 수정했다(`islice`).
+    - 두 번째 쓰기는 사용자 요청으로 중단했다.
+      - `unixnu` 앞부분은 지금 **불완전하다**. 내일 다시 쓴다.
+      - 안드로이드 쪽은 건드리지 않았다.
+    - 이제 루트 이미지는 PC에 내려받아 쓴다.
+      - `tools/locked/fetch_root.py`는 이어받기가 되고, 다 받으면 복호화 해시를 검증해서 `VERIFIED`를 남긴다.
+      - 받는 곳은 `../tb710fu-macos-private/root-51288437431/`(16.3 GiB)이다.
+      - `stream_root.py --from-dir`가 이 파일을 쓴다. 스트림 해시와 기기 readback을 대조한다.
+    - 첫 payload 빌드는 실패했다. 프레임워크가 커맨드라인을 1000 B로 제한하는데, 이 보드 인자는 1019 B다.
+      - `tools/tb710fu_bootargs.py`의 `BOOT_ARGS_LIMIT` 1020에 맞추도록 워크플로에서 패치했다. DarwinBoot 버퍼는 1024 B다.
+      - payload는 `.github/payload-request.json`을 push하면 arm64·Intel 매트릭스로 돈다. `workflow_dispatch`는 기본 브랜치에 파일이 있어야 해서 쓸 수 없다.
+    - payload가 나오면 `../tb710fu-macos-private/tools/after_payload.sh`가 `tools/locked/prep_slot_b.sh`를 자동으로 돌린다.
+      - 하는 일: 복호화, vendor_boot 조립, testkey 서명, `verify_install.py` 통과 확인.
+      - 결과는 `slot-b-<run>/PREP-PASS`에 남는다.
+    - **내일 설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
+      - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
+      - 재부팅과 슬롯 속성 변경은 없다.
 - [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)
 - [ ] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기
 - [ ] 슬롯 서명·검증·쓰기, 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)

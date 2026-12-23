@@ -53,16 +53,35 @@ def blob_url(run_id):
     raise SystemExit("artifact download did not redirect")
 
 
+import threading
+_URL = {"run": None, "url": None, "lock": threading.Lock()}
+
+
+def refresh_url(stale):
+    with _URL["lock"]:
+        if _URL["run"] and _URL["url"] == stale:
+            _URL["url"] = blob_url(_URL["run"])[0]
+            print("  refreshed the signed artifact URL", file=sys.stderr)
+
+
 def get_range(url, start, end):
-    for attempt in range(6):
+    for attempt in range(8):
+        url = _URL["url"] or url
         try:
             req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
             with urllib.request.urlopen(req, timeout=120) as r:
                 if r.status != 206:
                     raise SystemExit(f"no range support (HTTP {r.status})")
-                return r.read()
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            if attempt == 5:
+                data = r.read()
+            if len(data) != end - start + 1:
+                raise ConnectionError(f"short range read {len(data)}")
+            return data
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt < 7:
+                refresh_url(url); continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            if attempt == 7:
                 raise
             print(f"  retry range {start}: {e}", file=sys.stderr)
             time.sleep(3 * (attempt + 1))
@@ -130,9 +149,14 @@ def main():
     ap.add_argument("--adb", required=True)
     ap.add_argument("--openssl", required=True)
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--parallel", type=int, default=32)
+    ap.add_argument("--from-dir", help="write from a fetch_root.py download (VERIFIED) instead of GitHub")
     a = ap.parse_args()
+    if a.from_dir:
+        return from_dir(a)
 
     url, total = blob_url(a.run_id)
+    _URL.update(run=a.run_id, url=url)
     entries = zip_entries(url, total)
     for need in (ENTRY, "userdata-root.img.sha256", "userdata-root.img.bytes"):
         if need not in entries:
@@ -174,18 +198,70 @@ def main():
         sink.stdin.close()
 
     t = threading.Thread(target=pump_out); t.start()
-    pos, end, t0 = start, start + e["csize"], time.time()
-    while pos < end:
-        stop = min(end, pos + (64 << 20)) - 1
-        dec.stdin.write(get_range(url, pos, stop)); pos = stop + 1
-        done = pos - start
-        print(f"\r  {done / 2**30:6.2f} / {e['csize'] / 2**30:.2f} GiB  {done / 2**20 / (time.time() - t0):5.1f} MiB/s",
-              end="", file=sys.stderr, flush=True)
+    # The link is the bottleneck (one connection ~2 MiB/s): fetch 16 MiB ranges on
+    # PARALLEL connections, a window ahead, and feed them to OpenSSL in order.
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    end, t0, step = start + e["csize"], time.time(), 16 << 20
+    ranges = iter([(p, min(end, p + step) - 1) for p in range(start, end, step)])
+    done = 0
+    with ThreadPoolExecutor(a.parallel) as ex:
+        from itertools import islice   # zip(ranges, ...) would swallow one range
+        window = deque(ex.submit(get_range, url, *r) for r in islice(ranges, a.parallel * 2))
+        while window:
+            data = window.popleft().result()
+            nxt = next(ranges, None)
+            if nxt:
+                window.append(ex.submit(get_range, url, *nxt))
+            dec.stdin.write(data); done += len(data)
+            print(f"{time.strftime('%H:%M:%S')} {done / 2**30:6.2f} / {e['csize'] / 2**30:.2f} GiB  "
+                  f"{done / 2**20 / (time.time() - t0):5.1f} MiB/s", file=sys.stderr, flush=True)
     dec.stdin.close(); t.join(); dec.wait(); rc = sink.wait()
     print(file=sys.stderr)
     got = h.hexdigest()
     print(json.dumps({"written": written[0], "stream_sha256": got, "dd_exit": rc, "openssl_exit": dec.returncode}))
     if rc or dec.returncode or written[0] != want_bytes or got != want_sha:
+        raise SystemExit("stream verification FAILED")
+    dev = adb(a.adb, f"head -c {want_bytes} {TARGET} | sha256sum", timeout=3600).stdout.split()[0]
+    print("device readback sha256:", dev)
+    if dev != want_sha:
+        raise SystemExit("device readback FAILED")
+    print("ROOT IMAGE WRITTEN AND VERIFIED")
+
+
+def from_dir(a):
+    from pathlib import Path
+    d = Path(a.from_dir)
+    want_sha = (d / "userdata-root.img.sha256").read_text().split()[0]
+    want_bytes = int((d / "userdata-root.img.bytes").read_text())
+    if not (d / "VERIFIED").is_file() or (d / "VERIFIED").read_text().strip() != want_sha:
+        raise SystemExit("download not verified; run fetch_root.py first")
+    enc = d / ENTRY
+    part = int(adb(a.adb, f"blockdev --getsize64 {TARGET}").stdout.strip())
+    link = adb(a.adb, f"readlink -f {TARGET}").stdout.strip()
+    print(json.dumps({"source": str(enc), "plaintext_bytes": want_bytes, "plaintext_sha256": want_sha,
+                      "target": link, "target_bytes": part}, indent=1))
+    if enc.stat().st_size != want_bytes + 16 or want_bytes > part or not link.startswith("/dev/block/sd"):
+        raise SystemExit("size or target check failed")
+    if not a.write:
+        print("check only (pass --write)"); return
+    dec = subprocess.Popen([a.openssl, "enc", "-d", "-aes-256-ctr", "-pbkdf2", "-iter", "200000",
+                            "-pass", f"file:{a.key}", "-in", str(enc)], stdout=subprocess.PIPE)
+    sink = subprocess.Popen([a.adb, "exec-in", f"su -c 'dd of={TARGET} bs=4194304 2>/dev/null'"],
+                            stdin=subprocess.PIPE)
+    h, n, t0 = hashlib.sha256(), 0, time.time()
+    while True:
+        b = dec.stdout.read(CHUNK)
+        if not b:
+            break
+        h.update(b); sink.stdin.write(b); n += len(b)
+        if n % (1 << 30) < CHUNK:
+            print(f"{time.strftime('%H:%M:%S')} {n / 2**30:6.2f} GiB {n / 2**20 / (time.time() - t0):6.1f} MiB/s",
+                  file=sys.stderr, flush=True)
+    sink.stdin.close(); rc = sink.wait(); dec.wait()
+    got = h.hexdigest()
+    print(json.dumps({"written": n, "stream_sha256": got, "dd_exit": rc, "openssl_exit": dec.returncode}))
+    if rc or dec.returncode or n != want_bytes or got != want_sha:
         raise SystemExit("stream verification FAILED")
     dev = adb(a.adb, f"head -c {want_bytes} {TARGET} | sha256sum", timeout=3600).stdout.split()[0]
     print("device readback sha256:", dev)
