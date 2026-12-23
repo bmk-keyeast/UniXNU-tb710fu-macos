@@ -131,6 +131,11 @@ jobs:
           cp "$(dirname "$IMG")/payload.json" .work/payload/framework-payload.json
           python3 tools/ci_payload.py "$IMG" .work/payload/payload.img --framework .work/UniXNU/scripts
           python3 tools/check_payload_fat.py .work/payload/payload.img
+          # The ADT the generator built from dts/tb710fu.dts must pass the board's own gates.
+          MTOOLS_SKIP_CHECK=1 mcopy -n -i .work/payload/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.adt .work/payload/kernel.macho.adt
+          python3 tools/verify/verify_adt.py --adt .work/payload/kernel.macho.adt --require-model Mac17,11
+          python3 tools/check_adt_identity.py --adt .work/payload/kernel.macho.adt
+          rm -f .work/payload/kernel.macho.adt
           ls -l .work/payload
       - name: Encrypt the payload
         if: always()
