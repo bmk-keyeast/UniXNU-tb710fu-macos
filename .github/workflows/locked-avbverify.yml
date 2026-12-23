@@ -1,0 +1,53 @@
+# Real AOSP libavb avb_slot_verify (locked, testkey-only) as a Windows exe, for checking slot-b
+# images offline against the device's own dumps. Built from public sources only; no device data here.
+name: locked avbverify (Windows)
+on:
+  push:
+    branches: [locked-bl]
+    paths: [tools/locked/avbverify.c, .github/workflows/locked-avbverify.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AVB_TAG: android-15.0.0_r1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: mingw-w64
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends gcc-mingw-w64-x86-64
+      - name: AOSP libavb
+        run: |
+          mkdir -p avb/libavb
+          curl -fsSL "https://android.googlesource.com/platform/external/avb/+archive/refs/tags/$AVB_TAG/libavb.tar.gz" | tar -xz -C avb/libavb
+          ls avb/libavb | head -50
+      - name: Build avbverify.exe
+        run: |
+          # Windows: binary open, no pread
+          cat > win.h <<'EOF'
+          #include <fcntl.h>
+          #include <io.h>
+          #undef O_RDONLY
+          #define O_RDONLY (_O_RDONLY | _O_BINARY)
+          static inline long long win_pread(int fd, void *b, unsigned n, long long off) {
+            if (_lseeki64(fd, off, SEEK_SET) < 0) return -1;
+            return _read(fd, b, n);
+          }
+          #define pread win_pread
+          EOF
+          srcs=$(ls avb/libavb/*.c | grep -v -E 'avb_sysdeps_posix' )
+          x86_64-w64-mingw32-gcc -O2 -static -DAVB_COMPILATION -Iavb -Iavb/libavb -include win.h \
+            -o avbverify.exe tools/locked/avbverify.c $srcs avb/libavb/avb_sysdeps_posix.c
+          gcc -O2 -DAVB_COMPILATION -Iavb -Iavb/libavb -o avbverify tools/locked/avbverify.c avb/libavb/*.c
+          ./avbverify 2>&1 | head -2 || true
+          sha256sum avbverify.exe | tee avbverify.exe.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: avbverify-windows
+          path: |
+            avbverify.exe
+            avbverify.exe.sha256
+          retention-days: 30
