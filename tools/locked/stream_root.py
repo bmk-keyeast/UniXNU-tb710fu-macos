@@ -11,6 +11,7 @@ usage: stream_root.py RUN_ID --key KEYFILE --adb ADB --openssl OPENSSL [--write]
 Without --write it only resolves the artifact, checks sizes and the target, and
 decrypts the first 64 MiB to show that the key is right (nothing is written).
 """
+import http.client
 import argparse
 import hashlib
 import json
@@ -80,7 +81,7 @@ def get_range(url, start, end):
             if e.code in (401, 403) and attempt < 7:
                 refresh_url(url); continue
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as e:
             if attempt == 7:
                 raise
             print(f"  retry range {start}: {e}", file=sys.stderr)

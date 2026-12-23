@@ -119,6 +119,17 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
     - payload가 나오면 `../tb710fu-macos-private/tools/after_payload.sh`가 `tools/locked/prep_slot_b.sh`를 자동으로 돌린다.
       - 하는 일: 복호화, vendor_boot 조립, testkey 서명, `verify_install.py` 통과 확인.
       - 결과는 `slot-b-<run>/PREP-PASS`에 남는다.
+    - **payload 2차 실패 (막힘, 12-24에 먼저 풀 것)**: 프레임워크 `check_native_root`가 `native-ufs-root=1`이면 `pmgr=2`와 커널 심볼 `_sheng_pmgr_run`을 요구한다. 이유는 "AMFI가 PMGR을 기다리다 No PMGR로 패닉"이다. 단 ADT `/defaults`에 `vmm-present`가 있으면 면제된다.
+      - TB710FU 쪽 사실:
+        - 커널은 `XNU_SHENG_PMGR=0`이라 sheng PMGR이 없다(`patches/pre-os/README.md`).
+        - 정식 인자에 `pmgr`가 없다.
+        - prelink 커널에는 "No PMGR" 문자열이 없지만 AMFI kext는 들어 있다.
+        - `patches/xnu/core/0017`은 "AMFI가 `/defaults/vmm-present`를 ADT에서 직접 읽는다"고 하고, `vmm-hide`로 사용자 공간에만 숨긴다. 그렇다면 기기 ADT에는 vmm-present가 있다는 뜻이다.
+        - 그런데 `board.toml`에는 `[adt.defaults]`가 없다. `tools/adt_set_defaults.py`는 "벤더 ADT에는 /defaults 노드가 없다"고 적고 있다.
+        - limingerf의 실제 패키저(`package_pl16_v6.py`)는 공개되지 않았다.
+      - 할 일:
+        - limingerf가 ADT `/defaults`에 무엇을 넣는지 확인한다. `assets/verified`나 릴리스 ADT, 또는 UniXNU 세션에 문의한다.
+        - 그 뒤 `[adt.defaults.u32] vmm-present = 1`을 추가할지 정한다. 근거 없이 검사를 우회하지 않는다.
     - **내일 설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
       - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
       - 재부팅과 슬롯 속성 변경은 없다.
