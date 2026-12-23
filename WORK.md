@@ -119,18 +119,22 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
     - payload가 나오면 `../tb710fu-macos-private/tools/after_payload.sh`가 `tools/locked/prep_slot_b.sh`를 자동으로 돌린다.
       - 하는 일: 복호화, vendor_boot 조립, testkey 서명, `verify_install.py` 통과 확인.
       - 결과는 `slot-b-<run>/PREP-PASS`에 남는다.
-    - **payload 2차 실패 (막힘, 12-24에 먼저 풀 것)**: 프레임워크 `check_native_root`가 `native-ufs-root=1`이면 `pmgr=2`와 커널 심볼 `_sheng_pmgr_run`을 요구한다. 이유는 "AMFI가 PMGR을 기다리다 No PMGR로 패닉"이다. 단 ADT `/defaults`에 `vmm-present`가 있으면 면제된다.
-      - TB710FU 쪽 사실:
-        - 커널은 `XNU_SHENG_PMGR=0`이라 sheng PMGR이 없다(`patches/pre-os/README.md`).
-        - 정식 인자에 `pmgr`가 없다.
-        - prelink 커널에는 "No PMGR" 문자열이 없지만 AMFI kext는 들어 있다.
-        - `patches/xnu/core/0017`은 "AMFI가 `/defaults/vmm-present`를 ADT에서 직접 읽는다"고 하고, `vmm-hide`로 사용자 공간에만 숨긴다. 그렇다면 기기 ADT에는 vmm-present가 있다는 뜻이다.
-        - 그런데 `board.toml`에는 `[adt.defaults]`가 없다. `tools/adt_set_defaults.py`는 "벤더 ADT에는 /defaults 노드가 없다"고 적고 있다.
-        - limingerf의 실제 패키저(`package_pl16_v6.py`)는 공개되지 않았다.
-      - 할 일:
-        - limingerf가 ADT `/defaults`에 무엇을 넣는지 확인한다. `assets/verified`나 릴리스 ADT, 또는 UniXNU 세션에 문의한다.
-        - 그 뒤 `[adt.defaults.u32] vmm-present = 1`을 추가할지 정한다. 근거 없이 검사를 우회하지 않는다.
-    - **내일 설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
+    - **12-24: payload 성공 (run 51467027933, Intel)**. 막혔던 세 가지:
+      1. 커맨드라인 1000 B 제한 → 보드 상한 1020 B로 패치
+      2. PMGR 게이트 → `board.toml [adt.defaults.u32] vmm-present = 1` (+ `sleep-disabled = 1`)
+         - 근거: UniXNU 문서에서 PMGR 없는 보드(d1x, evb10, opi5plus, vermeer)는 모두 이 값을 쓴다.
+         - 0017 패치에 "AMFI가 `/defaults/vmm-present`를 읽는다"고 적혀 있다.
+      3. **ADT 입력 DTS 없음** → `dts/tb710fu.dts`를 새로 작성했다. upstream 입력은 `.local/adt/adt-input4.dtb`인데 커밋되지 않았다.
+         - 명세: `tools/verify/verify_adt.py`와 `manifests/baseline.lock.json` 불변식, `docs/HARDWARE.md`, `docs/MEMORY_MAP_8GB.md`
+         - 내용: GICv3 `0x17100000`/`0x17180000`, stride `0x40000`, `/arm-io/intc`; CPU 6개(0x000, 0x300~0x700); PSCI smc; 타이머 24 MHz; DRAM `0x8C0000000` + 5 GiB
+         - 참고값 교차 확인: 사용자의 이전 iPadOS 시도(`UniXNU-tb710fu/images/vendor_boot.img`의 ADT, `dts/tb710fu.dts`)와 GIC·CPU 값이 같다.
+         - **8 GB 모델이라 `owned_memory_size`를 6 GiB에서 5 GiB로 줄였다.** 6 GiB는 12 GB용이다. 실기 4/4 부팅한 사이드카와 같은 값이다.
+         - 생성된 ADT는 로컬과 CI 모두에서 `verify_adt.py`와 `check_adt_identity.py`를 통과했다.
+         - 실기 부팅은 아직 안 했다. 첫 부팅이 곧 검증이다.
+    - 슬롯 b 세트: `../tb710fu-macos-private/slot-b-51467027933/`(`PREP-PASS`)
+      - libavb: VERIFY PASS, 5/5 로드, rollback 하한 일치, ABL 속성 OK
+      - 메뉴: 기본값 android, 10초
+    - **설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
       - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
       - 재부팅과 슬롯 속성 변경은 없다.
 - [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)

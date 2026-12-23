@@ -12,7 +12,7 @@ NAME=$(gh api repos/bmk-keyeast/UniXNU-tb710fu-macos/actions/runs/$RUN/artifacts
 gh run download "$RUN" -R bmk-keyeast/UniXNU-tb710fu-macos -n "$NAME" -D "$OUT/dl"
 "$OPENSSL" enc -d -aes-256-ctr -pbkdf2 -iter 200000 -pass "file:$PRIV/artifact.key" \
   -in "$OUT/dl/payload.tar.enc" -out "$OUT/dl/payload.tar"
-mkdir -p "$OUT/payload" && tar -xf "$OUT/dl/payload.tar" -C "$OUT/payload"
+mkdir -p "$OUT/payload" && tar --force-local -xf "$OUT/dl/payload.tar" -C "$OUT/payload"
 P=$(find "$OUT/payload" -name payload.img | head -1); test -f "$P"
 echo "payload.img $(stat -c %s "$P") $(sha256sum "$P" | cut -c1-16)"
 python - "$FW" "$DUMP/vendor_boot_a.img" "$P" "$OUT/img/vendor_boot.img" <<'PY'
