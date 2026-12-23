@@ -28,6 +28,7 @@ jobs:
         run: |
           # Windows: binary open, no pread
           cat > win.h <<'EOF'
+          #include <stdio.h>
           #include <fcntl.h>
           #include <io.h>
           #undef O_RDONLY
@@ -38,10 +39,13 @@ jobs:
           }
           #define pread win_pread
           EOF
-          srcs=$(ls avb/libavb/*.c | grep -v -E 'avb_sysdeps_posix' )
-          x86_64-w64-mingw32-gcc -O2 -static -DAVB_COMPILATION -Iavb -Iavb/libavb -include win.h \
-            -o avbverify.exe tools/locked/avbverify.c $srcs avb/libavb/avb_sysdeps_posix.c
-          gcc -O2 -DAVB_COMPILATION -Iavb -Iavb/libavb -o avbverify tools/locked/avbverify.c avb/libavb/*.c
+          srcs="avb/libavb/*.c avb/libavb/sha/*.c"
+          inc="-DAVB_COMPILATION -Iavb -Iavb/libavb -Iavb/libavb/sha"
+          mkdir -p obj
+          for c in $srcs; do x86_64-w64-mingw32-gcc -O2 $inc -c "$c" -o "obj/$(basename "$c" .c).o"; done
+          x86_64-w64-mingw32-gcc -O2 $inc -include win.h -c tools/locked/avbverify.c -o obj/avbverify.o
+          x86_64-w64-mingw32-gcc -static -o avbverify.exe obj/*.o
+          gcc -O2 $inc -o avbverify tools/locked/avbverify.c $srcs
           ./avbverify 2>&1 | head -2 || true
           sha256sum avbverify.exe | tee avbverify.exe.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
