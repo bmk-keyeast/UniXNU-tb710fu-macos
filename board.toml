@@ -196,6 +196,17 @@ kernel_args = [
 # hash mismatch and WindowServer SIGBUS whenever a sibling 4 KiB page faults later.
 # With sRGB product gamut + IOMFBCompressionSupport=0, WindowServer already presents 8-bit BGRA.
 
+[adt.defaults.u32]
+# This board has no PMGR (XNU_SHENG_PMGR=0, no ApplePMGRNub). AMFI reads /defaults/vmm-present
+# straight from the ADT (patches/xnu/core/0017) and, without it, waits for a PMGR and panics
+# "AMFI: No PMGR"; the framework's payload gate requires it for native-ufs-root=1 for the same
+# reason (UniXNU d1x/evb10/opi5plus/vermeer records). vmm-hide scopes it away from the daemons
+# that need the physical path, and the QuartzCore/watchdogd handling already assumes it.
+vmm-present = 1
+# Idle sleep does not wake on this board (tools/adt_set_defaults.py); IOPMrootDomain reads this
+# through PE_get_default and there is no boot argument for it.
+sleep-disabled = 1
+
 [adt.chosen.bytes]
 # Valid empty v2 SCfg header (same 24-byte record as tools/adt_desktop_identity.py).
 # Prevents libMobileGestalt sysconfig.c from falling back to a 5-second synchronous
