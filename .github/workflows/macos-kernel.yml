@@ -15,7 +15,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-macos-cloud
+  # per runner image, so an Intel build and an arm64 attempt can run side by side
+  group: tb710fu-macos-cloud-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
