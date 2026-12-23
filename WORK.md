@@ -1,0 +1,77 @@
+# TB710FU macOS 작업 노트 (잠긴 부트로더)
+
+macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상태가 바뀌면 이 파일을 먼저 고친다.
+자세한 검증 기록은 [docs/LOCKED_BOOTLOADER.md](docs/LOCKED_BOOTLOADER.md)에 있다.
+
+## 1. 결정된 것 (2026-12-23)
+
+- **구성은 세 OS다.**
+  - 안드로이드 슬롯: kShimC 메뉴로 안드로이드와 Arch Linux를 고른다.
+  - 나머지 슬롯: macOS 27.3을 **네이티브로** 부팅한다.
+  - macOS를 kShimC로 띄우지 않는다. 사용자는 kShimC를 믿지 않는다(커널 전에 화면을 초기화한다). 이상하면 곧바로 네이티브 경로로 간다.
+- **기반은 limingerf/UniXNU-tb710fu**(macOS 27.3, 26C5035r)다. UEFI는 limingerf/unixnu-tb710uefi의 `Artifacts/SILICIUM_UEFI.fd`(`451fe545…`)를 쓴다.
+- **저장소**: 이 포크(bmk-keyeast/UniXNU-tb710fu-macos)의 `locked-bl` 브랜치. 사용자 자신의 기록은 bmk-keyeast/UniXNU-tb710fu와 bmk-keyeast/tb710fu-arch-linux에 있다.
+- **안드로이드 재설치는 사용자가 한다.** LTBox로 새 안드로이드를 깔고 데이터를 전부 지운다. 이때 ABL 취약점(testkey 신뢰)은 그대로 둔다.
+- **파티션**: userdata를 줄이고 그 뒤에 `unixnu`(약 100 GB)를 추가한다. userdata는 어차피 지워지므로 f2fs 축소나 백업은 하지 않는다.
+
+## 2. 부팅·서명 규칙 (어기면 부팅 안 됨)
+
+- ABL은 **AOSP testkey**(`2597c218aae470a130f61162feaae70afd97f011`)만 믿는다. 부트로더는 잠겨 있고 fastboot flash는 거부된다.
+- macOS 슬롯은 **안드로이드 슬롯의 체인을 testkey로 다시 서명해서** 만든다. 사용자 저장소의 `scripts/sign-images.sh` 방식이다.
+  - vbmeta는 안드로이드 슬롯 vbmeta를 복사하고, vendor_boot 해시만 다시 계산해서 testkey로 서명한다.
+  - boot에는 testkey footer를 붙인다. rollback 값은 안드로이드 boot의 rollback index(위치 3)를 쓰고, `os_version`과 `security_patch` 속성도 안드로이드 boot에서 복사한다. 이 속성이 없으면 ABL이 거부한다.
+  - dtbo, init_boot, vbmeta_system, **pvmfw**, recovery는 안드로이드 슬롯에서 복사한다. pvmfw가 빠지면 검증에 실패한다.
+  - `avbsign.py footer`는 footer가 없는 원본만 받는다. limingerf 이미지는 AVBf footer를 먼저 떼야 한다.
+- **upstream의 독립 vbmeta(Flags 2 또는 0)는 쓰지 않는다.**
+  - ABL은 `num of loaded partitions == requested`를 확인한다. Flags 0이면 5개 중 2개만 로드되어 실패한다.
+  - Flags 2는 검증을 건너뛰는데, 잠긴 상태의 ABL이 이걸 받아 주는지는 확인되지 않았다.
+- **boot carrier 형식**: v4 헤더, 램디스크 0. 커널 자리에 gzip(BootShim 192 B + FD 3 MiB)과 DTB를 넣는다. BootShim 로드 주소는 `0xA7100000`이다. FD 교체는 `tools/repack_handoff_boot.py`로 한다.
+- **vendor_boot**: v4 형식이고 파티션 크기는 96 MiB다. vendor ramdisk는 FAT 페이로드(86 MiB, LZMA 커널·ADT·trustcache·addon·`data.dbr`)이고, DTB는 순정 그대로 쓴다.
+- **오프라인 검증은 반드시 한다.**
+  - `avbverify.exe`(워크플로 `locked-avbverify.yml`의 산출물, 실제 libavb, 잠긴 상태, testkey만 신뢰)를 `tools/locked/avb_cases.py`로 돌려 RESULT OK와 5/5 로드를 확인한다.
+  - 사용자 저장소의 `build/avbcheck.py`와 `build/dtcheck.py`도 돌린다.
+
+## 3. 안전 규칙
+
+- **기기에 쓰기 전에는 매번 사용자 승인을 받는다.** 검증되지 않은 새 이미지는 미검증이라고 분명히 말한다.
+- 슬롯 전환은 사용자가 직접 한다. 안드로이드 슬롯은 건드리지 않는다.
+- **boot 슬롯 속성은 0x3F**(우선순위 3, 활성, 재시도 7, 성공 비트 없음)로 둔다. upstream의 0x7F는 성공 비트가 켜져 있어서 ABL이 안드로이드로 fallback하지 않는다. 그러면 부트루프가 영구히 이어진다.
+- **UEFI 메뉴 기본값은 안드로이드로 하고 타임아웃을 둔다**(`unixnu.toml [boot]`). macOS가 패닉으로 재부팅해도 안드로이드로 가서 ADSP가 다시 초기화된다.
+- **OTG와 PMIC 고착**: 2026-11-15에 USB-C 호스트 모드 상태로 리셋된 뒤 USB 입력이 막혔다. ADSP 충전 펌웨어가 다시 떠야 풀린다(안드로이드 또는 macOS의 ADSP 시작). 부팅이 ADSP 전에 죽는 루프를 만들지 않는다.
+- **EDL**:
+  - 도구: LTBox v2.5.4 (`C:\Users\bmk\Downloads\LTBox-win_amd64-v2.5.4\bin\tools`)
+  - Sahara: `QSaharaServer -s 13:xbl_s_devprg_ns.melf`, Firehose: `fh_loader`
+  - **PowerShell에서 실행한다.** Git Bash는 `\\.\COM` 경로를 망가뜨린다.
+  - 진입은 `adb reboot edl`로 한다.
+  - 쓴 뒤에는 반드시 다시 읽어서 대조한다.
+- **개인정보와 라이선스**:
+  - 기기 시리얼(unique_chip_id)과 macOS 계정 비밀번호는 공개 CI 입력에 넣지 않는다. ADT는 로컬에서 패치한다.
+  - IPSW에서 나온 루트 이미지와 기기 덤프는 공개 저장소나 릴리스에 올리지 않는다.
+- **PC 사정**: 여유 공간이 약 33 GB뿐이고, WSL과 C 컴파일러가 없다. 루트 이미지(16.4 GiB)는 PC에 저장하지 않는다. CI 산출물을 받는 대로 adb로 태블릿에서 `dd`로 `unixnu`에 흘려 쓴다. 무거운 빌드는 GitHub Actions에서 한다.
+
+## 4. 파티션 작업 순서 (사용자가 안드로이드를 재설치한 뒤)
+
+1. EDL로 **읽기만** 한다: LUN0과 LUN4의 GPT, 안드로이드 슬롯 부팅 파티션(약 300 MB). 이걸로 활성 슬롯과 실제 LBA를 확인한다.
+2. userdata 축소와 `unixnu` 크기를 계산해서 사용자에게 보여 주고 **승인을 받는다.**
+3. EDL로 쓴다: 주 GPT와 백업 GPT(CRC 포함), userdata 앞 64 MiB 0으로 채우기. 다시 읽어서 대조한다. 재부팅하면 안드로이드가 새 크기로 자동 포맷한다.
+   - **안드로이드 초기 설정은 이 단계가 끝난 다음에 하도록 안내한다.**
+4. `tools/ci_userdata.py`의 `PARTITION_FIRST_LBA`와 `PARTITION_LAST_LBA`(limingerf 기기 값 `23455144..61390842`)를 우리 값으로 고친다. 그다음 `macos-userdata.yml`로 루트 이미지와 Data 시드를 빌드한다.
+5. 루트 이미지를 `unixnu`에 흘려 쓴다. macOS 슬롯 3종을 서명하고 오프라인으로 검증한 뒤 승인을 받아 쓴다. 안드로이드 슬롯 체인도 복사한다.
+6. 안드로이드에 KSU 슬롯 모듈을 넣는다. 필요하면 kShimC를 다시 패킹한다.
+
+## 5. 진행 상황
+
+- [x] 포크 생성, Actions 활성화, `locked-bl` 브랜치
+- [x] 오프라인 libavb 검증: limingerf 형식 slot b를 재서명하면 OK, 5/5 검증 (11-10 순정 덤프 기준)
+- [x] 커널 prelink CI 성공 (run 51268744750). wpa_supplicant 단계만 Xcode 26.6 lipo 인자 순서 때문에 실패했고, 수정한 뒤 다시 돌렸다 (run 51271293971).
+- [ ] 사용자의 LTBox 안드로이드 재설치와 초기화
+- [ ] EDL 읽기 전용 덤프, 레이아웃 승인, GPT 쓰기
+- [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)
+- [ ] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기
+- [ ] 슬롯 서명·검증·쓰기, 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)
+
+## 6. 아직 모르는 것
+
+- 96 MiB vendor_boot를 잠긴 ABL이 로드하는지 (언락 기기에서는 된다)
+- upstream이 0x7F를 어디서 쓰는지 (macOS 쪽에서 성공 비트를 세팅하는지 확인하고 막는다)
+- RAM 8 GB와 12 GB 중 어느 쪽인지 (12 GB면 `--ram-gib 12` UEFI 프로필), 저장 용량
