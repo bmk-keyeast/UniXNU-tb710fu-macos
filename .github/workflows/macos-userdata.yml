@@ -49,7 +49,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: tb710fu-macos-userdata-${{ inputs.runner || 'macos-26' }}
+  group: tb710fu-macos-userdata-${{ inputs.runner || 'macos-26' }}-${{ inputs.build_root_image }}
   cancel-in-progress: false
 env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -188,7 +188,7 @@ jobs:
           python3 tools/ci_userdata.py seed \
             --data-gib "${DATA_GIB:-0}" \
             --data-user "${{ inputs.data_user }}" \
-            "${EXTRA_ARGS[@]}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             --volume-uuid "A7B710F0-8650-4D27-9A01-26C5035F0001" \
             --data-seed-max-bytes 0
       - name: Collect seed evidence
