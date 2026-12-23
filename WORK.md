@@ -79,7 +79,27 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 원래 GPT 백업은 세션 scratchpad `edl/orig/`에만 있다. 필요하면 위 LBA로 다시 만들 수 있다.
   - `tools/ci_userdata.py`의 `PARTITION_FIRST_LBA`를 `35176448`로 고쳤다. Data 볼륨 기본값은 82 GiB다.
   - `board.toml [userdata]`는 용량 상한 값이라 그대로 뒀다.
-- [ ] 안드로이드 초기 설정, KernelSU 매니저, LTBox Disable OTA (사용자)
+- [x] 안드로이드 초기 설정과 KernelSU 루트 (사용자, 2026-12-23). RAM은 8 GB로 limingerf 보드와 같다.
+- [ ] **첫 설치 진행 중 (2026-12-23)**: 사용자는 "설치와 검증까지 진행, 재부팅 금지"를 승인했다.
+  - 비공개 값:
+    - 시리얼과 산출물 키는 저장소 시크릿 `TB710FU_UNIQUE_CHIP_ID`와 `TB710FU_ARTIFACT_KEY`에 들어 있다.
+    - 로컬 사본은 `../tb710fu-macos-private/`에 있다(커밋 금지).
+  - CI 산출물은 모두 AES-256-CTR로 암호화해서 올린다(공개 포크라서).
+  - 루트 이미지와 Data 시드는 `macos-userdata.yml`로 만든다.
+    - 시드 단계에 원래 있던 bash 3.2 빈 배열 버그를 고쳤다.
+    - Data 크기는 82 GiB다.
+  - payload는 `macos-payload.yml`과 `tools/ci_payload.py`로 만든다.
+    - 프레임워크 payload에 LZMA 커널을 넣고 86 MiB로 다시 묶는다.
+    - 메뉴 기본값은 안드로이드이고 타임아웃은 10초다.
+    - trust cache와 addon은 `assets/verified`의 것을 쓴다.
+  - 슬롯 a 체인은 새 펌웨어 기준으로 adb에서 다시 덤프했다(`../tb710fu-macos-private/dump-20261223`).
+    - **rollback 하한이 바뀌었다**: 위치 2가 1791158400이다. 나머지는 위치 1이 1, 위치 3이 1736035200이다.
+    - boot_a는 여전히 os_version 14, security_patch 2025-01-05이다.
+  - 쓰기는 기기가 안드로이드(루트)로 켜진 상태에서 adb로 한다(EDL과 재부팅 없음).
+    - `tools/locked/stream_root.py`: 암호화된 산출물을 Range로 받아 복호화하고 `unixnu`에 `dd`한다. 스트림 SHA-256과 기기 readback SHA-256을 모두 대조한다.
+    - `tools/locked/write_slot_b.sh`: `*_b`만 쓰고 다시 읽어 대조한다. 슬롯 속성은 바꾸지 않는다.
+  - 쓰기 전 검증은 `tools/locked/verify_install.py`로 한다. rollback 하한을 덤프에서 계산하고, RESULT OK, 5/5 로드, ABL 속성을 모두 확인해야 한다.
+  - 사용자가 슬롯을 바꿀 때 boot_b 속성은 0x3F로 한다. 지금은 0x00 그대로다.
 - [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)
 - [ ] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기
 - [ ] 슬롯 서명·검증·쓰기, 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)
