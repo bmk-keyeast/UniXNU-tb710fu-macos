@@ -109,6 +109,13 @@ jobs:
           sed -i '' 's/^size_mib = 86$/size_mib = 256/' board.toml
           grep -q '^size_mib = 256$' board.toml
           cd .work/UniXNU
+          # The framework refuses a command line over 1000 bytes; this board's canonical
+          # macOS 27.3 args are 1019 and tools/tb710fu_bootargs.py (BOOT_ARGS_LIMIT 1020)
+          # is the device's authority: DarwinBoot copies into a 1024-byte buffer.
+          LIMIT=$(python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import tb710fu_bootargs as b;print(b.BOOT_ARGS_LIMIT)' "$ROOT/tools")
+          test "$LIMIT" -le 1023
+          grep -q 'if len(line) > 1000:' scripts/unixnu/payload.py
+          sed -i '' "s/if len(line) > 1000:/if len(line) > $LIMIT:/" scripts/unixnu/payload.py
           python3 unixnu defconfig tb710fu_macos_defconfig -D "$ROOT" --os "$PROFILE"
           python3 unixnu build payload -D "$ROOT" --os "$PROFILE" \
             --kernel "$KERNEL" \
