@@ -70,6 +70,17 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 - [ ] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기
 - [ ] 슬롯 서명·검증·쓰기, 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)
 
+## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
+
+- 우리와 같은 방식이다.
+  - 9008로 쓴다.
+  - vbmeta_a는 순정 23개 디스크립터를 그대로 두고, boot 체인 키만 testkey로 바꿔서 다시 서명한다.
+  - boot는 testkey로 서명하고, rollback index는 1736035200(위치 3)을 쓴다.
+  - 이 방식으로 Windows 부팅까지 성공했다.
+- 그들도 "최소 vbmeta는 실패한다"고 적었다. 우리의 ABL loaded==requested 분석과 맞는다.
+- 그들은 `abl_a`를 **CN 17.0.04.279 ABL**(testkey를 신뢰함)로 바꿔 쓴다. LTBox로 재설치한 뒤 ABL 버전을 확인할 것.
+- 복구 요령(그들 README, 우리는 아직 검증 안 함): 시스템이 망가져서 9008에 못 들어갈 때, fastboot 화면에서 **볼륨+를 누른 채 `fastboot reboot`** 하면 9008로 들어간다고 한다.
+
 ## 6. 아직 모르는 것
 
 - 96 MiB vendor_boot를 잠긴 ABL이 로드하는지 (언락 기기에서는 된다)
