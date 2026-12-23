@@ -49,7 +49,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: tb710fu-macos-userdata
+  group: tb710fu-macos-userdata-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: false
 env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
