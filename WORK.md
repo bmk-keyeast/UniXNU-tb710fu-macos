@@ -63,7 +63,10 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 
 - [x] 포크 생성, Actions 활성화, `locked-bl` 브랜치
 - [x] 오프라인 libavb 검증: limingerf 형식 slot b를 재서명하면 OK, 5/5 검증 (11-10 순정 덤프 기준)
-- [x] 커널 prelink CI 성공 (run 51268744750). wpa_supplicant 단계만 Xcode 26.6 lipo 인자 순서 때문에 실패했고, 수정한 뒤 다시 돌렸다 (run 51271293971).
+- [x] 커널 prelink CI 성공 (run 51268744750). wpa_supplicant 단계만 Xcode 26.6 lipo 인자 순서 때문에 실패했고, 수정한 뒤 다시 돌렸다.
+- [x] **커널 prelink CI 전 단계 성공** (2026-12-23, run 51283725321, arm64 `macos-26`, 약 10분). wpa_supplicant 포함 전부 통과했다. 산출물은 `tb710fu-prelink-51283725321`(약 40 MB)이다.
+  - CI 메모: `macos-26` arm64 러너는 용량 부족으로 15분 안에 못 잡으면 자동 취소된다("not acquired"). 이것은 빌드 실패가 아니다. 워크플로에 `runner` 입력(`macos-26` / `macos-26-intel`)을 추가했고, 동시 실행 그룹도 러너별로 나눴다.
+  - Intel 러너: Homebrew에 x86_64 macOS 26 바이너리 패키지가 없다(llvm·lld·dtc·mtools·unifdef). 그래서 Intel에서는 conda-forge LLVM 23.1.7과 dtc를 `$(brew --prefix)/opt/{llvm,lld}`에 링크해서 쓴다. 도구 설치 단계까지만 확인했고, 빌드 끝까지는 돌려 보지 못했다.
 - [ ] 사용자의 LTBox 안드로이드 재설치와 초기화
 - [ ] EDL 읽기 전용 덤프, 레이아웃 승인, GPT 쓰기
 - [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)
