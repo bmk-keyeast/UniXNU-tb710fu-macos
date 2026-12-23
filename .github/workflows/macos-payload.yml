@@ -5,14 +5,19 @@ name: TB710FU macOS 27 payload FAT (private)
 # The ADT carries the device serial and the seed is per-device, so the output is
 # uploaded only encrypted (TB710FU_ARTIFACT_KEY), like macos-userdata.yml.
 on:
+  # workflow_dispatch needs this file on the default branch; on the fork branch a push
+  # of .github/payload-request.json (prelink_run, seed_run) starts it on both runners.
+  push:
+    branches: [locked-bl]
+    paths: [.github/payload-request.json]
   workflow_dispatch:
     inputs:
       prelink_run:
         description: macos-kernel.yml run id whose prelink artifact supplies kernel.macho
-        required: true
+        required: false
       seed_run:
         description: macos-userdata.yml run id whose encrypted Data seed to use
-        required: true
+        required: false
       runner:
         description: Hosted macOS 26 image; intel when arm64 capacity is short
         type: choice
@@ -21,9 +26,6 @@ on:
 permissions:
   contents: read
   actions: read
-concurrency:
-  group: tb710fu-macos-payload-${{ inputs.runner || 'macos-26' }}
-  cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -33,7 +35,11 @@ defaults:
     shell: bash
 jobs:
   payload:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.runner && format('["{0}"]', inputs.runner) || '["macos-26-intel","macos-26"]') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -74,9 +80,14 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$KEY"
-          gh run download "${{ inputs.prelink_run }}" -R "$GITHUB_REPOSITORY" -D .work/in/prelink
-          gh run download "${{ inputs.seed_run }}" -R "$GITHUB_REPOSITORY" \
-            -n "tb710fu-data-seed-${{ inputs.seed_run }}" -D .work/in/seed
+          PRELINK_RUN="${{ inputs.prelink_run }}"; SEED_RUN="${{ inputs.seed_run }}"
+          if [ -z "$PRELINK_RUN" ]; then
+            PRELINK_RUN=$(python3 -c 'import json;print(json.load(open(".github/payload-request.json"))["prelink_run"])')
+            SEED_RUN=$(python3 -c 'import json;print(json.load(open(".github/payload-request.json"))["seed_run"])')
+          fi
+          gh run download "$PRELINK_RUN" -R "$GITHUB_REPOSITORY" -D .work/in/prelink
+          gh run download "$SEED_RUN" -R "$GITHUB_REPOSITORY" \
+            -n "tb710fu-data-seed-$SEED_RUN" -D .work/in/seed
           mkdir -p .work/in/seed/plain
           "$OPENSSL" enc -d -aes-256-ctr -pbkdf2 -iter 200000 -pass env:KEY \
             -in .work/in/seed/outputs.tar.enc | tar -x -C .work/in/seed/plain
@@ -129,7 +140,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tb710fu-payload-${{ github.run_id }}
+          name: tb710fu-payload-${{ matrix.runner }}-${{ github.run_id }}
           path: .work/private/
           compression-level: 0
           retention-days: 7
