@@ -55,7 +55,7 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 2. userdata 축소와 `unixnu` 크기를 계산해서 사용자에게 보여 주고 **승인을 받는다.**
 3. EDL로 쓴다: 주 GPT와 백업 GPT(CRC 포함), userdata 앞 64 MiB 0으로 채우기. 다시 읽어서 대조한다. 재부팅하면 안드로이드가 새 크기로 자동 포맷한다.
    - **안드로이드 초기 설정은 이 단계가 끝난 다음에 하도록 안내한다.**
-4. `tools/ci_userdata.py`의 `PARTITION_FIRST_LBA`와 `PARTITION_LAST_LBA`(limingerf 기기 값 `23455144..61390842`)를 우리 값으로 고친다. 그다음 `macos-userdata.yml`로 루트 이미지와 Data 시드를 빌드한다.
+4. ~~`tools/ci_userdata.py` LBA 수정~~ (완료: `35176448..61390842`). 그다음 `macos-userdata.yml`로 루트 이미지와 Data 시드를 빌드한다.
 5. 루트 이미지를 `unixnu`에 흘려 쓴다. macOS 슬롯 3종을 서명하고 오프라인으로 검증한 뒤 승인을 받아 쓴다. 안드로이드 슬롯 체인도 복사한다.
 6. 안드로이드에 KSU 슬롯 모듈을 넣는다. 필요하면 kShimC를 다시 패킹한다.
 
@@ -67,8 +67,19 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 - [x] **커널 prelink CI 전 단계 성공** (2026-12-23, run 51283725321, arm64 `macos-26`, 약 10분). wpa_supplicant 포함 전부 통과했다. 산출물은 `tb710fu-prelink-51283725321`(약 40 MB)이다.
   - CI 메모: `macos-26` arm64 러너는 용량 부족으로 15분 안에 못 잡으면 자동 취소된다("not acquired"). 이것은 빌드 실패가 아니다. 워크플로에 `runner` 입력(`macos-26` / `macos-26-intel`)을 추가했고, 동시 실행 그룹도 러너별로 나눴다.
   - Intel 러너: Homebrew에 x86_64 macOS 26 바이너리 패키지가 없다(llvm·lld·dtc·mtools·unifdef). 그래서 Intel에서는 conda-forge LLVM 23.1.7과 dtc를 `$(brew --prefix)/opt/{llvm,lld}`에 링크해서 쓴다. 도구 설치 단계까지만 확인했고, 빌드 끝까지는 돌려 보지 못했다.
-- [ ] 사용자의 LTBox 안드로이드 재설치와 초기화
-- [ ] EDL 읽기 전용 덤프, 레이아웃 승인, GPT 쓰기
+- [x] 사용자의 LTBox 펌웨어 재설치 (2026-12-23). 롬은 `C:\lenovo\romfiles_new\RomFiles\TB710FU_ROW_OPEN_USER_Q00019.0_A17_ZUI_18.5.10.114_ST_261124`(ROW, Android 17, ZUI 18.5.10.114)이다.
+  - 재설치 뒤 EDL로 읽어 보니 vbmeta_a는 그대로 testkey 체인이다(최상위 키와 boot·recovery·vbmeta_system 체인 키 모두 `2597c218…`).
+  - abl_a는 11-10 덤프와 바이트 단위로 같다. 취약점이 있는 ABL이 유지됐다.
+  - 저장장치는 256 GB 모델이다(LUN0 234.19 GiB). 슬롯 a가 활성이다(boot_a `0x77`, boot_b `0x00`).
+- [x] **LUN0 GPT 재파티셔닝** (2026-12-23, 사용자 승인, EDL, 다시 읽어 전부 일치)
+  - userdata: LBA `5105064..35176447` (114.71 GiB)
+  - **unixnu: LBA `35176448..61390842` (100.00 GiB, 1 MiB 정렬)**
+    - 항목은 14번이다. 타입은 Linux data GUID이고, macOS 쪽은 이름으로 찾는다.
+  - metadata 전체와 userdata·unixnu 앞 64 MiB를 0으로 채웠다. 그 뒤 리셋해서 안드로이드가 새로 포맷하게 했다.
+  - 원래 GPT 백업은 세션 scratchpad `edl/orig/`에만 있다. 필요하면 위 LBA로 다시 만들 수 있다.
+  - `tools/ci_userdata.py`의 `PARTITION_FIRST_LBA`를 `35176448`로 고쳤다. Data 볼륨 기본값은 82 GiB다.
+  - `board.toml [userdata]`는 용량 상한 값이라 그대로 뒀다.
+- [ ] 안드로이드 초기 설정, KernelSU 매니저, LTBox Disable OTA (사용자)
 - [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)
 - [ ] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기
 - [ ] 슬롯 서명·검증·쓰기, 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)

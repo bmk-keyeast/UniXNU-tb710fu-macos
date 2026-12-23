@@ -28,12 +28,13 @@ PROFILE = "macos-27.3-26C5035r"
 # The Data volume fills the unixnu partition behind the root image. These are the
 # geometry facts the packager and the driver both use:
 #   sgdisk --print /dev/block/sda on the device  -> 4096-byte sectors,
-#   unixnu = LBA 23455144..61390842 (144.71 GiB)
+#   unixnu = LBA 35176448..61390842 (100.00 GiB; this device, EDL GPT 2026-12-23.
+#   limingerf's own device used 23455144..61390842, 144.71 GiB)
 #   root image 17,603,493,888 B (16.39 GiB) as measured in the SHNGROOT report
 #   sheng-log-reserve default 1024 MiB, plus the driver's 4 MiB image guard
 # The seed's logical size is what matters here: the packed seed is only its
 # metadata, so a 127 GiB volume still packs into a few MiB.
-PARTITION_FIRST_LBA = 23455144
+PARTITION_FIRST_LBA = 35176448
 PARTITION_LAST_LBA = 61390842
 PARTITION_SECTOR = 4096
 ROOT_IMAGE_BYTES = 17603493888
