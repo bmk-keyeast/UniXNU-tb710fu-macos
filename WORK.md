@@ -134,12 +134,20 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
     - 슬롯 b 세트: `../tb710fu-macos-private/slot-b-51467027933/`(`PREP-PASS`)
       - libavb: VERIFY PASS, 5/5 로드, rollback 하한 일치, ABL 속성 OK
       - 메뉴: 기본값 android, 10초
+    - **12-24 설치 완료 (무선 adb, 재부팅 없음)**
+      - rootfs → `unixnu`: 17466130432 B, 스트림 해시와 기기 readback 해시 모두 `221d18c7…`
+      - 슬롯 b 8개 파티션(dtbo, init_boot, pvmfw, vbmeta_system, recovery, boot, vendor_boot, vbmeta)을 쓰고 다시 읽어 전부 일치했다.
+      - 사후 확인: 슬롯 a의 boot, vendor_boot, vbmeta, init_boot, dtbo가 덤프와 같다. LUN4 GPT는 boot_a `0x77`, boot_b `0x00`으로 그대로다.
+      - 무선 adb 메모: mdns로 같은 기기가 두 번 잡힌다. `ANDROID_SERIAL`로 하나를 지정한다.
+      - Git Bash가 `adb push`의 기기 경로를 Windows 경로로 바꾼다. `write_slot_b.sh`에 `MSYS_NO_PATHCONV=1`을 넣었다.
+      - **다음(사용자)**: boot_b 속성을 0x3F로 하고 슬롯 b로 부팅한다(0x7F 금지). UEFI 메뉴 기본값은 안드로이드(10초)라서 UniXNU를 직접 골라야 한다.
     - **설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
       - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
       - 재부팅과 슬롯 속성 변경은 없다.
 - [ ] ADT 로컬 패치, 페이로드 FAT, vendor_boot 패키징 (첫 설치 절차는 공개되어 있지 않아 직접 구성해야 함)
-- [ ] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기
-- [ ] 슬롯 서명·검증·쓰기, 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)
+- [x] 루트 이미지와 Data 시드 빌드, `unixnu` 쓰기 (12-24)
+- [x] 슬롯 서명·검증·쓰기 (12-24)
+- [ ] 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)
 
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 

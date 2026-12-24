@@ -5,6 +5,8 @@
 #   DUMP_DIR: slot-a dumps; dtbo/init_boot/pvmfw/vbmeta_system/recovery are copied from them
 # Only *_b partitions are touched. No slot attribute is changed and nothing reboots.
 set -euo pipefail
+# Git Bash rewrites a leading-slash argument (the device path given to adb push) into a Windows path.
+export MSYS_NO_PATHCONV=1
 ADB=$1 SLOT=$2 DUMP=$3 MODE=${4:-check}
 declare -A SRC=(
   [boot_b]="$SLOT/boot_b.img" [vendor_boot_b]="$SLOT/vendor_boot_b.img" [vbmeta_b]="$SLOT/vbmeta_b.img"
