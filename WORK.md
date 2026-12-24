@@ -219,6 +219,14 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 - 그들은 `abl_a`를 **CN 17.0.04.279 ABL**(testkey를 신뢰함)로 바꿔 쓴다. LTBox로 재설치한 뒤 ABL 버전을 확인할 것.
 - 복구 요령(그들 README, 우리는 아직 검증 안 함): 시스템이 망가져서 9008에 못 들어갈 때, fastboot 화면에서 **볼륨+를 누른 채 `fastboot reboot`** 하면 9008로 들어간다고 한다.
 
+- **12-24 userspace 진입 뒤 확정된 ADT/인자 사실** (비공개 `adt-tb19`, payload `payload-3g-tb19`)
+  - `/chosen/kernel-ctrr-to-be-enabled` = u32 0 이 있어야 한다(없으면 dtrace assert).
+  - `boot-manifest-hash`는 ADT에 넣으면 안 된다. 커널(`native_owner_publish_boot_manifest`)이 직접 계산해 넣는다. 미리 있으면 status 3이 되고 SystemOS mount가 EAUTH(0x50)로 실패한다.
+  - **CPU 노드 `timebase-frequency`는 실제 카운터 값 19200000이어야 한다.** 커널은 `timebase-hz=24000000` 인자와 ADT 값이 다를 때만 5/4 스케일링을 켠다(`_pe_identify_machine`+0x1c0). 둘 다 24 MHz면 스케일링 없이 19.2 MHz 카운터를 24 MHz로 본다. 증상: 모든 시간이 1.25배 느림, GopDisplay `switch_hz ... measured=150`(120×24/19.2), `setDigitalOutMode`가 kIOReturnError → WindowServer가 `IOMFBDisplay::update_framebuffer_locked`에서 abort(SIGABRT).
+  - 부팅 인자 상한은 1023바이트다(1028이면 메뉴에서 `unixnu: bad buffer size`).
+  - Data 저장소는 seed마다 한 번 `data-reset=1`로 부팅해 초기화한다. 그다음 바로 인자를 뺀 이미지로 다시 쓴다.
+  - 디버그: `log=1`이면 커널이 unixnu 파티션 끝 8192블록(첫 블록 26206203)에 로그 창을 연다. scratchpad `probe_console.py`가 WindowServer 종료 때 msgbuf를 거기 쓰고, `--write-capture`는 WindowServer stdout/stderr와 ReportCrash 출력(.ips JSON)을 커널 로그에 복사한다.
+
 ## 6. 아직 모르는 것
 
 - 96 MiB vendor_boot를 잠긴 ABL이 로드하는지 (언락 기기에서는 된다)

@@ -172,6 +172,8 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.TB710FU_UNIQUE_CHIP_ID }}
           DATA_GIB: ${{ inputs.data_gib }}
+          DATA_USER_INPUT: ${{ inputs.data_user }}
+          DATA_USER_SECRET: ${{ secrets.TB710FU_DATA_USER }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -185,9 +187,12 @@ jobs:
           if [ "${{ inputs.auto_login }}" = "true" ]; then
             EXTRA_ARGS+=(--auto-login)
           fi
+          # The account comes from the run input or, so that it never shows in the
+          # public run inputs, from the TB710FU_DATA_USER secret (NAME:PASSWORD).
+          DATA_USER="${DATA_USER_INPUT:-$DATA_USER_SECRET}"
           python3 tools/ci_userdata.py seed \
             --data-gib "${DATA_GIB:-0}" \
-            --data-user "${{ inputs.data_user }}" \
+            --data-user "$DATA_USER" \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             --volume-uuid "A7B710F0-8650-4D27-9A01-26C5035F0001" \
             --data-seed-max-bytes 0
