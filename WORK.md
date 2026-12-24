@@ -234,6 +234,12 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 부팅 인자 1023바이트는 boot_args `CommandLine[1024]` 고정 크기다. 우회: scratchpad `probe_klog.py --extra-args`가 `PE_parse_boot_argn`/`PE_parse_boot_arg_str`를 후킹해, 명령줄에 없는 인자를 커널 안 추가 문자열에서 찾는다(명령줄이 우선, `sysctl kern.bootargs`에는 안 보임). 실제 커널 파서 코드로 에뮬레이션 확인.
   - 로그 저장: `probe_klog.py`(화면 출력 없음)는 비정상 종료 때 최대 10초에 한 번, `reboot`/`reboot_kernel` 때는 항상 msgbuf를 UFS 로그 창에 쓴다. 실기에서 재시동 직전 로그 저장을 확인했다.
 
+- **12-24 bmk 계정 로그인 뒤**
+  - **마우스 끊김 해결: `vmm-hide=…,WindowServer`.** 실기에서 마우스가 매끄러워졌다(시스템 전체 반응은 아직 살짝 느림). 인자 1013바이트, `tb710fu-cdc=1`은 추가 인자 문자열로 옮겼다.
+  - 계정 seed(run 51578837494, Intel 러너)는 `data-reset=1` 첫 부팅으로 설치했고 로그인됐다.
+  - **약 8분 뒤 launchd가 "Rebooting to device recovery environment"로 재시동한다.** 직전에 SystemOS cryptex(파티션 오프셋 14494466048의 두 번째 APFS 컨테이너, disk3)의 `/System/Library/dyld/dyld_shared_cache_arm64e.01`(inode 11395, 압축 스트림 11396, 오프셋 557056)이 APFS seal 해시 불일치로 155번 읽기 실패했다. 기기 블록(파티션 4K 블록 3714250부터 16 KiB)은 원본 이미지와 바이트 단위로 같다(sha256 `922e121a…`). 이미지 생성 문제인지 UFS 읽기 경로 문제인지는 아직 모른다. macOS 안에서 같은 블록을 raw로 읽어 비교해야 한다.
+  - Windows에서 원본 이미지 분석: `userdata-root.img.enc`를 AES-CTR로 바로 풀어 읽는다(scratchpad `find_inode.py`·`name.py`, pyfsapfs는 봉인된 cryptex를 못 연다).
+
 ## 6. 아직 모르는 것
 
 - 96 MiB vendor_boot를 잠긴 ABL이 로드하는지 (언락 기기에서는 된다)
