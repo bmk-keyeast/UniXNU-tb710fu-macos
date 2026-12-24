@@ -9,8 +9,7 @@ ObjC.import('CoreGraphics');
 ObjC.import('ApplicationServices');
 
 const HEIGHT_FRACTION = 0.46;   // of the visible screen height
-const SPLIT_FRACTION = 0.16;    // empty middle between the two halves, of the screen width
-const HALF_UNITS = 6;           // key widths per half
+const SPLIT_FRACTION = 0.08;    // empty middle between the two halves, of the screen width
 const POLL_SECONDS = 0.3;       // focus check; the pogo state is read every third tick
 const SHIFT = 0x20000;
 const TAB_TAG = 100000;          // tag of the small button that brings the keyboard back
@@ -21,40 +20,53 @@ const K = {a:0,s:1,d:2,f:3,h:4,g:5,z:6,x:7,c:8,v:9,b:11,q:12,w:13,e:14,r:15,y:16
   o:31,u:32,'[':33,i:34,p:35,ret:36,l:37,j:38,"'":39,k:40,';':41,'\\':42,',':43,'/':44,n:45,m:46,
   '.':47,tab:48,space:49,'`':50,del:51,esc:53,left:123,right:124,down:125,up:126};
 
+// 2-Set Korean jamo on each Latin key (plain, shifted), shown while a Korean input source is on.
+const JAMO = {q:'ㅂㅃ', w:'ㅈㅉ', e:'ㄷㄸ', r:'ㄱㄲ', t:'ㅅㅆ', y:'ㅛㅛ', u:'ㅕㅕ', i:'ㅑㅑ', o:'ㅐㅒ', p:'ㅔㅖ',
+  a:'ㅁㅁ', s:'ㄴㄴ', d:'ㅇㅇ', f:'ㄹㄹ', g:'ㅎㅎ', h:'ㅗㅗ', j:'ㅓㅓ', k:'ㅏㅏ', l:'ㅣㅣ',
+  z:'ㅋㅋ', x:'ㅌㅌ', c:'ㅊㅊ', v:'ㅍㅍ', b:'ㅠㅠ', n:'ㅜㅜ', m:'ㅡㅡ'};
+
 function L(ch) { return {label: ch, code: K[ch], letter: true}; }           // shift-able letter
 function N(ch) { return {label: ch, code: K[ch], letter: true, digit: true}; } // digit (shift gives !@#)
 function S(label, code, flags) { return {label: label, code: code, flags: flags || 0}; }
 function keys(str, f) { return str.split('').map(f); }
+function row(start, ks) { return {start: start, keys: ks}; }   // start: offset in key widths
 
-const DEL = {label: '⌫', code: K.del, repeat: true, special: true};
-const RET = {label: '↵', code: K.ret, w: 1.4, special: true};
-const SPACE_L = {label: '', code: K.space, w: 2.6};
-const SPACE_R = {label: '', code: K.space, w: 2.6};
-const NUMBERS = [keys('12345', N), keys('67890', N).concat([S('-', K['-'])])];
+const DEL = {label: '⌫', code: K.del, repeat: true, special: true, w: 1.5};
+const TAB = {label: '⇥', code: K.tab, special: true, w: 1.5};
+const LANG = {label: '한/A', act: 'lang', special: true, w: 1.75};
+const SHIFT_L = {label: '⇧', act: 'shift', special: true, w: 2.25};
+const SHIFT_R = {label: '⇧', act: 'shift', special: true, w: 1.75};
+const RET = {label: '↵', code: K.ret, special: true, w: 2.25};
+// Staggered like a real keyboard: number row at 0, Q row +0.5 (after Tab), A row +0.75 (after the
+// Caps-Lock-wide 한/A key), Z row +1.25 (after Shift).  The middle column (6 7, T Y, G H, B N)
+// is on both halves.  Left half rows are left-aligned; right half rows share one origin, so the
+// stagger continues across the split, and end flush at the right edge.
 const BOTTOM = function (layerKey) {
-  return [[layerKey, {label: '한/A', act: 'lang', w: 1.4, special: true}, SPACE_L],
-          [SPACE_R, {label: '◀', code: K.left, special: true}, {label: '▶', code: K.right, special: true},
-           {label: '⌄', act: 'hide', special: true}]];
+  return [row(0, [layerKey, {label: '', code: K.space, w: 5.5}]),
+          row(0.5, [{label: '', code: K.space, w: 4.0}, {label: '◀', code: K.left, special: true},
+                    {label: '▶', code: K.right, special: true}, {label: '⌄', act: 'hide', special: true}])];
 };
-// Each row is [left half, right half].
+const NUM_L = row(0, keys('1234567', N));
+const NUM_R = row(0.5, keys('67890', N).concat([S('-', K['-']), S('=', K['='])]));
+// Each layer row is [left half, right half].
 const LETTERS = [
-  NUMBERS,
-  [keys('qwert', L), keys('yuiop', L).concat([DEL])],
-  [keys('asdfg', L), keys('hjkl', L).concat([RET])],
-  [[{label: '⇧', act: 'shift', special: true}].concat(keys('zxcvb', L)),
-   keys('nm', L).concat([S(',', K[',']), S('.', K['.']), {label: '⇧', act: 'shift', special: true}])],
-  BOTTOM({label: '#+=', act: 'symbols', w: 1.4, special: true}),
+  [NUM_L, NUM_R],
+  [row(0, [TAB].concat(keys('qwerty', L))), row(0, keys('tyuiop', L).concat([DEL]))],
+  [row(0, [LANG].concat(keys('asdfgh', L))), row(0.25, keys('ghjkl', L).concat([RET]))],
+  [row(0, [SHIFT_L].concat(keys('zxcvbn', L))), row(0.75, keys('bnm', L).concat([S(',', K[',']), S('.', K['.']), SHIFT_R]))],
+  BOTTOM({label: '#+=', act: 'symbols', w: 1.5, special: true}),
 ];
 const SYMBOLS = [
-  NUMBERS,
-  [[S('-', K['-']), S('/', K['/']), S(':', K[';'], SHIFT), S(';', K[';']), S('(', K['9'], SHIFT)],
-   [S(')', K['0'], SHIFT), S('$', K['4'], SHIFT), S('&', K['7'], SHIFT), S('@', K['2'], SHIFT), S('"', K["'"], SHIFT), DEL]],
-  [[S('.', K['.']), S(',', K[',']), S('?', K['/'], SHIFT), S('!', K['1'], SHIFT), S("'", K["'"])],
-   [S('*', K['8'], SHIFT), S('=', K['=']), S('+', K['='], SHIFT), S('#', K['3'], SHIFT), S('%', K['5'], SHIFT), RET]],
-  [[{label: '⇥', code: K.tab, special: true}, S('_', K['-'], SHIFT), S('\\', K['\\']), S('|', K['\\'], SHIFT), S('~', K['`'], SHIFT), S('<', K[','], SHIFT)],
-   [S('>', K['.'], SHIFT), S('[', K['[']), S(']', K[']']), S('{', K['['], SHIFT), S('}', K[']'], SHIFT), S('^', K['6'], SHIFT)]],
-  BOTTOM({label: 'ABC', act: 'letters', w: 1.4, special: true}),
+  [NUM_L, NUM_R],
+  [row(0, [TAB, S('-', K['-']), S('/', K['/']), S(':', K[';'], SHIFT), S(';', K[';']), S('(', K['9'], SHIFT), S(')', K['0'], SHIFT)]),
+   row(0, [S('(', K['9'], SHIFT), S(')', K['0'], SHIFT), S('$', K['4'], SHIFT), S('&', K['7'], SHIFT), S('@', K['2'], SHIFT), S('"', K["'"], SHIFT), DEL])],
+  [row(0, [LANG, S('.', K['.']), S(',', K[',']), S('?', K['/'], SHIFT), S('!', K['1'], SHIFT), S("'", K["'"]), S('*', K['8'], SHIFT)]),
+   row(0.25, [S('*', K['8'], SHIFT), S('=', K['=']), S('+', K['='], SHIFT), S('#', K['3'], SHIFT), S('%', K['5'], SHIFT), RET])],
+  [row(0, [SHIFT_L, S('_', K['-'], SHIFT), S('\\', K['\\']), S('|', K['\\'], SHIFT), S('~', K['`'], SHIFT), S('<', K[','], SHIFT), S('>', K['.'], SHIFT)]),
+   row(0.75, [S('>', K['.'], SHIFT), S('[', K['[']), S(']', K[']']), S('{', K['['], SHIFT), S('}', K[']'], SHIFT), SHIFT_R])],
+  BOTTOM({label: 'ABC', act: 'letters', w: 1.5, special: true}),
 ];
+function rowEnd(r) { return r.start + r.keys.reduce(function (s, k) { return s + (k.w || 1); }, 0); }
 
 let layer = LETTERS, shift = false, panel = null, tab = null, container = null, capsView = null;
 let keyTable = [], keyRects = [], heldKey = -1, repeatTimer = null, repeatStartTimer = null;
@@ -71,27 +83,45 @@ function post(code, flags) {
 // Input source switching.  TISSelectInputSource called from this app (it owns windows) changes
 // only its own input context, not the app being typed into, so a short-lived helper process with
 // no windows does the switch (checked: from such a process 2-Set Korean applies to TextEdit).
-const IME_TOGGLE = [
-  "ObjC.import('Carbon');",
-  "function sid(s){return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(s,$.kTISPropertyInputSourceID)))||'';}",
-  "var cur=sid($.TISCopyCurrentKeyboardInputSource()),l=ObjC.castRefToObject($.TISCreateInputSourceList($(),false)),ko=null,la=null;",
-  "for(var i=0;i<l.count;i++){var s=l.objectAtIndex(i),id=sid(s);",
-  " if(!ko&&/^com\\.apple\\.inputmethod\\.Korean\\./.test(id))ko=s; if(!la&&/^com\\.apple\\.keylayout\\.(ABC|US)$/.test(id))la=s;}",
-  "var w=/Korean/.test(cur)?la:ko; if(w)$.TISSelectInputSource(w); (w?sid(w):'none')",
-].join('\n');
-function toggleLanguage() {
+function imeScript(toggle) {
+  return [
+    "ObjC.import('Carbon');",
+    "function sid(s){return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(s,$.kTISPropertyInputSourceID)))||'';}",
+    "var cur=sid($.TISCopyCurrentKeyboardInputSource());",
+    toggle ? [
+      "var l=ObjC.castRefToObject($.TISCreateInputSourceList($(),false)),ko=null,la=null;",
+      "for(var i=0;i<l.count;i++){var s=l.objectAtIndex(i),id=sid(s);",
+      " if(!ko&&/^com\\.apple\\.inputmethod\\.Korean\\./.test(id))ko=s; if(!la&&/^com\\.apple\\.keylayout\\.(ABC|US)$/.test(id))la=s;}",
+      "var w=/Korean/.test(cur)?la:ko; if(w){$.TISSelectInputSource(w);cur=sid(w);}",
+    ].join('\n') : '',
+    "cur",
+  ].join('\n');
+}
+// Runs the helper without blocking; its answer (the selected source id) updates the key labels.
+function ime(toggle) {
   try {
-    const t = $.NSTask.alloc.init;
+    const t = $.NSTask.alloc.init, pipe = $.NSPipe.pipe, fh = pipe.fileHandleForReading;
     t.launchPath = '/usr/bin/osascript';
-    t.arguments = $(['-l', 'JavaScript', '-e', IME_TOGGLE]);
-    t.standardOutput = $.NSFileHandle.fileHandleWithNullDevice;
+    t.arguments = $(['-l', 'JavaScript', '-e', imeScript(toggle)]);
+    t.standardOutput = pipe;
     t.standardError = $.NSFileHandle.fileHandleWithNullDevice;
-    t.launch;                                     // not waited for: the run loop keeps going
-  } catch (e) { console.log('input source switch failed: ' + e); }
+    $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, 'imeDone:', $.NSFileHandleReadToEndOfFileCompletionNotification, fh);
+    fh.readToEndOfFileInBackgroundAndNotify;
+    t.launch;
+  } catch (e) { console.log('input source helper failed: ' + e); }
+}
+function toggleLanguage() { korean = !korean; if (visible) build(); ime(true); }   // labels flip at once
+function imeAnswer(text) {
+  const now = /Korean/.test(text);
+  if (now !== korean) { korean = now; if (visible) build(); }
 }
 
+let korean = false;               // a Korean input source is selected (from the helper's answer)
 function labelFor(k) {
-  if (k.letter && !k.digit) return shift ? k.label.toUpperCase() : k.label;
+  if (k.letter && !k.digit) {
+    if (korean && JAMO[k.label]) return JAMO[k.label][shift ? 1 : 0];
+    return shift ? k.label.toUpperCase() : k.label;
+  }
   if (k.act === 'shift') return shift ? '⬆' : '⇧';
   return k.label;
 }
@@ -137,6 +167,14 @@ ObjC.registerSubclass({
     'tick:': {
       types: ['void', ['id']],
       implementation: function () { poll(); },
+    },
+    'imeDone:': {
+      types: ['void', ['id']],
+      implementation: function (note) {
+        $.NSNotificationCenter.defaultCenter.removeObserverNameObject(target, $.NSFileHandleReadToEndOfFileCompletionNotification, note.object);
+        const data = note.userInfo.objectForKey($.NSFileHandleNotificationDataItem);
+        imeAnswer(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, 4)) || '');
+      },
     },
   },
 });
@@ -246,25 +284,24 @@ function build() {
   keyTable = []; keyRects = [];
   const pad = 12, gap = 8, rows = layer.length;
   const split = Math.round(W * SPLIT_FRACTION);
-  const halfW = (PW - pad * 2 - split) / 2;
-  const paneW = halfW + pad * 2 - 4;
-  const root = backdrop(PW, PH, [$.NSMakeRect(0, 0, paneW, PH), $.NSMakeRect(PW - paneW, 0, paneW, PH)], 26);
-  const unitW = (halfW - gap * (HALF_UNITS - 1)) / HALF_UNITS;
+  const leftUnits = Math.max.apply(null, layer.map(function (h) { return rowEnd(h[0]); }));
+  const rightUnits = Math.max.apply(null, layer.map(function (h) { return rowEnd(h[1]); }));
+  const U = (PW - pad * 2 - split + gap * 2) / (leftUnits + rightUnits);   // one key width plus its gap
+  const leftW = leftUnits * U - gap, rightW = rightUnits * U - gap;
+  const x0 = [pad, PW - pad - rightW];
+  const root = backdrop(PW, PH, [$.NSMakeRect(0, 0, leftW + pad * 2, PH), $.NSMakeRect(x0[1] - pad, 0, rightW + pad * 2, PH)], 26);
   const rowH = (PH - pad * 2 - gap * (rows - 1)) / rows;
   const buttons = [];
   layer.forEach(function (halves, r) {
     const y = PH - pad - (r + 1) * rowH - r * gap;
-    halves.forEach(function (row, side) {
-      const units = row.reduce(function (s, k) { return s + (k.w || 1); }, 0);
-      const rowW = units * unitW + gap * (row.length - 1);
-      // left half hugs the left edge, right half the right edge (thumb reach)
-      let x = side === 0 ? pad : PW - pad - rowW;
-      row.forEach(function (k) {
-        const w = (k.w || 1) * unitW + gap * ((k.w || 1) - 1);
+    halves.forEach(function (rw, side) {
+      let pos = rw.start;
+      rw.keys.forEach(function (k) {
+        const x = x0[side] + pos * U, w = (k.w || 1) * U - gap;
         keyTable.push(k);
         keyRects.push({x: x, y: y, w: w, h: rowH});
         buttons.push([k, $.NSMakeRect(x, y, w, rowH)]);
-        x += w + gap;
+        pos += (k.w || 1);
       });
     });
   });
@@ -305,7 +342,7 @@ function buildTab() {
 
 function showKeyboard(on) {
   visible = on;
-  if (on) { build(); panel.orderFrontRegardless; tab.orderOut($()); }
+  if (on) { build(); panel.orderFrontRegardless; tab.orderOut($()); ime(false); }
   else { panel.orderOut($()); if (lastAttached === false) tab.orderFrontRegardless; else tab.orderOut($()); }
 }
 
