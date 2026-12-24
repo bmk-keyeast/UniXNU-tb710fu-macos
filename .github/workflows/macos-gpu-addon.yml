@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tb710fu-macos-gpu-addon
+  group: tb710fu-macos-gpu-addon-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: false
 
 env:
