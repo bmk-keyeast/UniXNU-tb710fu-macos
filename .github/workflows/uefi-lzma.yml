@@ -76,11 +76,17 @@ jobs:
             echo 'int f(void){return 0;}' | "$TC/bin/clang" --target=aarch64-unknown-windows -c -x c - -o /dev/null
             "$TC/bin/ld.lld" --version
             brew install mtools nasm acpica
+            # Host tools (BaseTools) must stay on Xcode's cc: conda's clang 23 cc adds
+            # -Wunused-but-set-global, which -Werror turns into a GenFw build failure.
+            for x in cc c++ gcc g++ cpp; do
+              if [ -e "$TC/bin/$x" ]; then mv "$TC/bin/$x" "$TC/bin/$x.conda"; fi
+            done
           else
             brew install llvm lld mtools dtc nasm acpica
           fi
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          PATH="$(brew --prefix llvm)/bin:$PATH" sh -c 'command -v cc; cc --version | head -1'
       - name: Build LZMA-capable firmware and verify nested modules
         env:
           GITHUB_TOKEN: ${{ github.token }}
