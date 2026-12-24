@@ -1230,6 +1230,58 @@ probe_path(proc_t p, user_addr_t scratch, const char *path)
     printf("TB710FU boot-policy: open %s -> %d\n", path, err);
 }
 
+/* BEGIN merge_saved_overrides (host-tested by tests/test_boot_policy_merge.py) */
+/* Carry over the on/off choices launchd saved, e.g. Remote Login's com.openssh.sshd=false.
+ * Rewriting the file from scratch turned Remote Login off at every boot.  Labels already in
+ * the policy keep the policy's value; anything that is not <key>label</key><true|false/>
+ * is skipped. */
+static void
+merge_saved_overrides(char *policy, size_t cap, const char *saved, size_t len)
+{
+    const char *cursor = saved, *end = saved + len;
+    while ((cursor = boot_policy_find(cursor, (size_t)(end - cursor), "<key>")) != NULL) {
+        const char *key = cursor;
+        const char *label = key + 5;
+        const char *close = boot_policy_find(label, (size_t)(end - label), "</key>");
+        if (!close) {
+            return;
+        }
+        const char *value = close + 6;
+        cursor = value;
+        while (value < end && (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r')) {
+            ++value;
+        }
+        const size_t left = (size_t)(end - value);
+        const int on = left >= 7 && memcmp(value, "<true/>", 7) == 0;
+        const int off = left >= 8 && memcmp(value, "<false/>", 8) == 0;
+        const size_t label_len = (size_t)(close - label);
+        if ((!on && !off) || label_len == 0 || label_len > 120) {
+            continue;
+        }
+        char entry[160];
+        size_t n = 0;
+        for (size_t i = 0; i < 5 + label_len + 6; ++i) {
+            const char ch = key[i];
+            if (i >= 5 && i < 5 + label_len &&
+                !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) {
+                n = 0;
+                break;
+            }
+            entry[n++] = ch;
+        }
+        entry[n] = '\0';
+        const size_t used = strlen(policy);
+        if (!n || boot_policy_find(policy, used, entry) ||
+            used + n + 8 + sizeof(policy_tail) > cap) {
+            continue;
+        }
+        strlcat(policy, entry, cap);
+        strlcat(policy, on ? "<true/>" : "<false/>", cap);
+    }
+}
+/* END merge_saved_overrides */
+
 int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
@@ -1256,7 +1308,7 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
         return 0;
     }
 
-    char policy[2048];
+    static char policy[8192];     /* one call per boot, before launchd; too big for the stack */
     policy[0] = '\0';
     strlcat(policy, policy_head, sizeof(policy));
     if (enabled) {
@@ -1270,12 +1322,14 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
             return error;
         }
     }
-    strlcat(policy, policy_tail, sizeof(policy));
-
     int32_t result = 0;
     int fd = -1;
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    const size_t saved_len = boot_policy_read(p, scratch, path, gBootPolicySource,
+        sizeof(gBootPolicySource));
+    merge_saved_overrides(policy, sizeof(policy), gBootPolicySource, saved_len);
+    strlcat(policy, policy_tail, sizeof(policy));
     if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) {
         goto done;
     }

@@ -140,7 +140,7 @@ first.
 +	 * background/XPC queues never back up to Load Avg 300+ and stall FG callers. */
 +	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = weighted_spill;
  #if HAS_MCORE
-@@ -6458,10 +6479,41 @@ sched_edge_cpu_init_completed(void)
+@@ -6458,10 +6479,45 @@ sched_edge_cpu_init_completed(void)
  		pset_unlock(src_pset);
  	}
  	sched_edge_config_final_push();
@@ -159,6 +159,10 @@ first.
 +		if (prime_cpu >= 0) {
 +			pset_lock(p_pset);
 +			p_pset->perfcontrol_cpu_preferred_bitmask = (1ULL << prime_cpu);
++			/* A waking thread takes its last core whenever that is idle, before the preferred
++			 * mask is looked at, and a busy one never moves.  Marking the other P-cores as
++			 * cores to leave sends both to the X4, but only while the X4 is idle. */
++			p_pset->perfcontrol_cpu_migration_bitmask = p_pset->cpu_bitmask & ~(1ULL << prime_cpu);
 +			pset_unlock(p_pset);
 +		}
 +	}

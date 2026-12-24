@@ -213,7 +213,13 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - probe_bands --panic-text와 probe_klog는 같은 cave(ENTRY+0x200..0xB70)를 써서 함께 넣을 수 없다. 사진 앱 실행 중 패닉(글자 없이 즉시 재부팅, 로그 없음)은 원인 미확인.
   - 화면 키보드: `tools/macos/tb710fu-osk.js` + `tb710fu-osk.plist`(LaunchAgent local.tb710fu.osk). 분할·숫자 줄·유리 배경, 입력칸 포커스 시 표시, 포고 키보드 부착 시 숨김. 한/영은 별도 osascript 프로세스에서 TIS 전환(앱 안에서 호출하면 자기 입력 문맥만 바뀜).
   - macOS 27에서 "손쉬운 사용" 권한은 "기기 제어 및 데이터 접근"으로 이름이 바뀜. sshd-keygen-wrapper에 화면 녹화·기기 제어 권한을 주면 SSH로 화면 캡처와 탭 시험 가능.
-  - 백그라운드 분석 서비스 19개를 사용자 도메인에서 disable(photoanalysisd, mediaanalysisd, knowledge-agent 등).
+  - (정정) 백그라운드 분석 서비스는 꺼지지 않았다. SIP가 launchctl bootout을 막고(rc 150), 재부팅 뒤 모두 다시 돈다. 전에 "19개 껐다"는 기록은 스크립트가 오류를 버리고 무조건 off를 찍은 것.
+  - `slot-b-6g-tp` 실기 확인: 부팅, 버튼 누른 채 끌기 정상.
+  - 화면 키보드 수정(7faa1c2): CGEvent 플래그만 세우면 ⌘가 세션에 남는다 → 수정 키를 실제 키로 누르고 뗀다. 누름/뗌을 동시에 보내면 스페이스·화살표가 다음 키까지 밀린다 → 터치에 맞춰 보낸다. JXA에서 NSInteger는 문자열로 온다(=== 비교 금지). 시험은 `--detached`로 띄우고 TextEdit 글자를 AX로 읽어 확인.
+  - 원격 로그인이 재부팅마다 꺼지는 원인: BootWatchdogPolicy.c가 부팅 때마다 launchd의 disabled.plist를 비우고 새로 씀 → 저장된 항목을 병합하도록 수정(tests/test_boot_policy_merge.py), 실기 미검증.
+  - 코어별 속도(같은 작업): X4(cpu5) 26 ms, A720 35 ms. 바쁜 스레드 하나가 X4에 있는 시간은 약 14 %뿐. choose_processor가 직전 코어가 비어 있으면 선호 마스크를 보기 전에 그 코어를 돌려주기 때문 → 0023에서 나머지 P코어에 perfcontrol_cpu_migration_bitmask 설정, 실기 미검증.
+  - 로그인 화면에 있는 동안 audiomxd가 audioaccessoryd(사용자 세션에서만 뜸)에 쉬지 않고 재접속해 코어 하나쯤을 쓴다(부팅당 수천~수만 회). 로그인하면 멈춘다. 미해결.
+  - 화면은 실제로 144 Hz. 키 입력→글자 표시 중앙값 31 ms.
 
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
