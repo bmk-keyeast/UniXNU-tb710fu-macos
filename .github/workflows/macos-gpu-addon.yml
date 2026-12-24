@@ -11,6 +11,11 @@ on:
         description: 'Add GPUBundles/NativeAdrenoMetal.publish (activates real Metal device)'
         type: boolean
         default: true
+      runner:
+        description: Hosted macOS 26 image; intel when arm64 capacity is short (conda LLVM 23.1.7, never brew llvm)
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26
 
 permissions:
   contents: read
@@ -31,7 +36,7 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 90
     steps:
       - name: Check out TB710FU repo
@@ -62,11 +67,31 @@ jobs:
       - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -m)" = x86_64 ]; then
+            # No Intel macOS 26 llvm bottle: brew would build LLVM from source for hours.
+            # conda-forge ships the same LLVM 23 line prebuilt for osx-64 (see macos-kernel.yml).
+            MM="$RUNNER_TEMP/micromamba"
+            curl -fsSL https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64 -o "$MM"
+            chmod +x "$MM"
+            TC="$RUNNER_TEMP/llvm-osx64"
+            "$MM" create -y -q -r "$RUNNER_TEMP/mamba" -p "$TC" -c conda-forge --override-channels \
+              clang=23.1.7 lld=23.1.7 llvm-tools=23.1.7 bison ninja
+            OPT="$(brew --prefix)/opt"
+            mkdir -p "$OPT"
+            ln -sfn "$TC" "$OPT/llvm"
+            ln -sfn "$TC" "$OPT/bison"
+            test "$(brew --prefix llvm)" = "$OPT/llvm"
+            "$TC/bin/clang" --version
+            echo 'int f(void){return 0;}' | "$TC/bin/clang" --target=arm64e-apple-macos -c -x c - -o /dev/null
+            echo "$TC/bin" >> "$GITHUB_PATH"
+          else
+            brew install llvm bison ninja
+            echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          fi
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup target add aarch64-apple-darwin --toolchain 1.98.0
           cargo +1.98.0 --version
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-version
