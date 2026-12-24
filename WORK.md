@@ -227,6 +227,13 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - Data 저장소는 seed마다 한 번 `data-reset=1`로 부팅해 초기화한다. 그다음 바로 인자를 뺀 이미지로 다시 쓴다.
   - 디버그: `log=1`이면 커널이 unixnu 파티션 끝 8192블록(첫 블록 26206203)에 로그 창을 연다. scratchpad `probe_console.py`가 WindowServer 종료 때 msgbuf를 거기 쓰고, `--write-capture`는 WindowServer stdout/stderr와 ReportCrash 출력(.ips JSON)을 커널 로그에 복사한다.
 
+- **12-24 로그인 화면 도달 뒤** (timebase 수정 이미지)
+  - 포고 키보드: 커널 로그에 `pogo: keyboard attached` → `uplink sync -> connected`. 드라이버는 기본으로 켜져 있다.
+  - 계정: 설치한 seed는 `--data-user ""`(계정 없음)였다. 워크플로가 이제 `TB710FU_DATA_USER` secret을 읽는다. secret에 비밀번호만 있으면 `data_user_name` 입력과 합친다. 비밀번호는 공개 실행 입력과 저장소에 남기지 않는다.
+  - 마우스 끊김: WindowServer 첫 swap이 `fmt=52476841`('RGhA', 64비트 half-float, 51.2 MB)다. QuartzCore는 vmm-present를 보면 RGhA를 고르고, half면 DPU 직접 스캔아웃을 쓰지 않는다. 시험: `vmm-hide`에 `WindowServer` 추가(커널 `sysctl_vmm_present`가 proc_best_name을 목록과 비교해 0을 돌려준다).
+  - 부팅 인자 1023바이트는 boot_args `CommandLine[1024]` 고정 크기다. 우회: scratchpad `probe_klog.py --extra-args`가 `PE_parse_boot_argn`/`PE_parse_boot_arg_str`를 후킹해, 명령줄에 없는 인자를 커널 안 추가 문자열에서 찾는다(명령줄이 우선, `sysctl kern.bootargs`에는 안 보임). 실제 커널 파서 코드로 에뮬레이션 확인.
+  - 로그 저장: `probe_klog.py`(화면 출력 없음)는 비정상 종료 때 최대 10초에 한 번, `reboot`/`reboot_kernel` 때는 항상 msgbuf를 UFS 로그 창에 쓴다. 실기에서 재시동 직전 로그 저장을 확인했다.
+
 ## 6. 아직 모르는 것
 
 - 96 MiB vendor_boot를 잠긴 ABL이 로드하는지 (언락 기기에서는 된다)
