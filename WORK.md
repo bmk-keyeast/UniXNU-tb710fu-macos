@@ -188,6 +188,9 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 
 - **12-24 5번째 부팅 (색 띠 펌웨어 run 51485662504 + 3 GiB 페이로드)**: 화면 맨 위 띠가 **흰색**이다. DarwinEnter가 캐시·MMU·TLB 정리를 모두 마치고 커널로 분기하는 명령 직전까지 갔다. **멈춤은 커널 안이고, 커널 CDC와 `-v` 콘솔이 뜨기 전이다.** 다음 단계는 framework의 entry probe(`[payload] entry_probe_reset_*`, docs/guide/debugging.md "Color bars"): 파랑 = 커널 진입(MMU off), 자홍 = MMU 켜기 직전, 그 뒤 지정한 지점에서 PSCI 리셋한다. 커널을 다시 컴파일하지 않고 payload 단계에서 바이너리를 패치한다.
 
+- **12-24 ADT 실물 대조**: live FDT(`/sys/firmware/fdt`, 비공개 폴더 `live-fdt-20261224.dtb`)와 비교했다. CPU(0, 0x300–0x700, cpu@100·200 fail), GIC(0x17100000/0x10000, 0x17180000/0x200000), `/memory`의 0x8C0000000 + 5 GiB, 창 안 고정 reserved-memory 없음, PSCI가 모두 맞다. 타이머는 DT가 19.2 MHz이고 우리는 24 MHz지만, upstream이 실기에서 `timebase-hz=24000000`을 쓴다. 남은 ADT 불확실성은 비공개 ADT에만 있을 노드(예: `serial=3`용 UART)뿐이다.
+- **12-24 6번째 부팅: entry probe** (`tools/locked/diag/probe_fileset.py`, upstream `patch-xnu-entry-probe.py`의 fileset 이식판, keystone으로 어셈블, `seal-source-crypto-kernel.py`로 POST HMAC 다시 봉인). stage 1 = 파랑(커널 진입, MMU off), stage 2 = 자홍(MMU 켜기 직전), stage 3 = MMU를 켜고 6초 뒤 PSCI 리셋. 페이로드는 `fat_replace.py`로 kernel.macho만 바꿨다(다른 파일 동일).
+
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
 - 우리와 같은 방식이다.
