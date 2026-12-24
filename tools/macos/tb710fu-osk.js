@@ -50,36 +50,26 @@ function post(code, flags) {
   });
 }
 
-// Input source switching through Text Input Sources; Control-Space if that is not available.
-let tis = null;
-function bindTis() {
-  try {
-    ObjC.import('Carbon');
-    ObjC.bindFunction('TISCreateInputSourceList', ['id', ['id', 'bool']]);
-    ObjC.bindFunction('TISCopyCurrentKeyboardInputSource', ['id', []]);
-    ObjC.bindFunction('TISGetInputSourceProperty', ['id', ['id', 'id']]);
-    ObjC.bindFunction('TISSelectInputSource', ['int', ['id']]);
-    tis = true;
-  } catch (e) { tis = false; }
+// Input source switching through Text Input Sources (the Carbon bridge's own constants;
+// a hand-bound TIS call silently did nothing, and Control-Space is disabled on this system).
+ObjC.import('Carbon');
+function sourceId(src) {
+  return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(src, $.kTISPropertyInputSourceID)));
 }
-function sourceId(src) { return ObjC.unwrap($.TISGetInputSourceProperty(src, $('TISPropertyInputSourceID'))); }
 function toggleLanguage() {
-  if (tis === null) bindTis();
-  if (tis) {
-    try {
-      const cur = sourceId($.TISCopyCurrentKeyboardInputSource());
-      const list = $.TISCreateInputSourceList($(), false);
-      let korean = null, latin = null;
-      for (let i = 0; i < list.count; i++) {
-        const src = list.objectAtIndex(i), id = sourceId(src) || '';
-        if (!korean && /Korean\.(2Set|3Set|390|GongjinCheong|HNC)/.test(id)) korean = src;
-        if (!latin && /keylayout\.(ABC|US)$/.test(id)) latin = src;
-      }
-      const target = /Korean/.test(cur) ? latin : korean;
-      if (target && $.TISSelectInputSource(target) === 0) return;
-    } catch (e) { console.log('TIS switch failed: ' + e); }
-  }
-  post(K.space, CTRL);
+  try {
+    const cur = sourceId($.TISCopyCurrentKeyboardInputSource()) || '';
+    const list = ObjC.castRefToObject($.TISCreateInputSourceList($(), false));
+    let korean = null, latin = null;
+    for (let i = 0; i < list.count; i++) {
+      const src = list.objectAtIndex(i), id = sourceId(src) || '';
+      if (!korean && /^com\.apple\.inputmethod\.Korean\./.test(id)) korean = src;
+      if (!latin && /^com\.apple\.keylayout\.(ABC|US)$/.test(id)) latin = src;
+    }
+    const want = /Korean/.test(cur) ? latin : korean;
+    if (want) { const rc = $.TISSelectInputSource(want); console.log('input source -> ' + sourceId(want) + ' rc ' + rc); }
+    else console.log('no input source to switch to from ' + cur);
+  } catch (e) { console.log('input source switch failed: ' + e); }
 }
 
 function setTitle(button, text) {
@@ -93,6 +83,18 @@ function labelFor(k) {
   return k.label;
 }
 
+function pressKey(i) {
+  const k = keyTable[i];
+  if (!k) return;
+  if (k.act === 'shift') { shift = !shift; build(); return; }
+  if (k.act === 'symbols') { layer = SYMBOLS; build(); return; }
+  if (k.act === 'letters') { layer = LETTERS; build(); return; }
+  if (k.act === 'lang') { toggleLanguage(); return; }
+  if (k.act === 'hide') { userHidden = true; manualShown = false; showKeyboard(false); return; }
+  post(k.code, (k.flags || 0) | (k.letter && shift ? SHIFT : 0));
+  if (shift && k.letter) { shift = false; build(); }
+}
+
 ObjC.registerSubclass({
   name: 'TbOskTarget',
   superclass: 'NSObject',
@@ -101,17 +103,19 @@ ObjC.registerSubclass({
       types: ['void', ['id']],
       implementation: function (sender) {
         if (sender.tag === TAB_TAG) { userHidden = false; manualShown = true; showKeyboard(true); return; }
-        const k = keyTable[sender.tag];
-        if (!k) return;
-        if (k.act === 'shift') { shift = !shift; build(); return; }
-        if (k.act === 'symbols') { layer = SYMBOLS; build(); return; }
-        if (k.act === 'letters') { layer = LETTERS; build(); return; }
-        if (k.act === 'lang') { toggleLanguage(); return; }
-        if (k.act === 'hide') { userHidden = true; manualShown = false; showKeyboard(false); return; }
-        if (k.act === 'show') { userHidden = false; showKeyboard(true); return; }
-        post(k.code, (k.flags || 0) | (k.letter && shift ? SHIFT : 0));
-        if (shift && k.letter) { shift = false; build(); }
+        pressKey(sender.tag);
       },
+    },
+    'repeatStart:': {
+      types: ['void', ['id']],
+      implementation: function () {
+        repeatStartTimer = null;
+        repeatTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.06, target, 'repeatTick:', $(), true);
+      },
+    },
+    'repeatTick:': {
+      types: ['void', ['id']],
+      implementation: function () { if (heldKey >= 0) pressKey(heldKey); else stopRepeat(); },
     },
     'tick:': {
       types: ['void', ['id']],
@@ -120,6 +124,52 @@ ObjC.registerSubclass({
   },
 });
 const target = $.TbOskTarget.alloc.init;
+
+// Keys act on mouse down (no wait for the finger to lift) and light up while held.  The key under
+// the touch is found from the event position, so the handler does not depend on `self`.
+let keyRects = [], keyBoxes = [], heldKey = -1, repeatTimer = null, repeatStartTimer = null;
+function keyAt(event) {
+  const p = event.locationInWindow;
+  for (let i = 0; i < keyRects.length; i++) {
+    const r = keyRects[i];
+    if (p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h) return i;
+  }
+  return -1;
+}
+function stopRepeat() {
+  if (repeatStartTimer) { repeatStartTimer.invalidate; repeatStartTimer = null; }
+  if (repeatTimer) { repeatTimer.invalidate; repeatTimer = null; }
+}
+function setHeld(i, on) {
+  const box = keyBoxes[i], k = keyTable[i];
+  if (!box || !k) return;
+  const special = !!k.act || k.code === K.del || k.code === K.ret;
+  box.fillColor = $.NSColor.colorWithWhiteAlpha(on ? 0.8 : (special ? 0.33 : 0.52), 0.95);
+}
+ObjC.registerSubclass({
+  name: 'TbOskKey',
+  superclass: 'NSButton',
+  methods: {
+    'acceptsFirstMouse:': { types: ['bool', ['id']], implementation: function () { return true; } },
+    'mouseDown:': {
+      types: ['void', ['id']],
+      implementation: function (event) {
+        const i = keyAt(event);
+        if (i < 0) return;
+        stopRepeat(); heldKey = i; setHeld(i, true);
+        const k = keyTable[i];
+        pressKey(i);
+        if (k && k.repeat) {
+          repeatStartTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.4, target, 'repeatStart:', $(), false);
+        }
+      },
+    },
+    'mouseUp:': {
+      types: ['void', ['id']],
+      implementation: function () { stopRepeat(); if (heldKey >= 0) setHeld(heldKey, false); heldKey = -1; },
+    },
+  },
+});
 
 // A non-activating panel is never key, and a plain NSButton ignores the click that would make
 // its window key; this one acts on the first touch.
@@ -141,13 +191,14 @@ function roundedBox(frame, white, alpha, radius) {
 
 function makeKeyButton(k, frame, parent) {
   const special = !!k.act || k.code === K.del || k.code === K.ret;
-  parent.addSubview(roundedBox(frame, special ? 0.33 : 0.52, 0.95, 9));
-  const b = $.TbOskButton.alloc.initWithFrame(frame);
-  b.bezelStyle = 0; b.bordered = false; b.transparent = false;
+  const box = roundedBox(frame, special ? 0.33 : 0.52, 0.95, 9);
+  parent.addSubview(box);
+  const b = $.TbOskKey.alloc.initWithFrame(frame);
+  b.bezelStyle = 0; b.bordered = false;
   keyTable.push(k); b.tag = keyTable.length - 1;
+  keyBoxes.push(box);
+  keyRects.push({x: frame.origin.x, y: frame.origin.y, w: frame.size.width, h: frame.size.height});
   setTitle(b, labelFor(k));
-  b.target = target; b.action = 'press:';
-  if (k.repeat) { b.continuous = true; b.setPeriodicDelayInterval(0.4, 0.06); }
   parent.addSubview(b);
   return b;
 }
@@ -159,7 +210,8 @@ function build() {
   panel.setFrameDisplay($.NSMakeRect(sf.origin.x, sf.origin.y, W, H), true);
   const content = $.NSVisualEffectView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
   content.material = 21; content.blendingMode = 0; content.state = 1;   // under-window, behind, active
-  keyTable = [];
+  stopRepeat(); heldKey = -1;
+  keyTable = []; keyRects = []; keyBoxes = [];
   const pad = 8, gap = 8, rows = layer.length, rowH = (H - pad * 2 - gap * (rows - 1)) / rows;
   layer.forEach(function (row, r) {
     const units = row.reduce(function (s, k) { return s + (k.w || 1); }, 0);
