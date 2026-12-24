@@ -10,6 +10,10 @@ on:
         description: Local administrator NAME:PASSWORD for the seed (empty = no account). Run inputs are public on this fork; leave empty
         required: false
         default: ""
+      data_user_name:
+        description: Account short name to pair with a TB710FU_DATA_USER secret that holds only the password
+        required: false
+        default: ""
       auto_login:
         description: Enable macOS automatic login (autoLoginUser + kcpassword) for data_user
         type: boolean
@@ -174,6 +178,7 @@ jobs:
           DATA_GIB: ${{ inputs.data_gib }}
           DATA_USER_INPUT: ${{ inputs.data_user }}
           DATA_USER_SECRET: ${{ secrets.TB710FU_DATA_USER }}
+          DATA_USER_NAME: ${{ inputs.data_user_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -189,7 +194,12 @@ jobs:
           fi
           # The account comes from the run input or, so that it never shows in the
           # public run inputs, from the TB710FU_DATA_USER secret (NAME:PASSWORD).
+          # The secret may also hold only the password; data_user_name then names the account.
           DATA_USER="${DATA_USER_INPUT:-$DATA_USER_SECRET}"
+          if [ -n "$DATA_USER" ] && [ -z "$DATA_USER_INPUT" ] && [[ "$DATA_USER" != *:* ]]; then
+            test -n "$DATA_USER_NAME" || { echo "data_user_name is needed with a password-only secret"; exit 1; }
+            DATA_USER="$DATA_USER_NAME:$DATA_USER"
+          fi
           python3 tools/ci_userdata.py seed \
             --data-gib "${DATA_GIB:-0}" \
             --data-user "$DATA_USER" \
