@@ -140,7 +140,10 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
       - 사후 확인: 슬롯 a의 boot, vendor_boot, vbmeta, init_boot, dtbo가 덤프와 같다. LUN4 GPT는 boot_a `0x77`, boot_b `0x00`으로 그대로다.
       - 무선 adb 메모: mdns로 같은 기기가 두 번 잡힌다. `ANDROID_SERIAL`로 하나를 지정한다.
       - Git Bash가 `adb push`의 기기 경로를 Windows 경로로 바꾼다. `write_slot_b.sh`에 `MSYS_NO_PATHCONV=1`을 넣었다.
-      - **다음(사용자)**: boot_b 속성을 0x3F로 하고 슬롯 b로 부팅한다(0x7F 금지). UEFI 메뉴 기본값은 안드로이드(10초)라서 UniXNU를 직접 골라야 한다.
+      - **슬롯 전환 (12-24 09:20, 사용자 요청)**: 이 ROM의 `bootctl`은 동작하지 않는다.
+        - 그래서 tb710fu-arch-linux의 KSU 모듈 방식으로 부트 HAL을 직접 불렀다: `service call android.hardware.boot.IBootControl/default 9 i32 1`.
+        - 결과: boot_b `0x3F`(활성, 재시도 7, 성공 비트 없음), boot_a `0x73`(부팅 가능, 성공 비트 유지). 그 뒤 `adb reboot`.
+        - UEFI 메뉴 기본값은 안드로이드(10초)라서 UniXNU를 직접 골라야 한다.
     - **설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
       - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
       - 재부팅과 슬롯 속성 변경은 없다.
