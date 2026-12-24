@@ -239,6 +239,17 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 계정 seed(run 51578837494, Intel 러너)는 `data-reset=1` 첫 부팅으로 설치했고 로그인됐다.
   - **약 8분 뒤 launchd가 "Rebooting to device recovery environment"로 재시동한다.** 직전에 SystemOS cryptex(파티션 오프셋 14494466048의 두 번째 APFS 컨테이너, disk3)의 `/System/Library/dyld/dyld_shared_cache_arm64e.01`(inode 11395, 압축 스트림 11396, 오프셋 557056)이 APFS seal 해시 불일치로 155번 읽기 실패했다. 기기 블록(파티션 4K 블록 3714250부터 16 KiB)은 원본 이미지와 바이트 단위로 같다(sha256 `922e121a…`). 이미지 생성 문제인지 UFS 읽기 경로 문제인지는 아직 모른다. macOS 안에서 같은 블록을 raw로 읽어 비교해야 한다.
   - Windows에서 원본 이미지 분석: `userdata-root.img.enc`를 AES-CTR로 바로 풀어 읽는다(scratchpad `find_inode.py`·`name.py`, pyfsapfs는 봉인된 cryptex를 못 연다).
+  - dyld cache 해시 오류는 간헐적이다. 다음 세션에서 같은 파일 130 MB를 통째로 읽었을 때 EIO가 없었다. 메모리가 부족할 때(3 GB 창, wired 1.6 GB, pagein 누적 약 495 GB) 재읽기가 몰리면서 생기는 것으로 보고 지켜본다.
+- **12-25 GPU·메모리 수정 (slot-b-5g-gpu, 실기 확인)**
+  - **GPU 원인: addon과 커널의 판이 달랐다.** payload가 옛 검증 addon `assets/verified/v55-nativemetal-touch-wifi-bt.gpuaddon`(NativeMetal 60f4f9f, 커널 v61용)을 그대로 쓰고 있었다. 우리 커널(UniXNU 0c1bac3)은 NativeMetal 24d1597 + 패치 0001–0053과 짝이다. 증상: compute 디스패치가 userspace 에미터에서 모두 실패(`nmv2-err … nm_pm4_a740_emit_batch_inprocess status=-1`). 그래서 CoreImage(설정 아이콘), WindowServer 블러·그림자가 깨졌고 창 끌기가 느렸다. `[gpu submit rejected] stage=15 bytes=f20`은 새 0xf20 구조체를 먼저 시도했다가 0xc20으로 내려가는 정상 동작이다.
+  - **CI 버그: `git apply`가 저장소 안(.work)에서 `diff --git` 패치를 조용히 건너뛰었다**(0044, 0053 → 0046에서 `_everPurgeable` 미선언). `GIT_CEILING_DIRECTORIES` + `--no-index` + "Skipped patch" 검사로 고쳤다(build-tb710fu-native-metal-v2.py).
+  - 새 addon: run 51615775571(Intel) 번들(CDHash `320a04d9…`)만 v55 addon에 교체(펌웨어·순서는 그대로, scratchpad `addonmerge.py`) → 21개 파일, 30,085,784 B. trust cache는 `trust-append-module.py`로 새 CDHash 모듈을 덧붙였다(6 → 7 모듈). 커널은 덧붙인 모듈을 받아들였다.
+  - **RAM 5 GiB**: ADT `dram-size`·`darwinboot-memory-size` 0xc0000000 → 0x140000000(비공개 `adt-tb19-5g`). UEFI RAM_High 행은 이미 5 GiB라 ADT만 바꾸면 된다. 실기 `hw.memsize` 5368692736.
+  - 결과: 창 끌기 랙이 없어졌다. CoreImage GPU 블러(디스패치 8건) rc=0, 픽셀 정확. **주의: JXA로 Metal compute를 직접 부르면 MTLSize 구조체가 제대로 안 넘어가 가짜 실패가 난다.** 시험은 CoreImage로 한다.
+  - CPU CoreImage 우회책(`CI_ENABLE_METAL_GPU=0` LaunchAgent)은 해제했다(`~/Library/LaunchAgents.disabled/`로 옮김). 절전 방지는 `local.tb710fu.caffeinate`(caffeinate -dimsu)로 걸었다.
+  - 남은 GPU 로그: `MTLBinaryArchive is unsupported`(셰이더 캐시 미지원, 앱이 바로 컴파일로 내려감, 정상), `newBufferNoCopy -> nil (ptr=0)`(앱이 null 포인터를 넘김).
+  - 진단 패치 0054: pm4-a740의 모든 `NM_EMIT_ERR_*` 반환에 실패 지점을 기록하고 `nmv2-err`에 `site=파일:줄`을 붙인다. 동작 변화 없음.
+  - SSH: `bmk@192.168.45.212`, 키는 비공개 `ssh/tb710fu_mac`. macOS에서는 zsh 내장 `log` 대신 `/usr/bin/log`를 쓴다.
 
 ## 6. 아직 모르는 것
 
