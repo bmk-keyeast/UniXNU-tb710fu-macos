@@ -250,6 +250,14 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 남은 GPU 로그: `MTLBinaryArchive is unsupported`(셰이더 캐시 미지원, 앱이 바로 컴파일로 내려감, 정상), `newBufferNoCopy -> nil (ptr=0)`(앱이 null 포인터를 넘김).
   - 진단 패치 0054: pm4-a740의 모든 `NM_EMIT_ERR_*` 반환에 실패 지점을 기록하고 `nmv2-err`에 `site=파일:줄`을 붙인다. 동작 변화 없음.
   - SSH: `bmk@192.168.45.212`, 키는 비공개 `ssh/tb710fu_mac`. macOS에서는 zsh 내장 `log` 대신 `/usr/bin/log`를 쓴다.
+- **12-25 RAM 6 GiB 창 (slot-b-6g-gpu-auto, 실기 성공 `hw.memsize` 6041 MiB)**
+  - 커널은 그대로다. DarwinBoot가 창 안에서 UEFI Conv가 아닌 구간을 `darwinboot-memory-excluded`(64칸)로 넘기고 XNU가 건너뛴다(docs/MEMORY_MAP_8GB.md 6–7절).
+  - slot b 펌웨어(carrier FD)에는 이미 `RAM_Mid0` 0x880000000+0x2FB00000, `RAM_Mid1` 0x8B0000000+0x9F00000이 Conv로 있다(boot_b.img gzip FD에서 확인).
+  - ADT만 바꿨다: `dram-base` 0x8C0000000 → 0x880000000, `dram-size`·`darwinboot-memory-size` 0x140000000 → 0x180000000(비공개 `adt-tb19-6g`). 창은 0x880004000부터, 구멍 5 MiB + 97 MiB + 꼬리 16 KiB 제외, 예측 6042 MiB.
+  - 메모리 맵 검사기(scripts/check-tb710fu-memory-map.py)는 live.dts 텍스트를 요구해서, live FDT dtb + MemoryMapLib.c로 같은 대조를 직접 했다(창 안 Conv ⊂ System RAM, reserved-memory 겹침 없음).
+  - 메뉴 기본값: unixnu.toml `default = "xnu"`, `timeout = 5`.
+  - 안드로이드 KSU 모듈 `tb710fu_switch_to_macos`(Reboot to macOS): HAL setActiveBootSlot(1) 뒤 재부팅. 재시도는 HAL 기본 7회.
+  - 다음 단계(약 6.3 GiB): 하위 뱅크 DXE_Heap 432 MiB를 창 밖 메모리로 채택(sheng 방식). `dram-base`를 0x80000000으로, DBI_Dump(0xA6100000, 15 MiB, MMAP_IO)는 반드시 제외.
 
 ## 6. 아직 모르는 것
 
