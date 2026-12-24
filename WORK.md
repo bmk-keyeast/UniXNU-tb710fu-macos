@@ -194,6 +194,9 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 - **12-24 7~9번째 부팅: `_arm_init` 이분 탐색** (stage 4 = `--reset-after SYMBOL`: `_arm_init` 안 N번째 `bl SYMBOL`을 cave로 돌려 호출 뒤 6초 대기 후 PSCI 리셋. 재부팅 = 그 호출을 통과). 스크립트: scratchpad `mkprobe.sh TAG SYMBOL` (패치→봉인→LZMA(안 들어가면 preset 5)→`fat_replace`→`prep_slot_b`), `write_arm_reboot.sh SLOTDIR` (안드로이드 대기→쓰기·검증→0x3F→재부팅).
   - `_serial_init` 뒤 리셋: **멈춤**. `_arm_vm_init` 뒤: **멈춤**. `_processor_bootstrap` 뒤: **멈춤**. 따라서 멈춤은 `_arm_init` 시작~`_processor_bootstrap` 사이다 (PE_init_platform, configure_*_apple_regs, ml_parse_cpu_topology, cpu_bootstrap, rtclock_early_init, kernel_startup_bootstrap, cpu_init 등).
   - 아직 stage 4 자체가 동작하는지 검증되지 않았다(세 번 모두 멈춤). 다음은 `_PE_init_platform` 첫 호출 뒤; 그것도 멈추면 `_arm_init`의 첫 호출로 메커니즘부터 확인한다.
+  - `_PE_init_platform` 뒤: **리셋**(stage 4 동작 확인). `_ml_get_boot_cpu_number` 뒤: 리셋. `_rtclock_early_init` 뒤: 리셋. `_kernel_startup_bootstrap` 뒤: 리셋. 남은 것은 `timer_call_init`, `cpu_init`, `processor_bootstrap`.
+  - **원인 후보(유력): ADT `/cpus`에 `cluster-type`이 없다.** `ml_parse_cpu_topology`는 없으면 0으로 두고, `processor_bootstrap` → `psets_create_for_cluster`는 1(E)/2(P)/3만 받아 그 밖은 `panic("Unexpected cluster type %d")`(콘솔 전이라 화면은 그냥 멈춤). patches/xnu/core/0023(AMP Edge)은 ADT에 cpu0='E', cpu1..5='P'가 있다고 전제한다. 생성기는 DTS의 `unixnu,cluster-type`이 있을 때만 넣는데, 재구성한 dts/tb710fu.dts에 빠져 있었다 → 추가함.
+  - 12-24 10번째 부팅: 설치된 ADT에 cluster-type만 넣은 것(scratchpad `adt_cluster.py`, 17,104→17,344 B, verify_adt/check_adt_identity PASS), 원래 커널, 3 GiB, 색 띠 FD. 슬롯 b 재시도는 이제 `slot-b-retry.py --write 1`로 1회(boot_b 0x0F).
   - 우리 ADT는 노드 7개(chosen, cpus, psci, arm-io(intc만), defaults, options, product)이고 cpu 노드에는 reg/state/compatible/timebase-frequency만 있다. upstream 문서의 hardware-proven sidecar는 16,868 B, 우리는 17,104 B. upstream 증거(docs/evidence/kernel-adt-*.json)에 따르면 그들의 ADT 입력은 `.local/adt/adt-input4.dtb`(비공개)였다.
 
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
