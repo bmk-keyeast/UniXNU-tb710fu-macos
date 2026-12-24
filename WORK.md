@@ -208,6 +208,13 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - TODO: payload 파이프라인(ci_payload/board.toml)에 vroot + RootPolicies를 정식으로 넣기.
   - 우리 ADT는 노드 7개(chosen, cpus, psci, arm-io(intc만), defaults, options, product)이고 cpu 노드에는 reg/state/compatible/timebase-frequency만 있다. upstream 문서의 hardware-proven sidecar는 16,868 B, 우리는 17,104 B. upstream 증거(docs/evidence/kernel-adt-*.json)에 따르면 그들의 ADT 입력은 `.local/adt/adt-input4.dtb`(비공개)였다.
 
+- 2026-12-24/25 (6 GiB 실사용 단계):
+  - 트랙패드: 버튼을 누른 채 두 번째 손가락으로 끌면 포인터가 멈추던 문제(접점 2개면 무조건 스크롤) → a0c578d. 버튼이 눌려 있으면 가장 많이 움직인 접점으로 포인터 이동. prelink 51637631277(Intel) 성공, 같은 레시피(probe_fileset --no-reset → probe_klog --extra-args "wifi=5 bt=4 tb710fu-cdc=1", 심볼은 fileset com.apple.kernel LC_SYMTAB pickle)로 `slot-b-6g-tp` 생성, VERIFY PASS, 실기 미검증.
+  - probe_bands --panic-text와 probe_klog는 같은 cave(ENTRY+0x200..0xB70)를 써서 함께 넣을 수 없다. 사진 앱 실행 중 패닉(글자 없이 즉시 재부팅, 로그 없음)은 원인 미확인.
+  - 화면 키보드: `tools/macos/tb710fu-osk.js` + `tb710fu-osk.plist`(LaunchAgent local.tb710fu.osk). 분할·숫자 줄·유리 배경, 입력칸 포커스 시 표시, 포고 키보드 부착 시 숨김. 한/영은 별도 osascript 프로세스에서 TIS 전환(앱 안에서 호출하면 자기 입력 문맥만 바뀜).
+  - macOS 27에서 "손쉬운 사용" 권한은 "기기 제어 및 데이터 접근"으로 이름이 바뀜. sshd-keygen-wrapper에 화면 녹화·기기 제어 권한을 주면 SSH로 화면 캡처와 탭 시험 가능.
+  - 백그라운드 분석 서비스 19개를 사용자 도메인에서 disable(photoanalysisd, mediaanalysisd, knowledge-agent 등).
+
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
 - 우리와 같은 방식이다.
