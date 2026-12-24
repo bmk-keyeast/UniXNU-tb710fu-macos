@@ -1,0 +1,2897 @@
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -696,7 +696,7 @@
+     if (!out_layout || width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u ||
+         mip_levels == 0 || mip_levels > NM_A740_MAX_MIP_LEVELS ||
+         array_layers == 0 || array_layers > 2048u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     uint32_t bw = 1u, bh = 1u;
+     tex_format_block_dims(pixel_format, bw, bh);
+@@ -715,15 +715,15 @@
+     const uint64_t raw_pitch0 = nblocksx0 * static_cast<uint64_t>(cpp);
+     const uint64_t min_pitch0_64 = (raw_pitch0 + (kPitchAlign - 1u)) & ~static_cast<uint64_t>(kPitchAlign - 1u);
+     if (min_pitch0_64 == 0 || min_pitch0_64 > 0x0FFFFFC0ULL) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     uint32_t pitch0 = static_cast<uint32_t>(min_pitch0_64);
+     if (pitch0_override != 0u) {
+         if ((pitch0_override & (kPitchAlign - 1u)) != 0u || pitch0_override < pitch0) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         if (pitch0_override > 0x0FFFFFC0u) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         pitch0 = pitch0_override;
+     }
+@@ -737,7 +737,7 @@
+         const uint32_t pitch_l = (min_p + (kPitchAlign - 1u)) & ~(kPitchAlign - 1u);
+         const uint64_t size_l = static_cast<uint64_t>(pitch_l) * static_cast<uint64_t>(h_eff);
+         if (offset > UINT32_MAX - size_l) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         out_layout->level_offset[lvl] = static_cast<uint32_t>(offset);
+         out_layout->level_pitch[lvl] = pitch_l;
+@@ -746,7 +746,7 @@
+     }
+     const uint64_t layer_sz = (offset + 4095ULL) & ~4095ULL;
+     if (layer_sz == 0 || layer_sz > 0xFFFFF000ULL) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     const uint64_t total_bytes = layer_sz * static_cast<uint64_t>(array_layers);
+ 
+@@ -776,12 +776,12 @@
+     if (!out_layout || width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u ||
+         mip_levels == 0 || mip_levels > NM_A740_MAX_MIP_LEVELS ||
+         array_layers == 0 || array_layers > 2048u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+         pixel_format == NM_FMT_YCBCR_420V || pixel_format == NM_FMT_YCBCR_420F ||
+         pixel_format == NM_FMT_YCBCR_P010) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     NmA740Tiled63Layout base_t{};
+     NmEmitStatus tst = nm_a740_compute_tiled63_layout(width0, height0, pixel_format, 1u, 1u, &base_t);
+@@ -795,10 +795,10 @@
+     uint32_t pitch0 = base_t.pixel_pitch;
+     if (pitch0_override != 0u) {
+         if ((pitch0_override % pitch_align) != 0u || pitch0_override < pitch0) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         if (pitch0_override > 0x3FFFC0u) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         pitch0 = pitch0_override;
+     }
+@@ -813,7 +813,7 @@
+         const uint32_t pitch_l = ((min_p + pitch_align - 1u) / pitch_align) * pitch_align;
+         const uint64_t size_l = static_cast<uint64_t>(pitch_l) * static_cast<uint64_t>(h_eff);
+         if (offset > UINT32_MAX - size_l) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         out_layout->level_offset[lvl] = static_cast<uint32_t>(offset);
+         out_layout->level_pitch[lvl] = pitch_l;
+@@ -822,7 +822,7 @@
+     }
+     const uint64_t layer_sz = (offset + 4095ULL) & ~4095ULL;
+     if (layer_sz == 0 || layer_sz > 0xFFFFF000ULL) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     out_layout->width0 = width0;
+     out_layout->height0 = height0;
+@@ -846,10 +846,10 @@
+ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                             uint32_t out_dwords[16]) {
+     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if ((gpu_va & 0x1ULL) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+ 
+     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+@@ -910,7 +910,7 @@
+ NmEmitStatus nm_a740_pack_buffer_u8_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                                uint32_t out_dwords[16]) {
+     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+     // Match Mesa fd6_view.cc:601-618 for PIPE_FORMAT_R8_UINT buffer views (A6XX_TEX_BUFFER):
+@@ -949,10 +949,10 @@
+ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                          uint32_t out_dwords[16]) {
+     if (!out_dwords || gpu_va == 0 || size_bytes == 0) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if ((gpu_va & 0xFULL) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+     // Match Mesa tu_descriptor_set.cc:1170-1186: A6XX_UBO_0/1 for bindless ldc.u/ldc.k (#203.1).
+@@ -977,7 +977,7 @@
+                                                 float min_lod_clamp,
+                                                 uint32_t out_dwords[16]) {
+     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     enum a6xx_tex_swiz base_swiz[4];
+     format_default_swizzle(params->pixel_format, base_swiz);
+@@ -990,13 +990,13 @@
+             !map_swizzle_channel(swizzle_rgba[1], base_swiz, 1, swiz_y) ||
+             !map_swizzle_channel(swizzle_rgba[2], base_swiz, 2, swiz_z) ||
+             !map_swizzle_channel(swizzle_rgba[3], base_swiz, 3, swiz_w)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+     if (params->layout != NM_LAYOUT_LINEAR &&
+         params->layout != NM_LAYOUT_TILED_6_3 &&
+         params->layout != NM_LAYOUT_UBWC_4) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     enum a6xx_format hw_fmt = FMT6_NONE;
+@@ -1019,11 +1019,11 @@
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         if ((params->gpu_va % elem_size) != 0ULL) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         const uint32_t elements = params->width;
+         if (elements == 0u || elements > (1u << 27u)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         const uint64_t base_iova = params->gpu_va & ~0x3FULL;
+         const uint32_t texel_offset = static_cast<uint32_t>((params->gpu_va & 0x3FULL) / elem_size);
+@@ -1052,10 +1052,10 @@
+ 
+     const bool is_ubwc = (params->layout == NM_LAYOUT_UBWC_4);
+     if ((params->gpu_va & 0x3FULL) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if (params->width > 16384u || params->height > 16384u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     uint32_t comp_bw = 1u, comp_bh = 1u;
+@@ -1063,13 +1063,13 @@
+     const bool is_compressed = (comp_bw > 1u || comp_bh > 1u);
+ 
+     if (params->stride_bytes == 0 || (params->stride_bytes & 0x3Fu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if (is_compressed) {
+         const uint32_t block_bytes = tex_format_block_bytes(params->pixel_format);
+         const uint32_t min_row = ((params->width + comp_bw - 1u) / comp_bw) * block_bytes;
+         if (params->stride_bytes < min_row) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+     }
+     if (is_ycbcr_2plane) {
+@@ -1078,7 +1078,7 @@
+         }
+         if (params->plane1_gpu_va == 0 || (params->plane1_gpu_va & 0x3FULL) != 0 ||
+             params->plane1_stride_bytes == 0 || (params->plane1_stride_bytes & 0x3Fu) != 0) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         if (params->tex_type == NM_A740_TEX_3D) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -1094,7 +1094,7 @@
+         case NM_A740_TEX_CUBE:     hw_type = A6XX_TEX_CUBE; break;
+         case NM_A740_TEX_3D:       hw_type = A6XX_TEX_3D; break;
+         case NM_A740_TEX_BUFFER:   hw_type = A6XX_TEX_BUFFER; break;
+-        default:                   return NM_EMIT_ERR_INVALID_ARGUMENT;
++        default:                   return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     const uint32_t samples = params->sample_count ? params->sample_count : 1u;
+@@ -1112,19 +1112,19 @@
+ 
+     const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
+     if (mips > 15u || (is_ycbcr_2plane && mips > 1u)) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     const uint32_t total_layers = params->depth_or_layers ? params->depth_or_layers : 1u;
+     uint32_t depth = total_layers;
+     if (params->tex_type == NM_A740_TEX_CUBE) {
+         if ((depth % 6u) != 0) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         depth /= 6u;
+     }
+     if (depth == 0 || depth > 2048u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     NmA740Ubwc4Layout ubwc{};
+@@ -1151,7 +1151,7 @@
+                 params->ubwc_flag_array_pitch == 0u ||
+                 (params->ubwc_flag_array_pitch & (NM_A740_UBWC_FLAG_PLANE_ALIGN - 1u)) != 0u ||
+                 (((static_cast<uint64_t>(params->ubwc_flag_array_pitch) >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL) {
+-                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+             }
+             uint32_t bw = 0u, bh = 0u, cpp = 0u, pa_rel = 0u, h_align = 0u;
+             NmEmitStatus fst = nm_a740_ubwc4_format_info(
+@@ -1163,7 +1163,7 @@
+             const uint64_t min_pitch =
+                 ((static_cast<uint64_t>(params->width) * cpp) + pa_bytes - 1ULL) / pa_bytes * pa_bytes;
+             if (params->stride_bytes < min_pitch || (params->stride_bytes % pa_bytes) != 0u) {
+-                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+             }
+             auto ceil_log2 = [](uint32_t v) -> uint32_t {
+                 if (v <= 1u) return 0u;
+@@ -1206,7 +1206,7 @@
+             // emitter.cpp) dropped whole WindowServer command buffers.
+             if (params->array_pitch_bytes != 0 && total_layers > 1u &&
+                 params->array_pitch_bytes != ubwc.pixel_layer_size) {
+-                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+             }
+             pitchalign_rel = ubwc.pitchalign_rel;
+             pixel_va = params->gpu_va + ubwc.pixel_offset;
+@@ -1248,7 +1248,7 @@
+         if (single_layer_2d) {
+             eff_array_pitch_param = 0u;
+         } else {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+     }
+     uint32_t desc_bw = 1u, desc_bh = 1u;
+@@ -1405,7 +1405,7 @@
+ 
+ NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+     if (!out_dwords) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+     // Match Mesa Turnip tu_null_descriptor for A6xx/A7xx: legal FMT6_8_8_8_8_UNORM +
+@@ -1428,7 +1428,7 @@
+ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                              uint32_t out_dwords[16]) {
+     if (!params || !out_dwords) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2262,7 +2262,7 @@
+             }
+             case NM_CMD_BIND_RENDER_PIPELINE: {
+                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmRenderPipelinePayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint64_t sds_va = c.inline_args[2];
+                 const uint64_t sds_dw_raw = c.inline_args[3];
+@@ -2270,10 +2270,10 @@
+                 if ((sds_va != 0ULL || sds_dw_raw != 0ULL) &&
+                     (sds_va == 0ULL || (sds_va & 0xFULL) != 0ULL ||
+                      sds_dw_raw == 0ULL || sds_dw_raw > 0xFFFFULL)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (bin_sds_dw_raw > 0xFFFFULL || (bin_sds_dw_raw != 0ULL && sds_va == 0ULL)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
+                 const uint32_t inline_bin_sds_dwords = static_cast<uint32_t>(bin_sds_dw_raw);
+@@ -2632,7 +2632,7 @@
+                 if (!dst_writer.in_pass() ||
+                     c.payload_bytes < sizeof(NmViewportScissorPayload) ||
+                     (c.payload_bytes % sizeof(NmViewportScissorPayload)) != 0u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint8_t *cur_vp_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                 if (pstate.last_vp_valid &&
+@@ -2643,7 +2643,7 @@
+                 }
+                 const uint32_t count = c.payload_bytes / static_cast<uint32_t>(sizeof(NmViewportScissorPayload));
+                 if (count == 0u || count > 16u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 NmViewportScissorPayload vps[16]{};
+                 std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
+@@ -2662,7 +2662,7 @@
+             }
+             case NM_CMD_SET_VERTEX_BUFFERS: {
+                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmVertexInputPayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint8_t *cur_vi_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                 if (pstate.last_vi_valid &&
+@@ -2759,7 +2759,7 @@
+             }
+             case NM_CMD_SET_DEPTH_STENCIL_STATE: {
+                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmDepthStencilPayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 NmDepthStencilPayload ds{};
+                 std::memcpy(&ds, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(ds));
+@@ -2811,7 +2811,7 @@
+                 return rs;
+             }
+             case NM_CMD_SET_DEPTH_BIAS: {
+-                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 if (pstate.last_dbias_valid &&
+                     pstate.last_dbias_a0 == c.inline_args[0] &&
+                     pstate.last_dbias_a1 == c.inline_args[1] &&
+@@ -2848,19 +2848,19 @@
+                 return rs;
+             }
+             case NM_CMD_SET_VISIBILITY_RESULT: {
+-                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 if (pstate.binning_only) return NM_EMIT_OK;
+                 const uint32_t new_mode = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                 const uint64_t new_offset = c.inline_args[1];
+                 if (new_mode > NM_VISIBILITY_RESULT_COUNTING) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (new_mode != NM_VISIBILITY_RESULT_DISABLED) {
+-                    if (pstate.oq_vis_buf_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
+-                    if ((new_offset & 7ULL) != 0ULL) return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    if (pstate.oq_vis_buf_va == 0ULL) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
++                    if ((new_offset & 7ULL) != 0ULL) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     if (new_offset > pstate.oq_vis_buf_size ||
+                         pstate.oq_vis_buf_size - new_offset < 8ULL) {
+-                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                     }
+                 }
+                 if (new_mode == pstate.oq_mode &&
+@@ -2879,14 +2879,14 @@
+                 }
+                 int32_t new_slot_idx = -1;
+                 if (new_mode != NM_VISIBILITY_RESULT_DISABLED) {
+-                    if (!pstate.oq_slots) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    if (!pstate.oq_slots) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                     for (size_t si = 0; si < pstate.oq_slots->size(); ++si) {
+                         if ((*pstate.oq_slots)[si].offset == new_offset) {
+                             new_slot_idx = static_cast<int32_t>(si);
+                             break;
+                         }
+                     }
+-                    if (new_slot_idx < 0) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    if (new_slot_idx < 0) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const bool now_active = (new_slot_idx >= 0);
+                 pstate.oq_mode = new_mode;
+@@ -2902,7 +2902,7 @@
+                 return NM_EMIT_OK;
+             }
+             case NM_CMD_SET_BLEND_COLOR: {
+-                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 if (pstate.binning_only) return NM_EMIT_OK;
+                 if (pstate.last_blend_valid &&
+                     pstate.last_blend_a0 == c.inline_args[0] &&
+@@ -2934,8 +2934,8 @@
+                 const uint32_t stage = static_cast<uint32_t>(c.inline_args[0]);
+                 const uint32_t dst_off = static_cast<uint32_t>(c.inline_args[1]);
+                 const bool is_indirect = (c.payload_bytes == 0u && c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL);
+-                if (record_only && stage == 5u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+-                if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (record_only && stage == 5u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
++                if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 // Adreno 7XX BINNING_PASS forbids CP_LOAD_STATE6_FRAG (FS stage == 4); skip FS constants in VSC binning IB!
+                 if (pstate.binning_only && stage == 4u) return NM_EMIT_OK;
+                 if (is_indirect) {
+@@ -3017,7 +3017,7 @@
+                                                c.payload_bytes);
+             }
+             case NM_CMD_SET_GRAPHICS_BINDLESS: {
+-                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 const uint32_t slot = static_cast<uint32_t>(c.inline_args[0]);
+                 const uint64_t bl_va = c.inline_args[1];
+                 if (pstate.binning_only && slot == 1u) return NM_EMIT_OK;
+@@ -3101,8 +3101,8 @@
+                 const uint32_t ubo_idx = static_cast<uint32_t>(c.inline_args[1]);
+                 const uint64_t ubo_va = c.inline_args[2];
+                 const uint64_t ubo_bytes = c.inline_args[3];
+-                if (record_only && stage == 5u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+-                if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (record_only && stage == 5u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
++                if (stage != 5u && !dst_writer.in_pass()) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 // Adreno 7XX BINNING_PASS forbids CP_LOAD_STATE6_FRAG (FS stage == 4); skip FS UBOs in VSC binning IB!
+                 if (pstate.binning_only && stage == 4u) return NM_EMIT_OK;
+                 const bool track_gfx_ubo = (stage == 0u || stage == 4u) && ubo_idx < 16u;
+@@ -3140,7 +3140,7 @@
+             }
+             case NM_CMD_SET_FS_PREFETCH: {
+                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmFsPrefetchPayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (pstate.binning_only) return NM_EMIT_OK;
+                 const uint8_t *cur_pf_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+@@ -3183,7 +3183,7 @@
+                 return rs;
+             }
+             case NM_CMD_DRAW_PRIMITIVES: {
+-                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 const uint32_t prim_type = static_cast<uint32_t>(c.inline_args[0]);
+                 const uint32_t vstart = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                 const uint32_t vcount = static_cast<uint32_t>(c.inline_args[1] >> 32);
+@@ -3244,7 +3244,7 @@
+                                             emit_vfd_idx, emit_vfd_inst, emit_vs_dp);
+             }
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES: {
+-                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 const uint64_t idx_va = c.inline_args[0];
+                 const uint32_t prim_type = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                 const uint32_t idx_type = static_cast<uint32_t>(c.inline_args[1] >> 32);
+@@ -3257,7 +3257,7 @@
+                 bool pr_has_custom = false;
+                 uint32_t pr_custom_idx = 0u;
+                 if (c.payload_bytes > 0u) {
+-                    if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    if (c.payload_bytes < 8u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     uint32_t pr_words[2]{};
+                     std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+                     pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
+@@ -3331,7 +3331,7 @@
+                                                     emit_vfd_idx, emit_vfd_inst, emit_vs_dp);
+             }
+             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: {
+-                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 const uint64_t indirect_va = c.inline_args[0];
+                 const uint32_t prim_type = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32);
+@@ -3375,7 +3375,7 @@
+                 return emit_draw_primitives_indirect(dst_writer, prim_type, indirect_va, draw_count, stride, dst_off, need_wfm, emit_pr);
+             }
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+-                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!dst_writer.in_pass() || !pstate.pipe_bound) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 const uint64_t idx_va = c.inline_args[0];
+                 const uint64_t indirect_va = c.inline_args[1];
+                 const uint32_t prim_type = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+@@ -3387,7 +3387,7 @@
+                 bool pr_has_custom = false;
+                 uint32_t pr_custom_idx = 0u;
+                 if (c.payload_bytes > 0u) {
+-                    if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    if (c.payload_bytes < 8u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     uint32_t pr_words[2]{};
+                     std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+                     pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
+@@ -3495,12 +3495,12 @@
+                             return NM_EMIT_OK;
+                         }
+                         if (!pstate.gmem_rp || !pstate.gmem_plan) {
+-                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                         }
+                         return emit_gmem_inpass_ds_clear(dst_writer, *pstate.gmem_rp, *pstate.gmem_plan,
+                                                          pstate.gmem_clip, clr_d, clr_s, d_bits, s_val);
+                     }
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
+                 if (!record_only) {
+@@ -3538,7 +3538,7 @@
+                 return dst_writer.emit_a740_barrier(flush, inv, false);
+             }
+             default:
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     };
+ 
+@@ -3724,6 +3724,7 @@
+         g_pm4_last_ci = ci;
+         g_pm4_last_op = cmd.opcode;
+         g_pm4_last_tag = "cmd";
++        ::nm::pm4::emit_set_current_command(ci, cmd.opcode);
+         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
+             st = ensure_sysmem_ccu_mode();
+             if (st != NM_EMIT_OK) return st;
+@@ -3776,7 +3777,7 @@
+                 active_sysmem_resolve_mask = 0u;
+                 if (cmd.payload_bytes > 0) {
+                     if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload)) {
+-                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     }
+                     NmRenderPassBeginPayload rp{};
+                     std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
+@@ -3784,7 +3785,7 @@
+                     g_pm4_has_rp = true;
+                     g_pm4_last_tag = "begin_pass";
+                     if (rp.color_count > 8u) {
+-                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                     }
+ 
+                     // Parse trailing resolve targets ordered by ascending color attachment index
+@@ -3796,7 +3797,7 @@
+                         if (rp.colors[i].pixel_format != NM_FMT_NONE &&
+                             (rp.colors[i].flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) != 0u) {
+                             if (cmd.payload_bytes < resolve_cursor + sizeof(NmRenderPassAttachmentDesc)) {
+-                                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                             }
+                             std::memcpy(&resolve_colors[i],
+                                         batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
+@@ -3810,7 +3811,7 @@
+                     if (rp.has_depth_stencil &&
+                         (rp.depth_stencil.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u) {
+                         if (cmd.payload_bytes < resolve_cursor + sizeof(NmRenderPassAttachmentDesc)) {
+-                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                         }
+                         std::memcpy(&sep_stencil,
+                                     batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
+@@ -3825,10 +3826,10 @@
+                     // (`oq_vis_va != 0`); passes without OQ skip this loop completely (zero overhead).
+                     if (oq_vis_va != 0ULL) {
+                         if ((oq_vis_va & 7ULL) != 0ULL) {
+-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                         }
+                         if (oq_vis_bytes < 8ULL || oq_vis_va > UINT64_MAX - oq_vis_bytes) {
+-                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                         }
+                         cur_pass_oq.vis_buf_va = oq_vis_va;
+                         cur_pass_oq.vis_buf_size = oq_vis_bytes;
+@@ -3836,11 +3837,11 @@
+                         for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
+                             const auto &oc = commands[j];
+                             if (oc.opcode == NM_CMD_BEGIN_PASS) {
+-                                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                             }
+                             if (oc.opcode == NM_CMD_END_PASS) {
+                                 if (static_cast<uint32_t>(oc.inline_args[0]) != pass_id) {
+-                                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                                 }
+                                 break;
+                             }
+@@ -3848,14 +3849,14 @@
+                                 const uint32_t om = static_cast<uint32_t>(oc.inline_args[0] & 0xFFFFFFFFu);
+                                 const uint64_t ooff = oc.inline_args[1];
+                                 if (om > NM_VISIBILITY_RESULT_COUNTING) {
+-                                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                                 }
+                                 if (om != NM_VISIBILITY_RESULT_DISABLED) {
+                                     if ((ooff & 7ULL) != 0ULL) {
+-                                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                                     }
+                                     if (ooff > oq_vis_bytes || oq_vis_bytes - ooff < 8ULL) {
+-                                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                                     }
+                                     const int32_t ex = cur_pass_oq.find_slot(ooff);
+                                     if (ex >= 0) {
+@@ -3874,13 +3875,13 @@
+                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                             }
+                             if ((limits.oq_scratch_va & 31ULL) != 0ULL) {
+-                                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                             }
+                             const uint64_t need_oq_bytes =
+                                 static_cast<uint64_t>(cur_pass_oq.slots.size()) * 32ULL;
+                             if (need_oq_bytes > static_cast<uint64_t>(limits.oq_scratch_bytes) ||
+                                 limits.oq_scratch_va > UINT64_MAX - need_oq_bytes) {
+-                                return NM_EMIT_ERR_OUT_OF_CAPACITY;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+                             }
+                         }
+                     }
+@@ -3980,7 +3981,7 @@
+                                 (64ULL + per_att_dw * static_cast<uint64_t>(cleared_atts)) +
+                             128ULL;
+                         if (pre_dw > limits.max_dwords_per_ib) {
+-                            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+                         }
+                         out->est_dwords = static_cast<uint32_t>(pre_dw);
+                         return NM_EMIT_OK;
+@@ -4107,10 +4108,10 @@
+                     }
+ 
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+-                        if (gmem_end_ci == hdr.command_count) return NM_EMIT_ERR_UNSPLITTABLE_PASS;
++                        if (gmem_end_ci == hdr.command_count) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSPLITTABLE_PASS);
+                         if (commands[gmem_end_ci].opcode != NM_CMD_END_PASS ||
+                             static_cast<uint32_t>(commands[gmem_end_ci].inline_args[0]) != pass_id)
+-                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+ 
+                         // Zero-draw multi-tile GMEM no-op render pass elision (after tile planning &
+                         // validation): a multi-tile GMEM pass with no draws, no clear, no resolve,
+@@ -6491,14 +6492,14 @@
+                             if (can_fallback_to_sysmem(rp)) {
+                                 fallback_sysmem = true;
+                             } else {
+-                                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                             }
+                         } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
+                             if (log_vsc_enabled()) g_vsc_diag_unsafe_mt.fetch_add(1u, std::memory_order_relaxed);
+                             if (can_fallback_to_sysmem(rp)) {
+                                 fallback_sysmem = true;
+                             } else {
+-                                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                             }
+                         } else if (gmem_budget.combined_words + sds_pool_ib2_dw + 74ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > UINT32_MAX ||
+                                    gmem_budget.combined_words + sds_pool_ib2_dw + 74ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > limits.max_dwords_per_ib) {
+@@ -6506,7 +6507,7 @@
+                             if (can_fallback_to_sysmem(rp)) {
+                                 fallback_sysmem = true;
+                             } else {
+-                                return NM_EMIT_ERR_OUT_OF_CAPACITY;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+                             }
+                         } else {
+                             // If pre-VSC wanted to demote but Sysmem couldn't handle (e.g. MSAA),
+@@ -6515,7 +6516,7 @@
+                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
+                                 if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
+                                                                gmem_fb_desc_words, gmem_fb_tex_count)) {
+-                                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                                 }
+                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
+                             }
+@@ -7311,7 +7312,7 @@
+                                             !body_chunks[chunk_cursor].use_ib2 ||
+                                             sp.body_va_word_idx < body_chunks[chunk_cursor].start ||
+                                             sp.body_va_word_idx + 2u > body_chunks[chunk_cursor].start + body_chunks[chunk_cursor].count) {
+-                                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                                         }
+                                         dst_ib2_off = body_chunks[chunk_cursor].ib2_off +
+                                                       (sp.body_va_word_idx - body_chunks[chunk_cursor].start);
+@@ -7461,13 +7462,13 @@
+                             const uint32_t sys_fb_mask = facts.fb_mask;
+                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
+                                 g_pm4_last_tag = "sys_fb_layered";
+-                                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                             }
+                             if (sys_fb_mask != 0u) {
+                                 if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
+                                                                sys_fb_desc_words, sys_fb_tex_count)) {
+                                     g_pm4_last_tag = "sys_fb_pack";
+-                                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                                 }
+                                 sys_fb_raster_order = true;
+                                 if (sys_fb_tex_count > 0u && facts.fb_before_barrier) {
+@@ -7847,7 +7848,7 @@
+ 
+             case NM_CMD_END_PASS: {
+                 if (!writer.in_pass()) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint32_t pass_id = static_cast<uint32_t>(cmd.inline_args[0]);
+                 const uint32_t resolve_cnt = static_cast<uint32_t>(std::popcount(active_sysmem_resolve_mask));
+@@ -7980,10 +7981,10 @@
+             }
+ 
+             case NM_CMD_BIND_COMPUTE_PIPELINE: {
+-                if (cmd.resource_count < 1) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (cmd.resource_count < 1) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 const uint64_t shader_va = cmd.inline_args[0];
+                 if (shader_va == 0 || (shader_va & 0x1Fu) != 0) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 const auto &shader_desc = resources[cmd.resource_start];
+                 PersistentComputeState cs{};
+@@ -7995,7 +7996,7 @@
+                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
+                     cs.half_regs > 63u || cs.branchstack > 63u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 cs.shader_token = shader_desc.token;
+                 // Default instrlen from shader resource backing size (128B = 16-instr blocks).
+@@ -8011,7 +8012,7 @@
+ 
+                 if (cmd.payload_bytes > 0) {
+                     if (cmd.payload_bytes < sizeof(NmComputePipelineReflection)) {
+-                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     }
+                     NmComputePipelineReflection refl{};
+                     std::memcpy(&refl, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(refl));
+@@ -8021,7 +8022,7 @@
+                     //   0..2048 B -> 1 (2 KiB), ..., 31745..32768 B -> 31 (32 KiB).
+                     // Never exceeds 31, preventing bit-5 CONSTANTRAMMODE corruption (#179.5).
+                     if (refl.shared_size_bytes > 32768u) {
+-                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     }
+                     cs.shared_size_blocks = (refl.shared_size_bytes <= 2048u)
+                         ? 1u
+@@ -8052,7 +8053,7 @@
+                     cs.nuav = (refl.ntex_nsamp_nuav >> 16) & 0xFFu;
+                     // SP_CS_CONFIG bitfields: ntex [16:9] (0..255), nsamp [21:17] (0..31), nuav [28:22] (0..127).
+                     if (cs.nsamp > 31u || cs.nuav > 127u) {
+-                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     }
+                     cs.pvtmem_va = refl.pvtmem_va;
+                     cs.pvtmem_size_per_item = refl.pvtmem_size_per_item;
+@@ -8073,7 +8074,7 @@
+ 
+             case NM_CMD_DISPATCH_COMPUTE: {
+                 if (!writer.compute_state().valid) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
+                 const uint32_t gy = static_cast<uint32_t>(cmd.inline_args[0] >> 32);
+@@ -8085,33 +8086,33 @@
+                 const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
+                 const uint32_t raw_llz = static_cast<uint32_t>((cmd.inline_args[3] >> 32) & 0xFFFFu);
+                 if ((cmd.inline_args[3] >> 48) != 0ULL) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint64_t bindless_va = cmd.inline_args[4];
+ 
+                 if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
+                     lx > 1024 || ly > 1024 || lz > 64) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint64_t local_invocations =
+                     static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz);
+                 if (local_invocations > 1024u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint32_t llx = raw_llx ? raw_llx : lx;
+                 const uint32_t lly = raw_lly ? raw_lly : ly;
+                 const uint32_t llz = raw_llz ? raw_llz : lz;
+                 if (llx > lx || lly > ly || llz > lz) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint64_t gsx = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
+                 const uint64_t gsy = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
+                 const uint64_t gsz = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
+                 if (gsx > UINT32_MAX || gsy > UINT32_MAX || gsz > UINT32_MAX) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (bindless_va != 0 && (bindless_va & 0x3Fu) != 0) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+ 
+                 // Inline push constants padded up to 16-byte (vec4) units for CP_LOAD_STATE6_FRAG.
+@@ -8315,7 +8316,7 @@
+                 // Phase 3 Layer 6: Adreno 740 Indirect Compute Dispatch matching golden
+                 // `07_api_boundary__pid2909__sub5.txt:3232-3270` and Mesa `tu_cmd_buffer.cc:9586-9620,9884`.
+                 if (!writer.compute_state().valid) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint64_t indirect_va = cmd.inline_args[0];
+                 const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+@@ -8326,16 +8327,16 @@
+                 const uint64_t scratch_va = cmd.inline_args[4];
+ 
+                 if (indirect_va == 0 || (indirect_va & 3ULL) != 0ULL) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 if (lx == 0 || ly == 0 || lz == 0 || lx > 1024u || ly > 1024u || lz > 64u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (bindless_va != 0 && (bindless_va & 0x3FULL) != 0ULL) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+ 
+                 // A-P0.5 (Mesa tu_cmd_buffer.cc:9586-9620): CP_LOAD_STATE6_FRAG(SS6_INDIRECT)
+@@ -8354,7 +8355,7 @@
+                             const uint64_t off = indirect_va - res.gpu_addr.va;
+                             const uint64_t rem = res.gpu_addr.size_bytes - off;
+                             if (rem < 12ULL) {
+-                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                             }
+                             if (rem < 16ULL) {
+                                 has_16b_room = false;
+@@ -8368,7 +8369,7 @@
+                                 : NM_EMIT_ERR_INVALID_ALIGNMENT;
+                         }
+                         if ((scratch_va & 0xFULL) != 0ULL) {
+-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                         }
+                         need_scratch_copy = true;
+                     }
+@@ -8605,7 +8606,7 @@
+                 invalidate_lrz_dst_va(cmd, dst_va, size_bytes);
+                 const uint32_t fill_dword = static_cast<uint32_t>(cmd.inline_args[2]);
+                 if (dst_va == 0 || size_bytes == 0) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 // v228: Arbitrary 1-byte aligned fillBuffer directly on Adreno 750 A2D (FMT6_8_UINT)
+                 // so unaligned fills never seal batches or stall the serial submit thread on CPU fallback.
+@@ -8926,7 +8927,7 @@
+                 if (src_va == 0 || dst_va == 0 || size_bytes == 0) {
+                     fprintf(stderr, "[NM-PM4-ALIGN] BLIT_COPY_BUFFER src=0x%llx dst=0x%llx sz=%llu\n",
+                             (unsigned long long)src_va, (unsigned long long)dst_va, (unsigned long long)size_bytes);
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 const bool non_overlapping =
+                     (dst_va >= src_va + size_bytes) || (src_va >= dst_va + size_bytes);
+@@ -8952,7 +8953,7 @@
+                     if (!non_overlapping) {
+                         fprintf(stderr, "[NM-PM4-ALIGN] overlapping unaligned BLIT_COPY_BUFFER src=0x%llx dst=0x%llx sz=%llu\n",
+                                 (unsigned long long)src_va, (unsigned long long)dst_va, (unsigned long long)size_bytes);
+-                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     }
+                     const uint32_t zero_flags[3] = {0u, 0u, 0u};
+                     const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg;
+@@ -9447,18 +9448,18 @@
+ 
+                 if (layout != NM_LAYOUT_LINEAR && layout != NM_LAYOUT_TILED_6_3 &&
+                     layout != NM_LAYOUT_UBWC_4) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (dst_va == 0 || (dst_va & 0x3Fu) != 0 || width == 0 || height == 0 ||
+                     stride == 0 || (stride & 0x3Fu) != 0) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 enum a3xx_color_swap swap{};
+                 enum a6xx_2d_ifmt ifmt{};
+                 bool srgb = false;
+                 const enum a6xx_format hw_fmt = map_pixel_format(fmt, swap, ifmt, srgb);
+                 if (hw_fmt == FMT6_NONE) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 bool ubwc_flags = false;
+                 const enum a6xx_tile_mode tile_mode = map_tile_mode(layout, ubwc_flags);
+@@ -9471,7 +9472,7 @@
+                         const auto &res = resources[cmd.resource_start + r];
+                         if (res.gpu_addr.va == dst_va && res.gpu_addr.size_bytes != 0 &&
+                             res.gpu_addr.size_bytes < dst_ubwc.total_bo_bytes) {
+-                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                         }
+                     }
+                 }
+@@ -9609,7 +9610,7 @@
+                 // Phase 3 Layer 8A: Hardware A2D Buffer <-> Texture region copy (Linear, TILED_6_3, UBWC_4),
+                 // plus 4B-aligned CP_MEM_TO_MEM row copy when Linear <-> Linear is not 64B-aligned.
+                 if (cmd.payload_bytes < sizeof(NmBufferTextureCopyPayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 NmBufferTextureCopyPayload cp{};
+                 std::memcpy(&cp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(cp));
+@@ -9622,25 +9623,25 @@
+                     cp.tex_width == 0u || cp.tex_height == 0u ||
+                     cp.copy_width == 0u || cp.copy_height == 0u ||
+                     cp.buf_bytes_per_row == 0u || cp.tex_bytes_per_row == 0u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (static_cast<uint64_t>(cp.origin_x) + static_cast<uint64_t>(cp.copy_width) > cp.tex_width ||
+                     static_cast<uint64_t>(cp.origin_y) + static_cast<uint64_t>(cp.copy_height) > cp.tex_height) {
+-                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                 }
+                 if (cp.tex_layout != NM_LAYOUT_LINEAR &&
+                     cp.tex_layout != NM_LAYOUT_TILED_6_3 &&
+                     cp.tex_layout != NM_LAYOUT_UBWC_4) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 uint32_t bc_bw = 1u, bc_bh = 1u;
+                 const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format, bc_bw, bc_bh);
+                 if (bc_alias != NM_FMT_NONE) {
+                     if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
+-                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                     }
+                     if ((cp.origin_x % bc_bw) != 0u || (cp.origin_y % bc_bh) != 0u) {
+-                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     }
+                     cp.pixel_format = bc_alias;
+                     cp.tex_width = (cp.tex_width + bc_bw - 1u) / bc_bw;
+@@ -9656,12 +9657,12 @@
+                 const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
+                 const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
+                 if (hw_fmt == FMT6_NONE || bpp == 0u) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 const uint64_t row_bytes = static_cast<uint64_t>(cp.copy_width) * static_cast<uint64_t>(bpp);
+                 if (cp.buf_bytes_per_row < row_bytes ||
+                     cp.tex_bytes_per_row < static_cast<uint64_t>(cp.origin_x + cp.copy_width) * static_cast<uint64_t>(bpp)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+ 
+                 const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+@@ -9706,7 +9707,7 @@
+                         fprintf(stderr, "[NM-PM4-ALIGN] BLIT_B2T/T2B non-linear unaligned layout=%u buf=0x%llx tex=0x%llx bpr=%u tpr=%u\n",
+                                 cp.tex_layout, (unsigned long long)cp.buf_va, (unsigned long long)cp.tex_va,
+                                 cp.buf_bytes_per_row, cp.tex_bytes_per_row);
+-                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     }
+                     const uint64_t x_off_bytes = static_cast<uint64_t>(cp.origin_x) * static_cast<uint64_t>(bpp);
+                     if ((cp.buf_va & 3ULL) != 0ULL || (cp.tex_va & 3ULL) != 0ULL ||
+@@ -9716,7 +9717,7 @@
+                                 (unsigned long long)cp.buf_va, (unsigned long long)cp.tex_va,
+                                 (unsigned long long)x_off_bytes, (unsigned long long)row_bytes,
+                                 cp.buf_bytes_per_row, cp.tex_bytes_per_row);
+-                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     }
+                     const bool disable_b2t_cp_memcpy = sDisableCpMemcpy;
+                     const uint64_t buf_span_bytes =
+@@ -9891,7 +9892,7 @@
+                         ex_fp == 0u || (ex_fp & 63u) != 0u || ((ex_fp >> 6u) & 0xFFFFFF80u) != 0u ||
+                         ex_fls == 0u || (ex_fls & 4095u) != 0u ||
+                         (cp.tex_bytes_per_row % pa_bytes) != 0u) {
+-                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     }
+                     tex_pixel_va = ex_px;
+                     tex_flag_va = ex_fl;
+@@ -10087,12 +10088,12 @@
+                      src_layout != NM_LAYOUT_UBWC_4) ||
+                     (dst_layout != NM_LAYOUT_LINEAR && dst_layout != NM_LAYOUT_TILED_6_3 &&
+                      dst_layout != NM_LAYOUT_UBWC_4)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (src_va == 0 || dst_va == 0 || (src_va & 0x3Fu) != 0 || (dst_va & 0x3Fu) != 0 ||
+                     width == 0 || height == 0 || src_stride == 0 || dst_stride == 0 ||
+                     (src_stride & 0x3Fu) != 0 || (dst_stride & 0x3Fu) != 0) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 uint32_t src_bc_bw = 1u, src_bc_bh = 1u, dst_bc_bw = 1u, dst_bc_bh = 1u;
+                 const uint16_t src_bc_alias = bc_raw_copy_alias_format(src_fmt, src_bc_bw, src_bc_bh);
+@@ -10102,7 +10103,7 @@
+                         src_bc_alias != dst_bc_alias ||
+                         src_bc_bw != dst_bc_bw || src_bc_bh != dst_bc_bh ||
+                         src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
+-                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                     }
+                     if (src_layout == NM_LAYOUT_TILED_6_3) {
+                         NmA740Tiled63Layout tiled{};
+@@ -10123,7 +10124,7 @@
+                     const uint64_t min_row =
+                         static_cast<uint64_t>(width) * static_cast<uint64_t>(pixel_format_bpp(src_fmt));
+                     if (src_stride < min_row || dst_stride < min_row) {
+-                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     }
+                 }
+                 enum a3xx_color_swap src_swap{}, dst_swap{};
+@@ -10132,7 +10133,7 @@
+                 const auto raw_src_fmt = map_copy_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
+                 const auto raw_dst_fmt = map_copy_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
+                 if (raw_src_fmt == FMT6_NONE || raw_dst_fmt == FMT6_NONE) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
+                 // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
+@@ -10168,7 +10169,7 @@
+                             ((ex_cu.src_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
+                             ex_cu.src_flag_layer_size == 0u || (ex_cu.src_flag_layer_size & 4095u) != 0u ||
+                             (src_stride % pa_bytes) != 0u) {
+-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                         }
+                         src_pixel_va = ex_cu.src_pixel_va;
+                         src_flag_va = ex_cu.src_flag_va;
+@@ -10183,7 +10184,7 @@
+                             const auto &res = resources[cmd.resource_start + r];
+                             if (res.gpu_addr.va == src_va && res.gpu_addr.size_bytes != 0 &&
+                                 res.gpu_addr.size_bytes < src_ubwc_layout.total_bo_bytes) {
+-                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                             }
+                         }
+                         src_pixel_va = src_va + src_ubwc_layout.pixel_offset;
+@@ -10202,7 +10203,7 @@
+                             ((ex_cu.dst_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
+                             ex_cu.dst_flag_layer_size == 0u || (ex_cu.dst_flag_layer_size & 4095u) != 0u ||
+                             (dst_stride % pa_bytes) != 0u) {
+-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                         }
+                         dst_pixel_va = ex_cu.dst_pixel_va;
+                         dst_flag_va = ex_cu.dst_flag_va;
+@@ -10217,7 +10218,7 @@
+                             const auto &res = resources[cmd.resource_start + r];
+                             if (res.gpu_addr.va == dst_va && res.gpu_addr.size_bytes != 0 &&
+                                 res.gpu_addr.size_bytes < dst_ubwc_layout.total_bo_bytes) {
+-                                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                             }
+                         }
+                         dst_pixel_va = dst_va + dst_ubwc_layout.pixel_offset;
+@@ -10388,21 +10389,21 @@
+                 // across all array layers (Mesa tu_clear_blit.cc:497 TPL1_A2D_SRC_TEXTURE_INFO.FILTER).
+                 // Contract 7: honestly reject UBWC_4 partial mipmaps and non-linear/depth formats.
+                 if (cmd.payload_bytes < sizeof(NmMipmapGenPayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 NmMipmapGenPayload mp{};
+                 std::memcpy(&mp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(mp));
+                 const bool mip_is_tiled63 = (mp.layout == NM_LAYOUT_TILED_6_3);
+                 const bool mip_is_ubwc = (mp.layout == NM_LAYOUT_UBWC_4);
+                 if (mp.layout != NM_LAYOUT_LINEAR && !mip_is_tiled63 && !mip_is_ubwc) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 if (mp.mip_levels < 2u || mp.mip_levels > 15u || mp.array_layers == 0u ||
+                     mp.width0 == 0u || mp.height0 == 0u) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (mp.base_va == 0ULL || (mp.base_va & (mip_is_ubwc ? 0xFFFULL : 0x3FULL)) != 0ULL) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 const enum a6xx_tile_mode mip_tile = (mip_is_tiled63 || mip_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
+                 enum a3xx_color_swap sw{};
+@@ -10410,7 +10411,7 @@
+                 bool srgb = false;
+                 const enum a6xx_format hw_dst_fmt = map_pixel_format(mp.pixel_format, sw, ifmt, srgb);
+                 if (hw_dst_fmt == FMT6_NONE) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 const enum a3xx_color_swap eff_sw = (mip_is_tiled63 || mip_is_ubwc) ? WZYX : sw;
+                 enum a3xx_color_swap src_sw = eff_sw;
+@@ -10428,10 +10429,10 @@
+                         mp.mip_levels, mp.array_layers, &ubwc_mip);
+                     if (st != NM_EMIT_OK) return st;
+                     if (mp.pitch0 != 0u && mp.pitch0 != ubwc_mip.base.pixel_pitch) {
+-                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                     }
+                     if (mp.total_size_bytes < ubwc_mip.base.total_bo_bytes) {
+-                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                     }
+                 } else {
+                     st = mip_is_tiled63
+@@ -10443,7 +10444,7 @@
+                               mp.mip_levels, mp.array_layers, mp.pitch0, &mip_layout);
+                     if (st != NM_EMIT_OK) return st;
+                     if (mp.total_size_bytes < mip_layout.total_bo_bytes) {
+-                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                     }
+                 }
+ 
+@@ -10651,7 +10652,7 @@
+             case NM_CMD_WRITE_TIMESTAMP: {
+                 const uint64_t dst_va = cmd.inline_args[0];
+                 if (dst_va == 0 || (dst_va & 7u) != 0) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 st = writer.ensure_budget(6, n_bos + 1, n_relocs, 0);
+                 if (st != NM_EMIT_OK) return st;
+@@ -10691,7 +10692,7 @@
+                     break;
+                 }
+                 if (event_va != 0ULL && (event_va & 7ULL) != 0ULL) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 st = writer.ensure_budget(76, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                 if (st != NM_EMIT_OK) return st;
+@@ -10741,12 +10742,12 @@
+                 BarrierOriginScope origin(writer, event_va != 0ULL ? NmBarrierOrigin::EventWait
+                                                                    : NmBarrierOrigin::Fence);
+                 if (event_va != 0ULL && (event_va & 7ULL) != 0ULL) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 // Contract 7 (#237.4): CP_WAIT_REG_MEM(WRITE_GE) polls 32 bits only — honestly reject
+                 // gpu_poll for 64-bit event values > UINT32_MAX rather than silently truncating to lo32!
+                 if (event_va != 0ULL && gpu_poll && event_val > UINT32_MAX) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+                 st = writer.ensure_budget(80, n_bos + (event_va ? 1u : 0u), n_relocs, NM_IB_SEG_HAS_POST_BARRIER);
+                 if (st != NM_EMIT_OK) return st;
+@@ -10803,7 +10804,7 @@
+             }
+ 
+             default:
+-                return NM_EMIT_ERR_INVALID_COMMAND_OPCODE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_COMMAND_OPCODE);
+         }
+         if (is_prof_blit && prof_blit_start != UINT32_MAX && t_prof.entries.size() < 512u) {
+             uint32_t prof_blit_end = UINT32_MAX;
+@@ -10898,7 +10899,7 @@
+                                              uint64_t base_ib_va,
+                                              std::vector<uint8_t> &rd_out) {
+     if (base_ib_va == 0 || (base_ib_va & 0xFFFu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     rd_out.clear();
+ 
+@@ -10927,7 +10928,7 @@
+     for (const auto &seg : batch.segments) {
+         if (seg.word_count == 0) continue;
+         if (static_cast<uint64_t>(seg.word_offset) + seg.word_count > batch.words.size()) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         const uint32_t ib1_byte_len = seg.word_count * 4u;
+ 
+@@ -10945,16 +10946,16 @@
+             const bool in_ib2 = (p.ib1_word_offset & 0x80000000u) != 0u;
+             if (p.ib2_word_count == 0u || p.ib2_word_count > 0xFFFFFu ||
+                 static_cast<uint64_t>(p.ib2_word_offset) + p.ib2_word_count > batch.ib2_words.size()) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             if (in_ib2) {
+                 const uint32_t dst_w = p.ib1_word_offset & 0x7FFFFFFFu;
+                 if (dst_w < 2u || static_cast<uint64_t>(dst_w) + 2ULL > batch.ib2_words.size()) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+             } else if (p.ib1_word_offset == 0u ||
+                        static_cast<uint64_t>(p.ib1_word_offset) + 2ULL > seg.word_count) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             seg_patches.push_back(&p);
+             bool seen = false;
+@@ -11013,7 +11014,7 @@
+                         break;
+                     }
+                 }
+-                if (!found) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                if (!found) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             } else {
+                 uint32_t prev1 = 0u;
+                 std::memcpy(&prev1, bo_data.data() + (p->ib1_word_offset - 1u) * 4u, 4u);
+@@ -11046,11 +11047,11 @@
+                     ok = true;
+                 }
+                 if (!ok) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 for (const auto &sp : used_spans) {
+                     if (pkt_start < sp.second && sp.first < pkt_end) {
+-                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                     }
+                 }
+                 used_spans.push_back({pkt_start, pkt_end});
+@@ -11075,7 +11076,7 @@
+         cur_va += aligned_len;
+     }
+     if (matched_patches_total != batch.ib2_patches.size()) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     // RD_CMDSTREAM_ADDR = 6 (uint32_t lo, uint32_t sizedwords, uint32_t hi)
+@@ -11128,13 +11129,14 @@
+                                   bool borrow_tls,
+                                   NmPm4SegmentedResult *out_result) {
+     if (!out_result) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (g_tls_emit_borrowed) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     std::memset(out_result, 0, sizeof(*out_result));
+     g_pm4_err_detail[0] = '\0';
++    ::nm::pm4::emit_fail_reset();
+     g_pm4_last_ci = 0u;
+     g_pm4_last_op = 0u;
+     g_pm4_last_tag = "none";
+@@ -11183,6 +11185,13 @@
+                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+                     "ci=%u op=%u tag=%s no_rp", g_pm4_last_ci, g_pm4_last_op, g_pm4_last_tag);
+             }
++            if (::nm::pm4::g_emit_fail_site.file) {
++                const size_t used = std::strlen(g_pm4_err_detail);
++                if (used + 1 < sizeof(g_pm4_err_detail))
++                    std::snprintf(g_pm4_err_detail + used, sizeof(g_pm4_err_detail) - used, " site=%s:%d fci=%u fop=%u",
++                                  ::nm::pm4::g_emit_fail_site.file, ::nm::pm4::g_emit_fail_site.line,
++                                  ::nm::pm4::g_emit_fail_site.cmd_index, ::nm::pm4::g_emit_fail_site.opcode);
++            }
+             trim_tls_emit_batch(batch);
+             return st;
+         }
+@@ -11231,17 +11240,17 @@
+             !alloc_copy(batch.ib2_patches, out_result->ib2_patches, out_result->ib2_patch_count)) {
+             nm_pm4_a740_result_free(out_result);
+             trim_tls_emit_batch(batch);
+-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+         }
+         trim_tls_emit_batch(batch);
+         return NM_EMIT_OK;
+ #if defined(__EXCEPTIONS) && __EXCEPTIONS
+     } catch (const std::bad_alloc &) {
+         if (!borrow_tls) nm_pm4_a740_result_free(out_result);
+-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+     } catch (...) {
+         if (!borrow_tls) nm_pm4_a740_result_free(out_result);
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ #endif
+ }
+@@ -11325,7 +11334,7 @@
+ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
+                                   const char *out_path) {
+     if (!result || !out_path) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     nm::pm4::SegmentedBatch batch;
+     if (result->word_count > 0 && result->words) {
+@@ -11345,7 +11354,7 @@
+     if (st != NM_EMIT_OK) return st;
+ 
+     std::FILE *fp = std::fopen(out_path, "wb");
+-    if (!fp) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (!fp) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     const size_t n = std::fwrite(rd.data(), 1, rd.size(), fp);
+     std::fclose(fp);
+     return (n == rd.size()) ? NM_EMIT_OK : NM_EMIT_ERR_OUT_OF_CAPACITY;
+@@ -11360,7 +11369,7 @@
+     uint32_t out_capacity_words,
+     uint32_t *out_word_count) {
+     if (!pl || !out_words || !out_word_count) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     *out_word_count = 0u;
+ #if defined(__EXCEPTIONS) && __EXCEPTIONS
+@@ -11380,20 +11389,20 @@
+         if (st != NM_EMIT_OK) return st;
+         const uint32_t cnt = static_cast<uint32_t>(batch.words.size());
+         if (cnt == 0u || cnt > 0xFFFFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (cnt > out_capacity_words) {
+             *out_word_count = cnt;
+-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+         }
+         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+         *out_word_count = cnt;
+         return NM_EMIT_OK;
+ #if defined(__EXCEPTIONS) && __EXCEPTIONS
+     } catch (const std::bad_alloc &) {
+-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+     } catch (...) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ #endif
+ }
+@@ -11407,7 +11416,7 @@
+     uint32_t out_capacity_words,
+     uint32_t *out_word_count) {
+     if (!pl || !out_words || !out_word_count) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     *out_word_count = 0u;
+ #if defined(__EXCEPTIONS) && __EXCEPTIONS
+@@ -11427,20 +11436,20 @@
+         if (st != NM_EMIT_OK) return st;
+         const uint32_t cnt = static_cast<uint32_t>(batch.words.size());
+         if (cnt == 0u || cnt > 0xFFFFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (cnt > out_capacity_words) {
+             *out_word_count = cnt;
+-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+         }
+         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+         *out_word_count = cnt;
+         return NM_EMIT_OK;
+ #if defined(__EXCEPTIONS) && __EXCEPTIONS
+     } catch (const std::bad_alloc &) {
+-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+     } catch (...) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ #endif
+ }
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -4,6 +4,7 @@
+ // (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)
+ // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
+ 
++#include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/gmem_a740.h"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/ubwc_a740.h"
+@@ -823,11 +824,11 @@
+                    att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+             hw_fmt = FMT6_32_FLOAT;
+         } else {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+     } else {
+         hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
+-        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+ 
+     // 1. Exact render-area scissor (unaligned for GMEM clear), inclusive [x0, x2] x [y0, y2].
+@@ -897,7 +898,7 @@
+     if (aspect == ResolveClearAspect::Stencil) {
+         if (att.layout != NM_LAYOUT_TILED_6_3 &&
+             !(att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 && att.layout == NM_LAYOUT_UBWC_4)) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         hw_fmt = FMT6_8_UINT;
+         sw = WZYX;
+@@ -939,12 +940,12 @@
+             pixel_va = att.va + st_off;
+             eff_pitch = st_layout.pixel_pitch;
+         } else {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+     } else if (aspect == ResolveClearAspect::Depth) {
+         // Contract 7 (#228.2): Linear D/S is unsupported on Adreno 740 HW.
+         if (att.layout == NM_LAYOUT_LINEAR) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         if (att.pixel_format == NM_FMT_DEPTH16_UNORM) {
+             hw_fmt = FMT6_16_UNORM;
+@@ -954,7 +955,7 @@
+             hw_fmt = FMT6_32_FLOAT;
+             sw = WZYX;
+         } else {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
+         if (is_ubwc) {
+@@ -971,7 +972,7 @@
+         }
+     } else {
+         hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
+-        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
+         if (is_ubwc) {
+             NmEmitStatus ust = nm_a740_resolve_att_ubwc4(
+@@ -1140,13 +1141,13 @@
+     nm::pm4::BarrierOriginScope origin(writer, nm::pm4::NmBarrierOrigin::GmemPass);
+     if (gmem_sample_count == 0u || render_w == 0 || render_h == 0 ||
+         dst_1x.width < render_w || dst_1x.height < render_h) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     enum a3xx_color_swap dst_sw = WZYX;
+     bool dst_srgb = false;
+     const auto dst_hw_fmt = map_gmem_color_format(dst_1x.pixel_format, dst_sw, dst_srgb);
+     if (dst_hw_fmt == FMT6_NONE) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     const auto src_hw_fmt = (dst_hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
+         ? FMT6_10_10_10_2_UNORM
+@@ -1172,7 +1173,7 @@
+         if (tst != NM_EMIT_OK) return tst;
+     } else if (dst_1x.va == 0 || (dst_1x.va & 0x3Fu) != 0 ||
+                dst_1x.stride_bytes == 0 || (dst_1x.stride_bytes & 0x3Fu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+ 
+     const auto dst_tile = (dst_ubwc || dst_1x.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+@@ -1375,23 +1376,23 @@
+                                                      const NmRenderPassAttachmentDesc *sep_stencil,
+                                                      NmA740GmemTilePlan *out_plan) {
+     if (!rp || !out_plan) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     std::memset(out_plan, 0, sizeof(*out_plan));
+ 
+     if (rp->color_count > 8u) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     if (rp->color_count == 0 && rp->has_depth_stencil == 0) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (rp->render_width == 0 || rp->render_height == 0 ||
+         rp->render_width > 16384u || rp->render_height > 16384u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t samples = rp->sample_count ? rp->sample_count : 1u;
+     if (samples != 1u && samples != 2u && samples != 4u) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+ 
+     uint32_t c_cpp[8]{};
+@@ -1408,13 +1409,13 @@
+         enum a3xx_color_swap sw{};
+         bool srgb = false;
+         if (map_gmem_color_format(ci.pixel_format, sw, srgb) == FMT6_NONE) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
+         c_cpp[i] = base_cpp * samples;
+         if (!attachment_safe_for_fast_gmem_resolve(ci, rp->render_width, rp->render_height,
+                                                    base_cpp, samples, true, false)) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         const bool wants_resolve =
+             (ci.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+@@ -1422,12 +1423,12 @@
+         if (wants_resolve) {
+             const bool has_res = (resolve_colors != nullptr) && ((resolve_mask & (1u << i)) != 0u);
+             if (samples <= 1u || !has_res) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+             const auto &res = resolve_colors[i];
+             if ((res.sample_count != 0u && res.sample_count != 1u) ||
+                 res.pixel_format != ci.pixel_format) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             if (!attachment_safe_for_fast_gmem_resolve(res, rp->render_width, rp->render_height,
+                                                        base_cpp, 1u, true, true)) {
+@@ -1456,7 +1457,7 @@
+                     }
+                 }
+                 if (!cp_blit_ok) {
+-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                 }
+             }
+         }
+@@ -1469,13 +1470,13 @@
+         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+         if (!is_s8_only && map_gmem_depth_format(ds.pixel_format) == DEPTH6_NONE) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         if (has_sep_stencil) {
+             if (is_s8_only || !sep_stencil ||
+                 (sep_stencil->pixel_format != NM_FMT_STENCIL8 &&
+                  sep_stencil->pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+             NmRenderPassAttachmentDesc ds_check = ds;
+             ds_check.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+@@ -1485,7 +1486,7 @@
+                               << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+             if (!attachment_safe_for_fast_gmem_resolve(ds_check, rp->render_width, rp->render_height,
+                                                        pixel_format_cpp(ds.pixel_format), samples, false, false)) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+             NmRenderPassAttachmentDesc st_check = *sep_stencil;
+             st_check.load_action = NM_LOAD_ACTION_DONT_CARE;
+@@ -1493,12 +1494,12 @@
+             st_check.flags = (ds.flags & ~NM_ATT_FLAG_HAS_SEPARATE_STENCIL);
+             if (!attachment_safe_for_fast_gmem_resolve(st_check, rp->render_width, rp->render_height,
+                                                        1u, samples, false, false)) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+         } else {
+             if (!attachment_safe_for_fast_gmem_resolve(ds, rp->render_width, rp->render_height,
+                                                        pixel_format_cpp(ds.pixel_format), samples, false, false)) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+         }
+         if (!is_s8_only) {
+@@ -1515,7 +1516,7 @@
+     }
+ 
+     if (cpp_total == 0u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
+@@ -1555,11 +1556,11 @@
+ 
+     for (uint32_t i = 0; i < rp->color_count; ++i) {
+         if (!alloc_att(c_cpp[i], c_off[i])) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+     }
+     if (!alloc_att(ds_cpp, ds_off) || !alloc_att(stencil_cpp, st_off) || max_pixels == UINT32_MAX) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+ 
+     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
+@@ -1634,11 +1635,11 @@
+     }
+ 
+     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     // Verify A740 tile_align_w (96 -> multiple of 32) and tile_align_h (32) hardware constraints.
+     if ((best_w % tile_align_w) != 0u || (best_h % tile_align_h) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     out_plan->bin_w = best_w;
+@@ -1980,7 +1981,7 @@
+         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+         if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         const bool ds_embedded_stencil = is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+         const bool has_stencil = ds_embedded_stencil || has_sep_stencil;
+@@ -2326,7 +2327,7 @@
+ }
+ 
+ NmEmitStatus emit_gmem_vsc_pseudo_regs(IbWriter &writer, uint64_t vsc_bo_va, const NmA740VscPlan *vsc) {
+-    if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (vsc_bo_va == 0ULL) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     const bool a750 = writer.is_a750();
+     const uint32_t prim_off = (vsc && vsc->prim_strm_pitch)
+         ? vsc->prim_offset
+@@ -2360,7 +2361,7 @@
+                                           const NmA740VscPlan &vsc,
+                                           uint64_t vsc_bo_va) {
+     if (vsc_bo_va == 0ULL || vsc.used_pipes == 0u || rp.render_width == 0u || rp.render_height == 0u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const bool a750 = writer.is_a750();
+     const uint32_t prim_pitch = vsc.prim_strm_pitch
+@@ -2370,7 +2371,7 @@
+         ? vsc.draw_strm_pitch
+         : (a750 ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
+     if (prim_pitch <= NM_A740_VSC_PAD_BYTES || draw_pitch <= NM_A740_VSC_PAD_BYTES) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
+@@ -2477,7 +2478,7 @@
+ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
+                                         bool flush_lrz, const NmA740VscPlan *vsc,
+                                         bool concurrent_bin) {
+-    if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (vsc_bo_va == 0ULL) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+ 
+     // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
+     const uint32_t dis_ds[3] = {
+@@ -2653,7 +2654,7 @@
+     }
+     GmemResolveRects rects{};
+     if (!gmem_resolve_rects(rp, plan, clip, rects)) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const auto &clr = rects.clr;
+     const auto &ds = rp.depth_stencil;
+@@ -2704,7 +2705,7 @@
+                                   NmGmemTileCondSkip *partial_cond_skip) {
+     BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);
+     GmemResolveRects rects{};
+-    if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     const auto &mem = rects.mem;
+     const auto &clr = rects.clr;
+ 
+@@ -2914,7 +2915,7 @@
+             const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+             const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+             if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             if (!is_s8_only && ds.load_action == NM_LOAD_ACTION_CLEAR && att_stores(ds.store_action)) {
+                 uint32_t dvals[4]{};
+@@ -3115,7 +3116,7 @@
+         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+         if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (!is_s8_only) {
+             depth_preload = needs_unaligned_gmem_preload(ds, ds.load_action, ds.store_action);
+@@ -3299,9 +3300,9 @@
+                                     NmGmemTileCondSkip *partial_cond_skip) {
+     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
+     // a clipped pass loaded only the clip, so it cannot resolve.
+-    if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     GmemResolveRects rects{};
+-    if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     const auto &mem = rects.mem;
+ 
+     NmEmitStatus st = NM_EMIT_OK;
+@@ -3378,7 +3379,7 @@
+             const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+             const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+             if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             if (!is_s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
+                 if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
+@@ -3496,7 +3497,7 @@
+         }
+         if (do_resolve) {
+             if (!resolve_colors || (resolve_mask & (1u << i)) == 0u) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
+             const bool resolve_unaligned_spill =
+@@ -3533,7 +3534,7 @@
+         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+         if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (!is_s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
+             st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "native_metal/fence_contract.h"
+ 
+@@ -287,7 +288,7 @@
+ 
+ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     if (batch_.segments.size() >= limits_.max_segments) {
+-        return NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED);
+     }
+     NmIbSegmentDesc seg{};
+     seg.ib_index = static_cast<uint32_t>(batch_.segments.size());
+@@ -441,7 +442,7 @@
+ 
+ NmEmitStatus IbWriter::begin_pass(uint32_t pass_id, bool unsplittable) {
+     if (pass_id == 0 || active_pass_id_ != 0) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     active_pass_id_ = pass_id;
+     pass_unsplittable_ = unsplittable;
+@@ -451,7 +452,7 @@
+ 
+ NmEmitStatus IbWriter::end_pass(uint32_t pass_id) {
+     if (pass_id == 0 || active_pass_id_ != pass_id) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     active_pass_id_ = 0;
+     pass_unsplittable_ = false;
+@@ -497,7 +498,7 @@
+     if (exceeds) {
+         // Contract 3 iron law: NEVER split blindly inside a render pass!
+         if (in_pass()) {
+-            return NM_EMIT_ERR_UNSPLITTABLE_PASS;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSPLITTABLE_PASS);
+         }
+         // Restoration length depends on the live bindless slots. The
+         // upper bound can exceed a legal short IB. open_segment checks
+@@ -513,7 +514,7 @@
+         if (after_bo_dw > limits_.max_dwords_per_ib ||
+             static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib ||
+             static_cast<uint64_t>(current_segment_relocs()) + new_relocs > limits_.max_relocs_per_ib) {
+-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+         }
+     }
+ 
+@@ -574,16 +575,16 @@
+                                         uint32_t *out_ib2_word_offset) {
+     if (!segment_open_ || batch_.segments.empty() || !words || !out_ib2_word_offset ||
+         count == 0u || count > 0xFFFFFu) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (batch_.ib2_words.size() > UINT32_MAX - count) {
+-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+     }
+     const uint64_t padded = ib2_padded_dwords(count);
+     const uint64_t next_ib2 = static_cast<uint64_t>(current_segment_ib2_dwords_) + padded;
+     const uint64_t next_bo = segment_bo_dwords(batch_.segments.back().word_count, next_ib2);
+     if (next_ib2 > UINT32_MAX || next_bo > limits_.max_dwords_per_ib) {
+-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+     }
+     *out_ib2_word_offset = static_cast<uint32_t>(batch_.ib2_words.size());
+     batch_.ib2_words.insert(batch_.ib2_words.end(), words, words + count);
+@@ -595,7 +596,7 @@
+     if (!segment_open_ || batch_.segments.empty() ||
+         ib2_word_count == 0u || ib2_word_count > 0xFFFFFu ||
+         static_cast<uint64_t>(ib2_word_offset) + ib2_word_count > batch_.ib2_words.size()) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t seg_idx = batch_.segments.back().ib_index;
+     const uint32_t ib1_patch_off = batch_.segments.back().word_count + 1u;
+@@ -617,11 +618,11 @@
+ 
+ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex) {
+     if (!segment_open_ || batch_.segments.empty() || num_tex == 0u || num_tex > 8u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t desc_words = num_tex * 16u;
+     if (static_cast<uint64_t>(ib2_desc_word_offset) + desc_words > batch_.ib2_words.size()) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t seg_idx = batch_.segments.back().ib_index;
+     const uint32_t state0 =
+@@ -660,7 +661,7 @@
+ }
+ 
+ NmEmitStatus IbWriter::emit_sds_entry(uint32_t group_id, const uint32_t entry[3]) {
+-    if (group_id >= 32u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (group_id >= 32u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     const uint32_t gbit = 1u << group_id;
+     const bool can_coalesce =
+         a750_coalesce_sds_enabled() &&
+@@ -699,7 +700,7 @@
+ NmEmitStatus IbWriter::emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords) {
+     if (group_id >= 32u || va == 0ULL || (va & 0x3ULL) != 0ULL ||
+         dwords == 0u || dwords > 0xFFFFu) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t payload[3] = {
+         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(
+@@ -723,7 +724,7 @@
+                                                          bool binning, bool gmem, bool sysmem,
+                                                          uint32_t *out_va_word_offset) {
+     if (group_id >= 32u || dwords == 0u || dwords > 0xFFFFu || !out_va_word_offset) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t payload[3] = {
+         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(
+@@ -748,7 +749,7 @@
+ }
+ 
+ NmEmitStatus IbWriter::emit_disable_draw_state_group(uint32_t group_id) {
+-    if (group_id >= 32u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (group_id >= 32u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     const uint32_t dis_ds[3] = {
+         static_cast<uint32_t>(CP_SET_DRAW_STATE__0(
+             0, .count = 0, .disable = true, .disable_all_groups = false, .group_id = group_id).value),
+@@ -773,7 +774,7 @@
+                                                 uint32_t target_dwords) {
+     if (!segment_open_ || batch_.segments.empty() || target_dwords == 0u || target_dwords > 0xFFFFu ||
+         (dst_ib2_word_offset & 0x80000000u) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmPm4Ib2Patch p{};
+     p.segment_index = batch_.segments.back().ib_index;
+@@ -800,7 +801,7 @@
+         return NM_EMIT_OK;
+     }
+     if (!segment_open_ || batch_.segments.empty() || token.id == 0) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     auto &seg = batch_.segments.back();
+     if (seg_bo_index_.find(batch_.bo_refs.data() + seg.bo_ref_start, seg.bo_ref_count, token) != UINT32_MAX) {
+@@ -820,7 +821,7 @@
+         return NM_EMIT_OK;
+     }
+     if (!segment_open_ || batch_.segments.empty()) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     auto &seg = batch_.segments.back();
+     if (seg.reloc_count >= limits_.max_relocs_per_ib) {
+@@ -867,23 +868,23 @@
+ 
+ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
+     if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (!segment_open_ || batch_.segments.empty()) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
+     auto &seg = batch_.segments.back();
+     if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
+                           current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
+-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_OUT_OF_CAPACITY);
+     }
+     for (size_t i = 0; i < count; ++i) {
+         const uint32_t reg = reg_vals[i].first;
+         // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
+         // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
+         if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
+@@ -2315,7 +2316,7 @@
+         return NM_EMIT_OK;
+     }
+     if (!segment_open_ || batch_.segments.empty()) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     auto emit_ev7 = [&](enum vgt_event_type ev) -> NmEmitStatus {
+@@ -2712,7 +2713,7 @@
+     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+         state.half_regs > 63u || state.branchstack > 63u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+         if (state.pvtmem_va == 0ULL || state.pvtmem_size_per_item == 0u ||
+@@ -2723,7 +2724,7 @@
+             (state.pvtmem_size_per_item >> 9u) > 0xFFu ||
+             (state.pvtmem_total_size >> 12u) > 0x3FFFFu ||
+             (state.pvtmem_stack_offset >> 11u) > 0x7FFFFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+     const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+@@ -2812,7 +2813,7 @@
+     if (!is_valid_wie_shared_gpr(state.wgid_constid) ||
+         !is_valid_wie_shared_gpr(state.wgsize_constid) ||
+         !is_valid_wie_shared_gpr(state.wgoffset_constid)) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const auto cs_wie_0 = A6XX_SP_CS_WIE_CNTL_0(
+         .wgidconstid = state.wgid_constid,
+@@ -2917,7 +2918,7 @@
+ 
+ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+     if (in_pass()) {
+-        return NM_EMIT_ERR_UNSPLITTABLE_PASS;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSPLITTABLE_PASS);
+     }
+     if (segment_open_) {
+         NmEmitStatus st = close_current_segment(true, true);
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -757,7 +757,7 @@
+     if (pl.render_width == 0 || pl.render_height == 0 ||
+         pl.render_width > 0x4000u || pl.render_height > 0x4000u ||
+         (pl.sample_count != 0 && pl.sample_count != 1 && pl.sample_count != 2 && pl.sample_count != 4)) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     const uint32_t samples = pl.sample_count ? pl.sample_count : 1u;
+@@ -784,7 +784,7 @@
+         if (att.layout != NM_LAYOUT_LINEAR &&
+             att.layout != NM_LAYOUT_TILED_6_3 &&
+             att.layout != NM_LAYOUT_UBWC_4) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         // Contract 7 (#228.1): A740 A2D (CP_BLIT) cannot write dst.samples > 1
+         // (Mesa fd6_view.cc:560-566, tu_clear_blit.cc:5310). Reject Sysmem MSAA CLEAR;
+@@ -826,12 +826,12 @@
+             if (att.va == 0 || (att.va & 0x3Fu) != 0 || att.width == 0 || att.height == 0 ||
+                 att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0 ||
+                 static_cast<uint64_t>(att.stride_bytes) < min_row) {
+-                return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+             }
+             const uint64_t req_bytes =
+                 static_cast<uint64_t>(att.height - 1u) * static_cast<uint64_t>(att.stride_bytes) + min_row;
+             if (att.size_bytes < req_bytes) {
+-                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+             }
+         }
+         const bool wants_resolve =
+@@ -847,7 +847,7 @@
+                 res.pixel_format != att.pixel_format ||
+                 res.width < pl.render_width ||
+                 res.height < pl.render_height) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             if (res.layout == NM_LAYOUT_UBWC_4) {
+                 NmA740Ubwc4Layout res_ubwc{};
+@@ -867,16 +867,16 @@
+                 if (res.va == 0 || (res.va & 0x3Fu) != 0 ||
+                     res.stride_bytes == 0 || (res.stride_bytes & 0x3Fu) != 0 ||
+                     static_cast<uint64_t>(res.stride_bytes) < res_min_row) {
+-                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+                 }
+                 const uint64_t res_req_bytes =
+                     static_cast<uint64_t>(res.height - 1u) * static_cast<uint64_t>(res.stride_bytes) +
+                     res_min_row;
+                 if (res.size_bytes < res_req_bytes) {
+-                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                 }
+             } else {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+         }
+     }
+@@ -895,17 +895,17 @@
+         if (ds.layout != NM_LAYOUT_LINEAR &&
+             ds.layout != NM_LAYOUT_TILED_6_3 &&
+             ds.layout != NM_LAYOUT_UBWC_4) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ds.width == 0 || ds.height == 0) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         ds_is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         ds_has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+         const bool ds_embedded_stencil = ds_is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+         ds_has_stencil = ds_embedded_stencil || ds_has_sep_stencil;
+         if (ds_has_sep_stencil && (!sep_stencil || ds_is_s8_only)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ds_has_stencil) {
+             extract_sysmem_stencil_actions(ds, ds_s_load, ds_s_store);
+@@ -945,7 +945,7 @@
+                     return sst;
+                 }
+                 if (ds.size_bytes < st_off + ds_stencil_tiled.layer_size) {
+-                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                 }
+                 ds_stencil_va = ds.va + st_off;
+                 ds_stencil_arr_pitch = ds_stencil_tiled.layer_size;
+@@ -975,7 +975,7 @@
+                         return sst;
+                     }
+                     if (ds.size_bytes < st_off + ds_stencil_tiled.layer_size) {
+-                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                     }
+                     ds_stencil_va = ds.va + st_off;
+                     ds_stencil_arr_pitch = ds_tiled.layer_size;
+@@ -992,7 +992,7 @@
+                 sep_stencil->width == 0 || sep_stencil->height == 0 ||
+                 (sep_stencil->pixel_format != NM_FMT_STENCIL8 &&
+                  sep_stencil->pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+             if (sep_is_d32s8_ubwc) {
+                 NmA740Ubwc4Layout sep_base_ubwc{};
+@@ -1010,7 +1010,7 @@
+                     return sst;
+                 }
+                 if (sep_stencil->size_bytes < st_off + ds_stencil_tiled.layer_size) {
+-                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                 }
+                 ds_stencil_va = sep_stencil->va + st_off;
+                 ds_stencil_arr_pitch = ds_stencil_tiled.layer_size;
+@@ -1036,7 +1036,7 @@
+                         return sst;
+                     }
+                     if (sep_stencil->size_bytes < st_off + ds_stencil_tiled.layer_size) {
+-                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                     }
+                     ds_stencil_va = sep_stencil->va + st_off;
+                     ds_stencil_arr_pitch = sep_base_tiled.layer_size;
+@@ -2102,7 +2102,7 @@
+         src_msaa.width < render_w || src_msaa.height < render_h ||
+         dst_1x.width < render_w || dst_1x.height < render_h ||
+         src_msaa.pixel_format != dst_1x.pixel_format) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     enum a3xx_color_swap sw{};
+@@ -2137,15 +2137,15 @@
+         if (src_msaa.va == 0 || (src_msaa.va & 0x3Fu) != 0 ||
+             src_msaa.stride_bytes == 0 || (src_msaa.stride_bytes & 0x3Fu) != 0 ||
+             static_cast<uint64_t>(src_msaa.stride_bytes) < min_row) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         const uint64_t req_bytes =
+             static_cast<uint64_t>(src_msaa.height - 1u) * static_cast<uint64_t>(src_msaa.stride_bytes) + min_row;
+         if (src_msaa.size_bytes < req_bytes) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+     } else {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (dst_ubwc) {
+         NmEmitStatus ust = nm_a740_resolve_att_ubwc4(
+@@ -2164,15 +2164,15 @@
+         if (dst_1x.va == 0 || (dst_1x.va & 0x3Fu) != 0 ||
+             dst_1x.stride_bytes == 0 || (dst_1x.stride_bytes & 0x3Fu) != 0 ||
+             static_cast<uint64_t>(dst_1x.stride_bytes) < min_row) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         const uint64_t req_bytes =
+             static_cast<uint64_t>(dst_1x.height - 1u) * static_cast<uint64_t>(dst_1x.stride_bytes) + min_row;
+         if (dst_1x.size_bytes < req_bytes) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+     } else {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     bool dummy_dis = false;
+@@ -2312,14 +2312,14 @@
+                                              bool binning_only = false) {
+     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
+     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
+         pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+         pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
+         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
+     const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
+@@ -2327,14 +2327,14 @@
+     if (link_ext) {
+         if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u ||
+             link_ext->fs_fragcoord_compmask > 0xFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if ((link_ext->sp_out_reg_count != 0u && link_ext->sp_out_reg_count < min_sp_out_regs) ||
+             (link_ext->sp_vpc_dst_count != 0u && link_ext->sp_vpc_dst_count < min_sp_vpc_regs)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     } else if (pl.vs_out_count > 8u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
+         if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
+@@ -2348,13 +2348,13 @@
+     if (ext2) {
+         if (!validate_pvtmem(ext2->vs_pvtmem_va, ext2->vs_pvtmem_size_per_item, ext2->vs_pvtmem_total_size) ||
+             !validate_pvtmem(ext2->fs_pvtmem_va, ext2->fs_pvtmem_size_per_item, ext2->fs_pvtmem_total_size)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ext2->clip_mask > 0xFFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ext2->vs_driver_param_dwords > 0u && ext2->vs_driver_param_offset_vec4 >= 512u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+ 
+@@ -2368,7 +2368,7 @@
+     }
+     if (mrt_ext) {
+         if (mrt_ext->mrt_count > 8u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         eff_mrt_count = mrt_ext->mrt_count;
+         fs_depth_regid = (mrt_ext->fs_depth_regid <= 0xFFu) ? mrt_ext->fs_depth_regid : 0xFCu;
+@@ -2450,7 +2450,7 @@
+             bool srgb = false;
+             const auto fmt = map_color_format(mrts[i].pixel_format, sw, ifmt, srgb);
+             if (fmt == FMT6_NONE) {
+-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+             }
+             mrt_hw_fmt[i] = fmt;
+             mrt_srgb[i] = srgb;
+@@ -3307,26 +3307,26 @@
+     bool emit_dynamic) {
+     // A740 SP_VS_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`).
+     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if (pl.vs_constlen_vec4s > 512u ||
+         pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
+     const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
+     const uint32_t min_sp_vpc_regs = (eff_vs_out_cnt_chk + 3u) / 4u;
+     if (link_ext) {
+         if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if ((link_ext->sp_out_reg_count != 0u && link_ext->sp_out_reg_count < min_sp_out_regs) ||
+             (link_ext->sp_vpc_dst_count != 0u && link_ext->sp_vpc_dst_count < min_sp_vpc_regs)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     } else if (pl.vs_out_count > 8u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
+         if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
+@@ -3339,13 +3339,13 @@
+     };
+     if (ext2) {
+         if (!validate_pvtmem(ext2->vs_pvtmem_va, ext2->vs_pvtmem_size_per_item, ext2->vs_pvtmem_total_size)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ext2->clip_mask > 0xFFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ext2->vs_driver_param_dwords > 0u && ext2->vs_driver_param_offset_vec4 >= 512u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+ 
+@@ -3715,7 +3715,7 @@
+ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                            uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h) {
+     if (!pls || count == 0u || count > 16u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     uint32_t gbh = 511u;
+@@ -3731,19 +3731,19 @@
+             !std::isfinite(pl.origin_x) || !std::isfinite(pl.origin_y) ||
+             !std::isfinite(pl.width) || !std::isfinite(pl.height) ||
+             !std::isfinite(pl.znear) || !std::isfinite(pl.zfar)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         const bool empty_scissor = (pl.scissor_w == 0u || pl.scissor_h == 0u);
+         if (!empty_scissor) {
+             const uint64_t sx1_64 = static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w - 1u;
+             const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
+             if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu || sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             if (max_rt_w > 0u && max_rt_h > 0u) {
+                 if (static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w > max_rt_w ||
+                     static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h > max_rt_h) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+             }
+         }
+@@ -3758,7 +3758,7 @@
+             const float yoffset = pl.origin_y + pl.height * 0.5f;
+             if (!std::isfinite(xoffset) || !std::isfinite(yoffset) ||
+                 !std::isfinite(xscale) || !std::isfinite(yscale)) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++                return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             }
+             const uint32_t safe_h = calc_guardband_a740(xoffset, xscale);
+             const uint32_t safe_v = calc_guardband_a740(yoffset, yscale);
+@@ -3913,13 +3913,13 @@
+ 
+ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl) {
+     if (pl.binding_count > 16 || pl.attr_count > 16) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     // Validate all bindings and attributes before emitting any PM4 words.
+     for (uint32_t i = 0; i < pl.binding_count; ++i) {
+         const auto &b = pl.bindings[i];
+         if (b.va == 0 || b.size_bytes == 0 || b.size_bytes > UINT32_MAX) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+     struct ResolvedAttr {
+@@ -3935,17 +3935,17 @@
+         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
+         const bool force_float = (a.dst_regid & 0x1000u) != 0u;
+         if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         bool is_float = true;
+         uint32_t writemask = 0xFu;
+         enum a3xx_color_swap vswap = WZYX;
+         const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
+         if (hw_vfmt == FMT6_NONE) {
+-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         if (force_float) {
+-            if (is_float) return NM_EMIT_ERR_INVALID_ARGUMENT;
++            if (is_float) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+             is_float = true;
+         }
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+@@ -4023,12 +4023,12 @@
+ 
+ NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl) {
+     if (pl.binding_count > 16 || pl.attr_count > 16) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     for (uint32_t i = 0; i < pl.binding_count; ++i) {
+         const auto &b = pl.bindings[i];
+         if (b.va == 0 || b.size_bytes == 0 || b.size_bytes > UINT32_MAX) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+     if (pl.binding_count > 0) {
+@@ -4685,11 +4685,11 @@
+         blk = SB6_CS_SHADER;
+         pkt_op = CP_LOAD_STATE6_FRAG;
+     } else {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t num_vec4s = (byte_len + 15u) / 16u;
+     if (dst_off_vec4s >= 512u || num_vec4s > 512u || dst_off_vec4s + num_vec4s > 512u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t dwords = num_vec4s * 4u;
+     const auto ls0 = CP_LOAD_STATE6_0(
+@@ -4718,10 +4718,10 @@
+     // Adreno A6xx/A7xx CP_LOAD_STATE6(ST6_CONSTANTS, SS6_INDIRECT) transfers in 4-vec4 (64B)
+     // const_upload_unit bursts (Mesa fd6_const.cc:112-114, tu_clear_blit.cc:1315).
+     if (src_va == 0ULL || (src_va & 0x3FULL) != 0ULL) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if ((dst_off_vec4s & 3u) != 0u || (num_vec4s & 3u) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     a6xx_state_block blk = SB6_VS_SHADER;
+     adreno_pm4_type3_packets pkt_op = CP_LOAD_STATE6_GEOM;
+@@ -4735,10 +4735,10 @@
+         blk = SB6_CS_SHADER;
+         pkt_op = CP_LOAD_STATE6_FRAG;
+     } else {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (dst_off_vec4s >= 512u || num_vec4s > 512u || dst_off_vec4s + num_vec4s > 512u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const auto ls0 = CP_LOAD_STATE6_0(
+         .dst_off = dst_off_vec4s,
+@@ -4758,7 +4758,7 @@
+ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
+                                     bool emit_update_cntl) {
+     if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     const auto bl = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
+@@ -4779,7 +4779,7 @@
+ 
+ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
+     if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     const auto bl = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A7XX>(
+         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
+@@ -4791,10 +4791,10 @@
+ NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
+                                    uint64_t va, uint64_t size_bytes) {
+     if (ubo_idx >= 16u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (va != 0 && size_bytes != 0 && (va & 0xFu) != 0) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     enum a6xx_state_block blk = SB6_VS_SHADER;
+     enum adreno_pm4_type3_packets pkt_op = CP_LOAD_STATE6_GEOM;
+@@ -4808,7 +4808,7 @@
+         blk = SB6_CS_SHADER;
+         pkt_op = CP_LOAD_STATE6_FRAG;
+     } else {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     uint32_t ubo0 = 0u;
+     uint32_t ubo1 = 0u;
+@@ -4838,7 +4838,7 @@
+ 
+ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload &pl) {
+     if (pl.count > 4u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const auto cntl = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
+         .count = pl.count,
+@@ -4853,7 +4853,7 @@
+         // Tighten samp_id/tex_id to exact 3-bit A7XX fields (a6xx.xml:4088-4089, #203.6).
+         if (c.src > 0x7Fu || c.samp_id > 7u || c.tex_id > 7u || c.dst > 0x3Fu ||
+             c.wrmask > 0xFu || c.cmd > 7u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         const auto cmd_reg = SP_PS_INITIAL_TEX_LOAD_CMD(
+             A7XX, static_cast<int>(i),
+@@ -4892,7 +4892,7 @@
+                                           uint32_t dp_dwords, uint32_t draw_id,
+                                           uint32_t vtxid_base, uint32_t instid_base) {
+     if (dp_dwords == 0u) return NM_EMIT_OK;
+-    if (dst_off_vec4 >= 512u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (dst_off_vec4 >= 512u) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     // Match Mesa tu_cmd_buffer.cc:8959-8961 (IR3_DP_VS: draw_id=0, vtxid_base=1, instid_base=2).
+     const auto ls0 = CP_LOAD_STATE6_0(
+         .dst_off = dst_off_vec4,
+@@ -4920,12 +4920,12 @@
+                                   bool emit_vfd_idx_off, bool emit_vfd_inst_off,
+                                   bool emit_vs_dp) {
+     if (vertex_count == 0 || instance_count == 0) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     bool valid = false;
+     const auto pt = map_prim_type(prim_type, valid);
+     if (!valid) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmEmitStatus st = NM_EMIT_OK;
+     if (emit_vfd_idx_off) {
+@@ -4976,24 +4976,24 @@
+                                           bool emit_vs_dp) {
+     if (index_count == 0 || instance_count == 0 || idx_va == 0 || idx_bytes == 0 ||
+         idx_bytes > UINT32_MAX) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const bool is_u32 = (index_type == NM_INDEX_TYPE_UINT32);
+     if (index_type != NM_INDEX_TYPE_UINT16 && !is_u32) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t elem_bytes = is_u32 ? 4u : 2u;
+     const uint64_t max_indices = idx_bytes / elem_bytes;
+     if (max_indices == 0 || max_indices > UINT32_MAX) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if ((is_u32 && (idx_va & 3u) != 0) || (!is_u32 && (idx_va & 1u) != 0)) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     bool valid = false;
+     const auto pt = map_prim_type(prim_type, valid);
+     if (!valid) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+ 
+     NmEmitStatus st = NM_EMIT_OK;
+@@ -5055,15 +5055,15 @@
+                                            uint32_t stride, uint32_t vs_dp_dst_off,
+                                            bool emit_wfm, bool emit_prim_restart) {
+     if (indirect_va == 0 || draw_count == 0 || stride < 16u || vs_dp_dst_off >= 512u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if ((indirect_va & 3u) != 0u || (stride & 3u) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     bool valid = false;
+     const auto pt = map_prim_type(prim_type, valid);
+     if (!valid) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmEmitStatus st = NM_EMIT_OK;
+     if (emit_wfm) {
+@@ -5111,20 +5111,20 @@
+                                                    bool emit_wfm, bool emit_prim_restart) {
+     if (idx_va == 0 || max_indices == 0 || indirect_va == 0 || draw_count == 0 || stride < 20u ||
+         vs_dp_dst_off >= 512u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const bool is_u32 = (index_type == NM_INDEX_TYPE_UINT32);
+     if (index_type != NM_INDEX_TYPE_UINT16 && !is_u32) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if ((is_u32 && (idx_va & 3u) != 0u) || (!is_u32 && (idx_va & 1u) != 0u) ||
+         (indirect_va & 3u) != 0u || (stride & 3u) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     bool valid = false;
+     const auto pt = map_prim_type(prim_type, valid);
+     if (!valid) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmEmitStatus st = NM_EMIT_OK;
+     if (emit_wfm) {
+@@ -5171,7 +5171,7 @@
+                           bool wait_mem_writes) {
+     if (slot_count == 0u) return NM_EMIT_OK;
+     if (oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     for (uint32_t k = 0u; k < slot_count; ++k) {
+         const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
+@@ -5192,7 +5192,7 @@
+ 
+ NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
+     if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if (need_wfi) {
+         const NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+@@ -5214,7 +5214,7 @@
+ 
+ NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+     if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     const auto ev0 = CP_EVENT_WRITE7_0(
+         .event = ZPASS_DONE,
+@@ -5235,7 +5235,7 @@
+     if (slot_count == 0u) return NM_EMIT_OK;
+     if (!slots || oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL ||
+         vis_buf_va == 0ULL || (vis_buf_va & 7ULL) != 0ULL) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+@@ -5317,7 +5317,7 @@
+                 if (st != NM_EMIT_OK) return st;
+             }
+         } else {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+ 
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -397,12 +397,12 @@
+                                               uint32_t layers,
+                                               NmA740Ubwc4MipLayout *out_mip_layout) {
+     if (!out_mip_layout) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     std::memset(out_mip_layout, 0, sizeof(*out_mip_layout));
+ 
+     if (width == 0 || height == 0 || width > 16384u || height > 16384u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     if (width < NM_A740_UBWC_MIN_WIDTH) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -414,7 +414,7 @@
+     const uint32_t mips = mip_levels ? mip_levels : 1u;
+     const uint32_t nlayers = layers ? layers : 1u;
+     if (mips > NM_A740_UBWC_MAX_MIP_LEVELS || nlayers > 2048u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     // Dual-plane D32F_S8 UBWC (D32F UBWC4 + trailing TILE6_3 S8 plane) is restricted to single-mip/single-layer.
+     if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 && (mips > 1u || nlayers > 1u)) {
+@@ -434,7 +434,7 @@
+     const uint64_t raw_row0 = static_cast<uint64_t>(width) * static_cast<uint64_t>(cpp);
+     const uint64_t pitch0_64 = align_up_u64(raw_row0, pitch_align_bytes);
+     if (pitch0_64 > 0x3FFFC0ULL) { // hardware 16-bit shifted pitch limit
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     const uint32_t pitch0 = static_cast<uint32_t>(pitch0_64);
+ 
+@@ -464,7 +464,7 @@
+             static_cast<uint64_t>(l_h) * static_cast<uint64_t>(l_pitch),
+             NM_A740_UBWC_BASE_ALIGN);
+         if (pixel_layer_size > UINT32_MAX || l_sz > UINT32_MAX) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         out_mip_layout->pixel_level_offset[lvl] = static_cast<uint32_t>(pixel_layer_size);
+         out_mip_layout->pixel_level_pitch[lvl] = l_pitch;
+@@ -477,7 +477,7 @@
+         const uint64_t m_sz = align_up_u64(static_cast<uint64_t>(mp) * static_cast<uint64_t>(mh),
+                                            NM_A740_UBWC_FLAG_PLANE_ALIGN);
+         if (flag_layer_size > UINT32_MAX || m_sz > UINT32_MAX) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         out_mip_layout->flag_level_offset[lvl] = static_cast<uint32_t>(flag_layer_size);
+         out_mip_layout->flag_level_pitch[lvl] = mp;
+@@ -493,13 +493,13 @@
+     if (pixel_layer_size > UINT32_MAX || flag_layer_size > UINT32_MAX ||
+         ((ubwc_width0 >> 6u) & 0xFFFFFF80u) != 0u ||
+         (((flag_layer_size >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+ 
+     const uint64_t flag_total = flag_layer_size * static_cast<uint64_t>(nlayers);
+     const uint64_t pixel_total = pixel_layer_size * static_cast<uint64_t>(nlayers);
+     if (flag_total > UINT64_MAX - pixel_total) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+ 
+     uint64_t total_bo_bytes = flag_total + pixel_total;
+@@ -511,7 +511,7 @@
+             return sst;
+         }
+         if (total_bo_bytes > UINT64_MAX - static_cast<uint64_t>(st_layout.layer_size)) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         total_bo_bytes += static_cast<uint64_t>(st_layout.layer_size);
+     }
+@@ -552,7 +552,7 @@
+                                           uint32_t layers,
+                                           NmA740Ubwc4Layout *out_layout) {
+     if (!out_layout) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmA740Ubwc4MipLayout mip{};
+     NmEmitStatus st = nm_a740_compute_ubwc4_mip_layout(
+@@ -571,21 +571,21 @@
+                                        uint64_t *out_flag_va,
+                                        NmA740Ubwc4Layout *out_layout) {
+     if (!att || !out_pixel_va || !out_flag_va || !out_layout) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t samples = sample_count ? sample_count : (att->sample_count ? att->sample_count : 1u);
+     if ((att->flags & NM_ATT_FLAG_HAS_UBWC_SLICE) == 0u &&
+         (att->flags & NM_ATT_FLAG_HAS_EXPLICIT_UBWC) != 0u) {
+         if (att->width == 0u || att->height == 0u || att->width > 16384u || att->height > 16384u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (att->va == 0ULL || (att->va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         const uint32_t flag_delta = att->array_pitch_bytes;
+         if (flag_delta == 0u || (flag_delta & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u ||
+             att->va <= static_cast<uint64_t>(flag_delta)) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         uint32_t bw = 0u, bh = 0u, cpp = 0u, pitchalign_rel = 0u, height_align = 0u;
+         NmEmitStatus fst = nm_a740_ubwc4_format_info(
+@@ -598,14 +598,14 @@
+             static_cast<uint64_t>(att->width) * static_cast<uint64_t>(cpp), pitch_align_bytes);
+         if (att->stride_bytes < min_pitch || (att->stride_bytes % pitch_align_bytes) != 0u ||
+             att->stride_bytes > 0x3FFFC0u) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         const uint32_t h_aligned = align_up_u32(att->height, height_align);
+         const uint64_t slice_bytes = align_up_u64(
+             static_cast<uint64_t>(h_aligned) * static_cast<uint64_t>(att->stride_bytes),
+             NM_A740_UBWC_BASE_ALIGN);
+         if (slice_bytes > UINT32_MAX || att->size_bytes < slice_bytes) {
+-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+         }
+         const uint32_t flag_pitch =
+             ((att->flags >> NM_ATT_FLAG_EXPLICIT_UBWC_PITCH_SHIFT) & NM_ATT_FLAG_EXPLICIT_UBWC_PITCH_MASK) << 6u;
+@@ -613,7 +613,7 @@
+             ((att->flags >> NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_SHIFT) & NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_MASK) << 12u;
+         if (flag_pitch == 0u || flag_layer_size == 0u ||
+             (((static_cast<uint64_t>(flag_layer_size) >> 2u) >> 4u) & 0xFFFE0000ULL) != 0ULL) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+         }
+         const auto pitch_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
+             .pitch = flag_pitch,
+@@ -646,7 +646,7 @@
+         ubwc_slice = (att->flags >> NM_ATT_FLAG_UBWC_SLICE_SHIFT) & NM_ATT_FLAG_UBWC_SLICE_MASK;
+         ubwc_layers = (att->flags >> NM_ATT_FLAG_UBWC_LAYERS_SHIFT) & NM_ATT_FLAG_UBWC_LAYERS_MASK;
+         if (ubwc_layers == 0u || ubwc_slice >= ubwc_layers) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+     NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+@@ -674,7 +674,7 @@
+                                             uint32_t layers,
+                                             NmA740Ubwc4Layout *out_layout) {
+     if (bo_va == 0 || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     struct UbwcCacheEntry {
+         uint32_t width;
+@@ -706,10 +706,10 @@
+         ce = {width, height, pixel_format, static_cast<uint16_t>(sample_count), mip_levels, layers, *dst, 1u};
+     }
+     if (stride_bytes != dst->pixel_pitch) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     if (check_size && size_bytes < dst->total_bo_bytes) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     return NM_EMIT_OK;
+ }
+@@ -721,11 +721,11 @@
+                                             uint32_t layers,
+                                             NmA740Tiled63Layout *out_layout) {
+     if (!out_layout) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     std::memset(out_layout, 0, sizeof(*out_layout));
+     if (width == 0 || height == 0 || width > 16384u || height > 16384u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t samples = sample_count ? sample_count : 1u;
+     if (samples != 1u && samples != 2u && samples != 4u) {
+@@ -733,7 +733,7 @@
+     }
+     const uint32_t nlayers = layers ? layers : 1u;
+     if (nlayers > 2048u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t base_cpp = base_cpp_tiled63(pixel_format);
+     if (base_cpp == 0u) {
+@@ -743,7 +743,7 @@
+     compressed_block_dims_tiled63(pixel_format, bw, bh);
+     const bool is_bc = (bw > 1u || bh > 1u);
+     if (is_bc && samples > 1u) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     const uint32_t cpp = base_cpp * samples;
+     const uint32_t cpp_shift = ctz_u32(cpp);
+@@ -763,7 +763,7 @@
+     const uint64_t raw_row = static_cast<uint64_t>(nblocksx) * static_cast<uint64_t>(cpp);
+     const uint64_t pitch_64 = align_up_u64(raw_row, pitch_align_bytes);
+     if (pitch_64 > 0x3FFFC0ULL) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     const uint32_t pitch = static_cast<uint32_t>(pitch_64);
+     const uint32_t h_aligned = align_up_u32(align_up_u32(nblocksy, height_align), 4u);
+@@ -782,7 +782,7 @@
+         layer_size += static_cast<uint64_t>(st_layout.layer_size);
+     }
+     if (layer_size > UINT32_MAX) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     const uint64_t total_bo_bytes = layer_size * static_cast<uint64_t>(nlayers);
+ 
+@@ -808,7 +808,7 @@
+                                               uint32_t layers,
+                                               NmA740Tiled63Layout *out_layout) {
+     if (bo_va == 0 || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     NmA740Tiled63Layout tmp{};
+     NmA740Tiled63Layout *dst = out_layout ? out_layout : &tmp;
+@@ -818,7 +818,7 @@
+         return st;
+     }
+     if (stride_bytes < dst->pixel_pitch || (stride_bytes % dst->pitch_align_bytes) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     uint64_t effective_layer = align_up_u64(
+         static_cast<uint64_t>(dst->pixel_height_aligned) * static_cast<uint64_t>(stride_bytes),
+@@ -833,13 +833,13 @@
+         effective_layer += static_cast<uint64_t>(st_layout.layer_size);
+     }
+     if (effective_layer > UINT32_MAX) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     dst->pixel_pitch = stride_bytes;
+     dst->layer_size = static_cast<uint32_t>(effective_layer);
+     dst->total_bo_bytes = effective_layer * static_cast<uint64_t>(layers ? layers : 1u);
+     if (check_size && size_bytes < dst->total_bo_bytes) {
+-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+     }
+     return NM_EMIT_OK;
+ }
+@@ -851,7 +851,7 @@
+                                                  uint64_t *out_stencil_offset,
+                                                  NmA740Tiled63Layout *out_stencil_layout) {
+     if (!out_stencil_offset || !out_stencil_layout) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmA740Tiled63Layout d_layout{};
+     NmEmitStatus dst = nm_a740_compute_tiled63_layout(
+@@ -861,7 +861,7 @@
+     }
+     const uint32_t eff_depth_stride = depth_stride_bytes ? depth_stride_bytes : d_layout.pixel_pitch;
+     if (eff_depth_stride < d_layout.pixel_pitch || (eff_depth_stride % d_layout.pitch_align_bytes) != 0u) {
+-        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
+     }
+     const uint64_t depth_layer = align_up_u64(
+         static_cast<uint64_t>(d_layout.pixel_height_aligned) * static_cast<uint64_t>(eff_depth_stride),
+@@ -881,7 +881,7 @@
+                                                       uint64_t *out_stencil_offset,
+                                                       NmA740Tiled63Layout *out_stencil_layout) {
+     if (!out_stencil_offset || !out_stencil_layout) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     NmA740Ubwc4Layout d_ubwc{};
+     NmEmitStatus dst = nm_a740_compute_ubwc4_layout(
