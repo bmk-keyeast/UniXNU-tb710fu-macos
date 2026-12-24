@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import lzma
+import struct
 import os
 import subprocess
 import sys
@@ -42,6 +43,21 @@ MENU_EXTRA = (
     '[[entry]]\nid = "edl"\ntitle = "EDL 9008"\ntype = "action"\naction = "edl"\n'
 )
 
+
+
+def unpack_kernel(packed: bytes) -> bytes:
+    """Decode an LZMA_ALONE kernel the way the firmware does: the header must give the real size
+    (at most 4 GiB) and the raw stream must end, with or without an end marker, exactly there.
+    lzma.decompress(FORMAT_ALONE) is not used: older liblzma refuses an end marker after a known size."""
+    props, dict_size, size = packed[0], struct.unpack_from("<I", packed, 1)[0], struct.unpack_from("<Q", packed, 5)[0]
+    if size > 0xFFFFFFFF:
+        raise SystemExit(f"LZMA header size {size:#x}: firmware LzmaUefiDecompressGetInfo would refuse it")
+    dec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": dict_size,
+                                                            "lc": props % 9, "lp": props // 9 % 5, "pb": props // 45}])
+    out = dec.decompress(packed[13:])
+    if len(out) != size or dec.unused_data:
+        raise SystemExit(f"LZMA stream decodes to {len(out)} bytes, header says {size}")
+    return out
 
 def android_default(text):
     head = '[boot]\ntimeout = '
@@ -103,8 +119,14 @@ def main():
         kernel = kpath.read_bytes()
         if kernel[:4] != b"\xcf\xfa\xed\xfe":
             raise SystemExit("payload kernel is not a 64-bit Mach-O")
-        packed = lzma.compress(kernel, format=lzma.FORMAT_ALONE, preset=4)
-        if lzma.decompress(packed, format=lzma.FORMAT_ALONE) != kernel:
+        packed = bytearray(lzma.compress(kernel, format=lzma.FORMAT_ALONE, preset=4))
+        # Python writes "size unknown" (all ones) in the LZMA_ALONE header. The firmware's
+        # LzmaUefiDecompressGetInfo rejects a size over 4 GiB, and DarwinBoot then returns
+        # EFI_COMPROMISED_DATA (seen on the device 2026-12-24). Store the real size, as
+        # prepare.py and package_source_storage.py do.
+        struct.pack_into("<Q", packed, 5, len(kernel))
+        packed = bytes(packed)
+        if unpack_kernel(packed) != kernel:
             raise SystemExit("LZMA round trip failed")
         kpath.write_bytes(packed)
         cpath = stage / CONFIG
@@ -125,7 +147,7 @@ def main():
         expected = dict(before, **{KERNEL: sha(packed), CONFIG: sha(config.encode())})
         if after != expected:
             raise SystemExit("repacked FAT file set or contents differ")
-        if lzma.decompress((check / KERNEL).read_bytes(), format=lzma.FORMAT_ALONE) != kernel:
+        if unpack_kernel((check / KERNEL).read_bytes()) != kernel:
             raise SystemExit("kernel readback failed")
 
     out_bytes = args.output.read_bytes()

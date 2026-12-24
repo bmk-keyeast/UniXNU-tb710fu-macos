@@ -144,6 +144,16 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
         - 그래서 tb710fu-arch-linux의 KSU 모듈 방식으로 부트 HAL을 직접 불렀다: `service call android.hardware.boot.IBootControl/default 9 i32 1`.
         - 결과: boot_b `0x3F`(활성, 재시도 7, 성공 비트 없음), boot_a `0x73`(부팅 가능, 성공 비트 유지). 그 뒤 `adb reboot`.
         - UEFI 메뉴 기본값은 안드로이드(10초)라서 UniXNU를 직접 골라야 한다.
+    - **첫 부팅 실패와 수정 (12-24)**
+      - 증상: 중국어 TB710FU 메뉴 → UniXNU 메뉴 → `'unixnu' returned: Compromised Data`. Android를 고르면 슬롯 a로 정상 복귀한다.
+      - 원인: `tools/ci_payload.py`가 커널을 `lzma.compress(FORMAT_ALONE)`로만 압축했다. 그래서 헤더 크기 필드가 "모름"(`0xFF…FF`)이다.
+        - 캐리어의 DarwinBoot(LZMA 패치 0002, `darwinboot-memory-floor` 이전 버전)는 EDK2 `LzmaUefiDecompressGetInfo`를 쓴다. 이 함수가 4 GiB 넘는 크기를 거부하고, DarwinBoot가 `EFI_COMPROMISED_DATA`를 돌려준다.
+        - limingerf의 `prepare.py`와 `package_source_storage.py`는 실제 크기를 써 넣는다. 우리 CI 도구에만 그 줄이 빠져 있었다.
+      - 오프라인으로 확인한 것: ADT, trustcache, gpuaddon은 DarwinBoot 검사 규칙(현재판과 59fcf5d판)을 그대로 옮긴 검사기로 모두 통과한다.
+      - 수정
+        - `ci_payload.py`가 실제 크기를 기록한다. 펌웨어처럼 원시 스트림으로 디코드해 검증한다(옛 liblzma는 크기를 아는 `.lzma` 뒤의 끝 표식을 거부한다).
+        - 설치된 payload는 크기 필드 8바이트만 고쳤다(143884288). `prep_slot_b.sh`에 `PAYLOAD_IMG`를 넣어 다시 서명했다. VERIFY PASS, 슬롯 b 8개 모두 readback 일치.
+        - 산출물: `slot-b-51467027933-lzfix`.
     - **설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
       - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
       - 재부팅과 슬롯 속성 변경은 없다.
