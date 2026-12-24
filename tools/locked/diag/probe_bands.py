@@ -14,6 +14,8 @@ import argparse, bisect, pickle, struct, keystone
 ap = argparse.ArgumentParser()
 ap.add_argument('src'); ap.add_argument('dst')
 ap.add_argument('--syms', required=True)
+ap.add_argument('--panic-text', action='store_true', help='draw every panic() message at the top of the screen')
+ap.add_argument('--set', default='boot', choices=['boot', 'bsd', 'ss'])
 a = ap.parse_args()
 d = bytearray(open(a.src, 'rb').read())
 syms = pickle.load(open(a.syms, 'rb')); names = {v: k for k, v in syms.items()}; starts = sorted(syms)
@@ -30,7 +32,8 @@ def fo(va):
     for s, f, z in segs:
         if s <= va < s + z: return f + va - s
     raise SystemExit(f'{va:#x} not file-backed')
-word = lambda va: struct.unpack_from('<I', d, fo(va))[0]
+orig = bytes(d)
+word = lambda va: struct.unpack_from('<I', orig, fo(va))[0]
 def b(frm, to, link=False):
     delta = (to - frm) // 4
     assert (to - frm) % 4 == 0 and -(1 << 25) <= delta < (1 << 25)
@@ -38,6 +41,7 @@ def b(frm, to, link=False):
 
 ENTRY = pc
 VINFO = names['_vinfo']
+BAND_H, BAND_STEP = 50, 70
 CHECKPOINTS = [
     ('_arm_init', '_PE_create_console', 1),
     ('_kernel_bootstrap', '_vm_mem_bootstrap', 1),
@@ -53,9 +57,23 @@ CHECKPOINTS = [
     ('_kernel_bootstrap_thread', '_machine_lockdown', 1),
     ('_kernel_bootstrap_thread', '_bsd_init', 1),
 ]
+if a.set == 'bsd':
+    CHECKPOINTS = [('_bsd_init', c, 1) for c in (
+        '_kauth_init', '_bsd_bufferinit', '_IOKitInitializeTime', '_tb710fu_cdc_start', '_vfsinit',
+        '_native_source_storage_start', '_native_tb710fu_services_start', '_native_iogpu_probe_checkpoint',
+        '_memorystatus_init', '_IOKitBSDInit', '_net_init_run', '_IOFindBSDRoot', '_vfs_mountroot',
+        '_devfs_kernel_mount')]
+if a.set == 'ss':
+    F = '_native_source_storage_start'
+    CHECKPOINTS = [(F, c, n) for c, n in (
+        ('_printf', 1), ('_OSKextLoadKextWithIdentifier', 1), ('__ZN11OSMetaClass20getMetaClassWithNameEPK8OSSymbol', 1),
+        ('_native_source_root_policies_load', 1), ('_OSKextLoadKextWithIdentifier', 2), ('__ZN11OSMetaClass10preModLoadEPKc', 1),
+        ('__GLOBAL__sub_I_IOBlockStorageDevice.cpp', 1), ('__GLOBAL__sub_I_NativeUfs.cpp', 1), ('__GLOBAL__sub_I_NativeRamBlock.cpp', 1),
+        ('__ZN11OSMetaClass11postModLoadEPv', 1), ('__ZN9IOService22waitForMatchingServiceEP12OSDictionaryy', 1),
+        ('_native_ufs_source_create', 1), ('_printf', 25), ('_printf', 27), ('_printf', 29), ('_printf', 32))]
+    BAND_H, BAND_STEP = 36, 48
 COLORS = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0x00FFFF, 0xFF00FF, 0xFFFFFF,
-          0xFF8000, 0x8000FF, 0x80FF00, 0xFF80C0, 0x808080, 0x00FF80]
-BAND_H, BAND_STEP = 50, 70
+          0xFF8000, 0x8000FF, 0x80FF00, 0xFF80C0, 0x808080, 0x00FF80, 0x8080FF, 0xFFFF80, 0x80FFFF]
 CAVE = ENTRY + 0x200
 assert not any(d[fo(CAVE):fo(ENTRY + 0xB70)]), 'cave not empty'
 
@@ -113,5 +131,168 @@ for k, (func, callee, n) in enumerate(CHECKPOINTS):
     struct.pack_into('<I', d, fo(site), b(site, stub))
     print(f'band {k + 1:2} {COLORS[k]:06x}: after {callee} in {func} at {site:#x} (stub {stub:#x})')
     stub += 16
-assert stub <= ENTRY + 0xB70
+assert stub <= ENTRY + 0x600
+if a.panic_text:
+    PANIC = names['_panic']; FONT = names['_iso_font']; hook = ENTRY + 0x600
+    assert word(PANIC) == 0xD503237F, 'panic does not start with pacibsp'
+    def mov64(r, v):
+        return '\n'.join([f'movz {r}, #{v & 0xffff:#x}'] + [f'movk {r}, #{v >> s & 0xffff:#x}, lsl #{s}' for s in (16, 32, 48)])
+    HOOK = f"""
+  stp x29, x30, [sp, #-16]!
+  stp x0, x1, [sp, #-16]!
+  {mov64('x8', VINFO)}
+  ldr x11, [x8, #0x10]
+  cbz x11, out
+  ldr w12, [x8, #0xc]
+  ldr w15, [x8, #4]
+  sub w15, w15, #24
+  ldr w7, [x8]
+  lsr w7, w7, #1
+  mov w13, #24
+  mov w14, #24
+  mov x9, x0
+  add x10, sp, #32
+  mov w1, #0x50
+  bl putc
+  mov w1, #0x41
+  bl putc
+  mov w1, #0x4e
+  bl putc
+  mov w1, #0x49
+  bl putc
+  mov w1, #0x43
+  bl putc
+  mov w1, #0x3a
+  bl putc
+  mov w1, #0x20
+  bl putc
+loop:
+  ldrb w1, [x9], #1
+  cbz w1, done
+  cmp w1, #0x25
+  b.ne emit
+spec:
+  ldrb w1, [x9], #1
+  cbz w1, done
+  cmp w1, #0x25
+  b.eq emit
+  cmp w1, #0x73
+  b.eq dos
+  cmp w1, #0x63
+  b.eq doc
+  cmp w1, #0x64
+  b.eq dox
+  cmp w1, #0x69
+  b.eq dox
+  cmp w1, #0x75
+  b.eq dox
+  cmp w1, #0x78
+  b.eq dox
+  cmp w1, #0x58
+  b.eq dox
+  cmp w1, #0x70
+  b.eq dox
+  cmp w1, #0x6f
+  b.eq dox
+  b spec
+emit:
+  bl putc
+  b loop
+doc:
+  ldr x1, [x10], #8
+  bl putc
+  b loop
+dos:
+  ldr x2, [x10], #8
+  cbz x2, loop
+sloop:
+  ldrb w1, [x2], #1
+  cbz w1, loop
+  bl putc
+  b sloop
+dox:
+  ldr x2, [x10], #8
+  mov w1, #0x30
+  bl putc
+  mov w1, #0x78
+  bl putc
+  mov w8, #60
+  mov w0, #0
+hexloop:
+  lsr x1, x2, x8
+  and w1, w1, #15
+  cbnz w1, hexemit
+  cbnz w0, hexemit
+  cbz w8, hexemit
+  b hexnext
+hexemit:
+  mov w0, #1
+  cmp w1, #10
+  b.lo hexdig
+  add w1, w1, #0x27
+hexdig:
+  add w1, w1, #0x30
+  bl putc
+hexnext:
+  subs w8, w8, #4
+  b.ge hexloop
+  b loop
+done:
+  dsb sy
+out:
+  ldp x0, x1, [sp], #16
+  ldp x29, x30, [sp], #16
+  hint #27
+  b {PANIC + 4:#x}
+putc:
+  and w1, w1, #0xff
+  cmp w1, #10
+  b.eq newline
+  add w3, w13, #16
+  cmp w3, w15
+  b.ls fits
+  mov w13, #24
+  add w14, w14, #34
+fits:
+  add w3, w14, #32
+  cmp w3, w7
+  b.hi pret
+  {mov64('x16', FONT)}
+  add x16, x16, x1, lsl #4
+  mov w4, #0
+rowloop:
+  ldrb w5, [x16, x4]
+  add w6, w14, w4, lsl #1
+  umull x6, w6, w12
+  add x6, x6, x11
+  add x6, x6, w13, uxtw #2
+  mov w17, #0
+colloop:
+  lsr w3, w5, w17
+  tst w3, #1
+  csetm w3, ne
+  str w3, [x6]
+  str w3, [x6, x12]
+  add x6, x6, #4
+  str w3, [x6]
+  str w3, [x6, x12]
+  add x6, x6, #4
+  add w17, w17, #1
+  cmp w17, #8
+  b.lo colloop
+  add w4, w4, #1
+  cmp w4, #16
+  b.lo rowloop
+  add w13, w13, #16
+pret:
+  ret
+newline:
+  mov w13, #24
+  add w14, w14, #34
+  ret
+"""
+    code = asm(HOOK, hook); assert hook + len(code) <= ENTRY + 0xB70, hex(len(code))
+    d[fo(hook):fo(hook) + len(code)] = code
+    struct.pack_into('<I', d, fo(PANIC), b(PANIC, hook))
+    print(f'panic text: panic {PANIC:#x} -> hook {hook:#x} ({len(code)} bytes), font {FONT:#x}, top half of the screen')
 open(a.dst, 'wb').write(d)

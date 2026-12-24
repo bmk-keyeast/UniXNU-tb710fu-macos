@@ -202,6 +202,10 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 현재 slot b: c1-serial probe(재시도 1). 정상 부팅용 이미지는 `slot-b-3g-cluster`.
   - cluster-type ADT로 이어서: `_PE_create_console`, `_PE_init_platform` #2, `_PE_init_cpu`, `_early_random` 뒤 모두 리셋 → **`_arm_init` 전체 통과**. `_kernel_bootstrap`의 `_vm_mem_bootstrap` 뒤도 리셋. (교훈: 원인 하나를 고치면 범위를 다시 넓게 잡아 함수 끝부터 확인할 것. arm_init 안에서 3번 헛돌았다.) 글자(-v)는 한 번도 안 보임.
   - 다음: `tools/locked/diag/probe_bands.py` — 콘솔 프레임버퍼(`_vinfo`+0x10)에 지점 13곳(PE_create_console, vm_mem_bootstrap, console_init, machine_init, clock_init, task_init, thread_init, sfi_init, sched_startup, PE_init_iokit, ml_set_interrupts_enabled, machine_lockdown, bsd_init)을 지날 때마다 띠 하나(빨·초·파·노·청·자·흰·주·보·연두·분홍·회·민트, 화면 높이 절반부터 50줄씩)를 그린다. 한 번 부팅으로 진행 위치를 본다.
+  - 띠 결과(2026-12-24): 회색(machine_lockdown)까지 → bsd_init 안 청록(vfsinit)까지 → `native_source_storage_start`에서 멈춤.
+  - **원인 2: RootPolicies 누락.** 우리 CI payload에는 `Payloads/kernel.macho.vroot`(VROOTB01, 1712 B)와 ADT `/chosen/memory-map/RootPolicies`(16 B 0) 둘 다 없었다. 없으면 `native_source_root_policies_load` 실패 → panic(글자 안 보임). upstream은 `tools/package_source_storage.py`에서 넣는다. `tools/locked/diag/mkvroot.py`로 `scripts/policies/26C5035r`의 공개 헤더(OS, SystemOS, App)에서 재조립 — sha256 49da45a7…(upstream pin과 동일), 커널 `_verified_root_key`와 일치. `adt_rootpol.py`로 자리 추가, `fat_add.py`로 FAT에 파일 추가(WSL/mtools 없음). 둘은 반드시 함께(한쪽만 있으면 DarwinBoot가 Compromised Data).
+  - 고친 뒤: SourceStorage 띠 14개(ufs-attach-done)까지 → `NativeUfs::start` → `startRoot()`에서 멈추거나 panic. 다음: `probe_bands.py --panic-text`(panic() 진입을 가로채 iso_font로 메시지를 화면 위쪽에 그림).
+  - TODO: payload 파이프라인(ci_payload/board.toml)에 vroot + RootPolicies를 정식으로 넣기.
   - 우리 ADT는 노드 7개(chosen, cpus, psci, arm-io(intc만), defaults, options, product)이고 cpu 노드에는 reg/state/compatible/timebase-frequency만 있다. upstream 문서의 hardware-proven sidecar는 16,868 B, 우리는 17,104 B. upstream 증거(docs/evidence/kernel-adt-*.json)에 따르면 그들의 ADT 입력은 `.local/adt/adt-input4.dtb`(비공개)였다.
 
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
