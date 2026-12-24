@@ -65,6 +65,30 @@ def firmware_patches(directory):
     return groups
 
 
+def bands_on(patches, output):
+    """Return the DarwinBoot series with 0004 rewritten so the stage bands paint.
+
+    0004 adds the orange/yellow/cyan/white markers but forces x12=0 and branches
+    over the green paint. For a diagnostic build keep upstream's `cbz x4, 2f`
+    and load x12 from the framebuffer pointer, so each stage repaints the top band.
+    Hunk line counts are unchanged (one -/+ pair becomes one context line).
+    """
+    out = []
+    for path in patches:
+        if path.name.startswith('0004-'):
+            text = path.read_text(encoding='utf-8')
+            for old, new in (('+  mov x12, xzr\n', '+  mov x12, x4\n'),
+                             ('-  cbz x4, 2f\n+  b 2f\n', '   cbz x4, 2f\n')):
+                if text.count(old) != 1:
+                    raise SystemExit('0004 no longer matches the bands rewrite: ' + old.strip())
+                text = text.replace(old, new)
+            output.mkdir(parents=True, exist_ok=True)
+            path = output / ('bands-' + path.name)
+            path.write_text(text, encoding='utf-8')
+        out.append(path)
+    return out
+
+
 def check_revision(path, expected):
     actual = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
     if actual != expected:
@@ -96,6 +120,8 @@ def main():
     parser.add_argument('--lzma', action='store_true',
                         help='apply the DarwinBoot LZMA kernel patch and build that loader variant')
     parser.add_argument('--ram-gib', type=int, choices=(8, 12), default=8)
+    parser.add_argument('--bands', action='store_true',
+                        help='diagnostic: with --lzma, paint the DarwinEnter stage bands (0004 rewritten)')
     args = parser.parse_args()
     source, uefi = ROOT / '.work/UniXNU', ROOT / '.work/uefi-sheng'
     output = ROOT / '.work/firmware-artifacts'
@@ -113,6 +139,10 @@ def main():
     for path, expected in ((source, LOCK['unixnu']['commit']), (uefi, LOCK['uefi']['commit'])):
         check_revision(path, expected)
     groups = firmware_patches(ROOT / 'firmware/patches')
+    if args.bands:
+        if not args.lzma:
+            raise SystemExit('--bands needs --lzma')
+        groups['darwinboot'] = bands_on(groups['darwinboot'], output / 'patches')
     if args.mode == 'check-patches':
         patch_series(source, groups['unixnu'], check_only=True)
         patch_series(uefi, groups['simplefb'], check_only=True)
@@ -264,7 +294,7 @@ def main():
                                'ecc_layouts': [0, 16], 'ecc_repair': False,
                                'raw_zone_writes': False, 'hardware_verified': False,
                                'framework_tools_patch': True}
-    handoff = {'enabled': bool(args.lzma), 'hardware_verified': False}
+    handoff = {'enabled': bool(args.lzma), 'bands_painted': bool(args.bands), 'hardware_verified': False}
     if args.lzma:
         entry_source = source / 'drivers/DarwinBoot/DarwinBootPkg/Driver/Entry.S'
         entry_text = entry_source.read_text()
