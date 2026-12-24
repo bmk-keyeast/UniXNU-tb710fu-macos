@@ -236,6 +236,10 @@ chip_id = "0x6050"
 # the window to equal that run and dts/tb710fu.dts dram-size to cover it; 6 GiB only fits the 12 GiB
 # SKU (docs/MEMORY_MAP_12GB.md: "RAM_High is only 5 GiB" on 8 GiB).
 owned_memory_size = "0x140000000"
+# scratch-data.img is a DBRDISK1 packed Data seed (82 GiB logical). With plain RAMDisk DarwinBoot
+# expands it into the window and returns Out of Resources (device, 2026-12-24); PackedRAMDisk keeps
+# it packed for the native sparse block driver.
+packed_data_ramdisk = true
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000"]

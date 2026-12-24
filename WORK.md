@@ -154,6 +154,15 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
         - `ci_payload.py`가 실제 크기를 기록한다. 펌웨어처럼 원시 스트림으로 디코드해 검증한다(옛 liblzma는 크기를 아는 `.lzma` 뒤의 끝 표식을 거부한다).
         - 설치된 payload는 크기 필드 8바이트만 고쳤다(143884288). `prep_slot_b.sh`에 `PAYLOAD_IMG`를 넣어 다시 서명했다. VERIFY PASS, 슬롯 b 8개 모두 readback 일치.
         - 산출물: `slot-b-51467027933-lzfix`.
+    - **둘째 부팅: `Out of Resources` (12-24)**
+      - 원인: `scratch-data.img`는 DBRDISK1 packed Data seed다(논리 크기 82 GiB). board.toml에 `packed_data_ramdisk`가 없었다.
+        - 그래서 프레임워크가 `/chosen/memory-map`에 `PackedRAMDisk` 대신 `RAMDisk`를 넣었다.
+        - DarwinBoot는 이를 82 GiB로 펼쳐 5 GiB 창에 넣으려 했고, head를 잡지 못해 OOR가 났다.
+      - 참고: 사용자 프로젝트의 11-11 OOR(`0f09553`)은 다른 원인이었다. UEFI 맵에 RAM_High가 없었다.
+      - 수정: `[payload.adt] packed_data_ramdisk = true`. 로컬 재생성 결과와 설치본 패치가 같았다(이름 필드 13바이트만 다르고, 나머지 차이는 random-seed뿐).
+        - DarwinBoot가 창에 복사하는 initrd: 83968 MiB → 21.5 MiB. head는 약 267 MiB.
+        - VERIFY PASS. 슬롯 b 8개 모두 readback 일치. 산출물: `slot-b-51467027933-fix2`.
+      - 참고: limingerf의 8 GB 기록상 하드웨어 4/4 부팅은 UEFI RAM_High 3 GiB 행에서 했다. 캐리어의 5 GiB 행은 아직 실기에서 검증되지 않았다.
     - **설치는 명령 하나다**: `bash ../tb710fu-macos-private/flash-tomorrow.sh`로 확인만 하고, `--write`로 쓴다.
       - 조건: 안드로이드가 슬롯 a, USB 디버깅, KSU 루트.
       - 재부팅과 슬롯 속성 변경은 없다.
