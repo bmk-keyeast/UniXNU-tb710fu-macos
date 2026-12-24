@@ -11,14 +11,14 @@ ObjC.import('ApplicationServices');
 const HEIGHT_FRACTION = 0.46;   // of the visible screen height
 const SPLIT_FRACTION = 0.08;    // empty middle between the two halves, of the screen width
 const POLL_SECONDS = 0.3;       // focus check; the pogo state is read every third tick
-const SHIFT = 0x20000;
+const SHIFT = 0x20000, CTRL = 0x40000, ALT = 0x80000, CMD = 0x100000;
 const TAB_TAG = 100000;          // tag of the small button that brings the keyboard back
 
 // macOS ANSI virtual key codes.
 const K = {a:0,s:1,d:2,f:3,h:4,g:5,z:6,x:7,c:8,v:9,b:11,q:12,w:13,e:14,r:15,y:16,t:17,
   '1':18,'2':19,'3':20,'4':21,'6':22,'5':23,'=':24,'9':25,'7':26,'-':27,'8':28,'0':29,']':30,
   o:31,u:32,'[':33,i:34,p:35,ret:36,l:37,j:38,"'":39,k:40,';':41,'\\':42,',':43,'/':44,n:45,m:46,
-  '.':47,tab:48,space:49,'`':50,del:51,esc:53,left:123,right:124,down:125,up:126};
+  '.':47,tab:48,space:49,'`':50,del:51,esc:53,home:115,pgup:116,fdel:117,end:119,pgdn:121,left:123,right:124,down:125,up:126};
 
 // 2-Set Korean jamo on each Latin key (plain, shifted), shown while a Korean input source is on.
 const JAMO = {q:'ㅂㅃ', w:'ㅈㅉ', e:'ㄷㄸ', r:'ㄱㄲ', t:'ㅅㅆ', y:'ㅛㅛ', u:'ㅕㅕ', i:'ㅑㅑ', o:'ㅐㅒ', p:'ㅔㅖ',
@@ -41,12 +41,15 @@ const RET = {label: '↵', code: K.ret, special: true, w: 2.25};
 // Caps-Lock-wide 한/A key), Z row +1.25 (after Shift).  The middle column (6 7, T Y, G H, B N)
 // is on both halves.  Left half rows are left-aligned; right half rows share one origin, so the
 // stagger continues across the split, and end flush at the right edge.
+function MOD(label, flag) { return {label: label, act: 'mod', flag: flag, special: true}; }
+function NAV(label, code, w) { return {label: label, code: code, special: true, w: w || 1}; }
+// Bottom row: ⌃ ⌥ ⌘ (tap: next key only, tap again: locked, third tap: off) and four arrows.
 const BOTTOM = function (layerKey) {
-  return [row(0, [layerKey, {label: '', code: K.space, w: 5.5}]),
-          row(0.5, [{label: '', code: K.space, w: 4.0}, {label: '◀', code: K.left, special: true},
-                    {label: '▶', code: K.right, special: true}, {label: '⌄', act: 'hide', special: true}])];
+  return [row(0, [layerKey, MOD('⌃', CTRL), MOD('⌥', ALT), MOD('⌘', CMD), {label: '', code: K.space, w: 3.75}]),
+          row(0.5, [{label: '', code: K.space, w: 2.0}, NAV('◀', K.left), NAV('▲', K.up), NAV('▼', K.down), NAV('▶', K.right),
+                    {label: '⌄', act: 'hide', special: true}])];
 };
-const NUM_L = row(0, keys('1234567', N));
+const NUM_L = row(0, [NAV('esc', K.esc)].concat(keys('1234567', N)));
 const NUM_R = row(0.5, keys('67890', N).concat([S('-', K['-']), S('=', K['='])]));
 // Each layer row is [left half, right half].
 const LETTERS = [
@@ -56,14 +59,15 @@ const LETTERS = [
   [row(0, [SHIFT_L].concat(keys('zxcvbn', L))), row(0.75, keys('bnm', L).concat([S(',', K[',']), S('.', K['.']), SHIFT_R]))],
   BOTTOM({label: '#+=', act: 'symbols', w: 1.5, special: true}),
 ];
+// Every printable ASCII symbol ('-' and '=' are on the number row) plus the navigation keys.
 const SYMBOLS = [
   [NUM_L, NUM_R],
-  [row(0, [TAB, S('-', K['-']), S('/', K['/']), S(':', K[';'], SHIFT), S(';', K[';']), S('(', K['9'], SHIFT), S(')', K['0'], SHIFT)]),
-   row(0, [S('(', K['9'], SHIFT), S(')', K['0'], SHIFT), S('$', K['4'], SHIFT), S('&', K['7'], SHIFT), S('@', K['2'], SHIFT), S('"', K["'"], SHIFT), DEL])],
-  [row(0, [LANG, S('.', K['.']), S(',', K[',']), S('?', K['/'], SHIFT), S('!', K['1'], SHIFT), S("'", K["'"]), S('*', K['8'], SHIFT)]),
-   row(0.25, [S('*', K['8'], SHIFT), S('=', K['=']), S('+', K['='], SHIFT), S('#', K['3'], SHIFT), S('%', K['5'], SHIFT), RET])],
-  [row(0, [SHIFT_L, S('_', K['-'], SHIFT), S('\\', K['\\']), S('|', K['\\'], SHIFT), S('~', K['`'], SHIFT), S('<', K[','], SHIFT), S('>', K['.'], SHIFT)]),
-   row(0.75, [S('>', K['.'], SHIFT), S('[', K['[']), S(']', K[']']), S('{', K['['], SHIFT), S('}', K[']'], SHIFT), SHIFT_R])],
+  [row(0, [TAB, S('!', K['1'], SHIFT), S('@', K['2'], SHIFT), S('#', K['3'], SHIFT), S('$', K['4'], SHIFT), S('%', K['5'], SHIFT), S('^', K['6'], SHIFT)]),
+   row(0, [S('&', K['7'], SHIFT), S('*', K['8'], SHIFT), S('(', K['9'], SHIFT), S(')', K['0'], SHIFT), S('_', K['-'], SHIFT), S('+', K['='], SHIFT), DEL])],
+  [row(0, [LANG, S('`', K['`']), S('~', K['`'], SHIFT), S('[', K['[']), S(']', K[']']), S('{', K['['], SHIFT), S('}', K[']'], SHIFT)]),
+   row(0.25, [S('\\', K['\\']), S('|', K['\\'], SHIFT), S(';', K[';']), S(':', K[';'], SHIFT), S("'", K["'"]), RET])],
+  [row(0, [SHIFT_L, S('"', K["'"], SHIFT), S(',', K[',']), S('.', K['.']), S('<', K[','], SHIFT), S('>', K['.'], SHIFT), S('/', K['/'])]),
+   row(0.75, [S('?', K['/'], SHIFT), NAV('home', K.home), NAV('end', K.end), NAV('pg↑', K.pgup), NAV('pg↓', K.pgdn), NAV('⌦', K.fdel, 1.75)])],
   BOTTOM({label: 'ABC', act: 'letters', w: 1.5, special: true}),
 ];
 function rowEnd(r) { return r.start + r.keys.reduce(function (s, k) { return s + (k.w || 1); }, 0); }
@@ -116,6 +120,7 @@ function imeAnswer(text) {
   if (now !== korean) { korean = now; if (visible) build(); }
 }
 
+let mods = {};                   // flag -> 1 (next key only) or 2 (locked)
 let korean = false;               // a Korean input source is selected (from the helper's answer)
 function labelFor(k) {
   if (k.letter && !k.digit) {
@@ -134,8 +139,12 @@ function pressKey(i) {
   if (k.act === 'letters') { layer = LETTERS; build(); return; }
   if (k.act === 'lang') { toggleLanguage(); return; }
   if (k.act === 'hide') { userHidden = true; manualShown = false; showKeyboard(false); return; }
-  post(k.code, (k.flags || 0) | (k.letter && shift ? SHIFT : 0));
+  if (k.act === 'mod') { mods[k.flag] = ((mods[k.flag] || 0) + 1) % 3; redrawCaps(); return; }
+  let flags = (k.flags || 0) | (k.letter && shift ? SHIFT : 0), oneShot = false;
+  Object.keys(mods).forEach(function (f) { if (mods[f]) { flags |= +f; if (mods[f] === 1) { mods[f] = 0; oneShot = true; } } });
+  post(k.code, flags);
   if (shift && k.letter) { shift = false; build(); }
+  else if (oneShot) redrawCaps();
 }
 
 function stopRepeat() {
@@ -183,6 +192,8 @@ const target = $.TbOskTarget.alloc.init;
 // Key caps are drawn by one view: a vertical gradient per key with a light rim, brighter while held.
 // (CALayer colours cannot pass through the JavaScript bridge; NSGradient and NSBezierPath can.)
 function capColors(k, held) {
+  if (k.act === 'mod' && mods[k.flag] === 2) return [$.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.35, 0.62, 1.0, 0.9), $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.15, 0.42, 0.9, 0.9)];
+  if (k.act === 'mod' && mods[k.flag] === 1) held = true;
   if (held) return [$.NSColor.colorWithWhiteAlpha(1.0, 0.70), $.NSColor.colorWithWhiteAlpha(0.85, 0.55)];
   if (k.special) return [$.NSColor.colorWithWhiteAlpha(0.42, 0.55), $.NSColor.colorWithWhiteAlpha(0.22, 0.55)];
   return [$.NSColor.colorWithWhiteAlpha(0.80, 0.42), $.NSColor.colorWithWhiteAlpha(0.55, 0.30)];
@@ -313,7 +324,8 @@ function build() {
   buttons.forEach(function (bk, i) {
     const b = $.TbOskKey.alloc.initWithFrame(bk[1]);
     b.bezelStyle = 0; b.bordered = false; b.tag = i;
-    setTitle(b, labelFor(bk[0]), bk[0].digit ? 22 : 24);
+    const lab = labelFor(bk[0]);
+    setTitle(b, lab, bk[0].digit ? 22 : (lab.length >= 3 && lab !== '한/A' ? 18 : 24));
     container.addSubview(b);
   });
   panel.contentView = root;
