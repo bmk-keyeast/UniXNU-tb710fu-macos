@@ -1,16 +1,18 @@
-// TB710FU on-screen keyboard: an iPad-style keyboard across the lower part of the screen.
-// Runs under /usr/bin/osascript -l JavaScript (no compiler on the tablet). It shows itself when the
-// pogo keyboard is detached (sysctl kern.tb710fu_pogo_attached = 0) and hides when it is attached.
+// TB710FU on-screen keyboard: a split, iPad-style keyboard across the lower part of the screen.
+// Runs under /usr/bin/osascript -l JavaScript (no compiler on the tablet).  With the pogo keyboard
+// detached (sysctl kern.tb710fu_pogo_attached = 0) it appears when a text field gets focus and
+// hides when focus leaves; with the keyboard attached it stays hidden.
 // Keys are posted as HID keyboard events, so the selected input source (Korean 2-Set, ABC) applies.
-// Needs Accessibility permission for /usr/bin/osascript (System Settings > Privacy & Security >
-// Accessibility) to post events.
+// osascript needs the "Device control and data access" (Accessibility) permission to post events.
 ObjC.import('Cocoa');
 ObjC.import('CoreGraphics');
 ObjC.import('ApplicationServices');
 
-const HEIGHT_FRACTION = 0.42;   // of the screen height
+const HEIGHT_FRACTION = 0.46;   // of the visible screen height
+const SPLIT_FRACTION = 0.16;    // empty middle between the two halves, of the screen width
+const HALF_UNITS = 6;           // key widths per half
 const POLL_SECONDS = 0.3;       // focus check; the pogo state is read every third tick
-const SHIFT = 0x20000, CTRL = 0x40000;
+const SHIFT = 0x20000;
 const TAB_TAG = 100000;          // tag of the small button that brings the keyboard back
 
 // macOS ANSI virtual key codes.
@@ -19,27 +21,43 @@ const K = {a:0,s:1,d:2,f:3,h:4,g:5,z:6,x:7,c:8,v:9,b:11,q:12,w:13,e:14,r:15,y:16
   o:31,u:32,'[':33,i:34,p:35,ret:36,l:37,j:38,"'":39,k:40,';':41,'\\':42,',':43,'/':44,n:45,m:46,
   '.':47,tab:48,space:49,'`':50,del:51,esc:53,left:123,right:124,down:125,up:126};
 
-function letter(ch) { return {label: ch, code: K[ch], letter: true}; }
-function sym(label, code, flags) { return {label: label, code: code, flags: flags || 0}; }
+function L(ch) { return {label: ch, code: K[ch], letter: true}; }           // shift-able letter
+function N(ch) { return {label: ch, code: K[ch], letter: true, digit: true}; } // digit (shift gives !@#)
+function S(label, code, flags) { return {label: label, code: code, flags: flags || 0}; }
+function keys(str, f) { return str.split('').map(f); }
 
+const DEL = {label: '⌫', code: K.del, repeat: true, special: true};
+const RET = {label: '↵', code: K.ret, w: 1.4, special: true};
+const SPACE_L = {label: '', code: K.space, w: 2.6};
+const SPACE_R = {label: '', code: K.space, w: 2.6};
+const NUMBERS = [keys('12345', N), keys('67890', N).concat([S('-', K['-'])])];
+const BOTTOM = function (layerKey) {
+  return [[layerKey, {label: '한/A', act: 'lang', w: 1.4, special: true}, SPACE_L],
+          [SPACE_R, {label: '◀', code: K.left, special: true}, {label: '▶', code: K.right, special: true},
+           {label: '⌄', act: 'hide', special: true}]];
+};
+// Each row is [left half, right half].
 const LETTERS = [
-  'qwertyuiop'.split('').map(letter),
-  'asdfghjkl'.split('').map(letter),
-  [{label: '⇧', act: 'shift', w: 1.5}].concat('zxcvbnm'.split('').map(letter), [{label: '⌫', code: K.del, w: 1.5, repeat: true}]),
-  [{label: '123', act: 'symbols', w: 1.3}, {label: '한/A', act: 'lang', w: 1.3}, {label: '', code: K.space, w: 4.6},
-   {label: '◀', code: K.left}, {label: '▶', code: K.right}, {label: '↵', code: K.ret, w: 1.6}, {label: '⌄', act: 'hide', w: 1.1}],
+  NUMBERS,
+  [keys('qwert', L), keys('yuiop', L).concat([DEL])],
+  [keys('asdfg', L), keys('hjkl', L).concat([RET])],
+  [[{label: '⇧', act: 'shift', special: true}].concat(keys('zxcvb', L)),
+   keys('nm', L).concat([S(',', K[',']), S('.', K['.']), {label: '⇧', act: 'shift', special: true}])],
+  BOTTOM({label: '#+=', act: 'symbols', w: 1.4, special: true}),
 ];
 const SYMBOLS = [
-  '1234567890'.split('').map(function (c) { return sym(c, K[c]); }),
-  [sym('-', K['-']), sym('/', K['/']), sym(':', K[';'], SHIFT), sym(';', K[';']), sym('(', K['9'], SHIFT),
-   sym(')', K['0'], SHIFT), sym('$', K['4'], SHIFT), sym('&', K['7'], SHIFT), sym('@', K['2'], SHIFT), sym('"', K["'"], SHIFT)],
-  [sym('.', K['.']), sym(',', K[',']), sym('?', K['/'], SHIFT), sym('!', K['1'], SHIFT), sym("'", K["'"]),
-   sym('=', K['=']), sym('+', K['='], SHIFT), sym('#', K['3'], SHIFT), sym('%', K['5'], SHIFT), {label: '⌫', code: K.del, w: 1.5, repeat: true}],
-  [{label: 'ABC', act: 'letters', w: 1.3}, {label: '⇥', code: K.tab, w: 1.3}, {label: '', code: K.space, w: 4.6},
-   {label: '▲', code: K.up}, {label: '▼', code: K.down}, {label: '↵', code: K.ret, w: 1.6}, {label: '⌄', act: 'hide', w: 1.1}],
+  NUMBERS,
+  [[S('-', K['-']), S('/', K['/']), S(':', K[';'], SHIFT), S(';', K[';']), S('(', K['9'], SHIFT)],
+   [S(')', K['0'], SHIFT), S('$', K['4'], SHIFT), S('&', K['7'], SHIFT), S('@', K['2'], SHIFT), S('"', K["'"], SHIFT), DEL]],
+  [[S('.', K['.']), S(',', K[',']), S('?', K['/'], SHIFT), S('!', K['1'], SHIFT), S("'", K["'"])],
+   [S('*', K['8'], SHIFT), S('=', K['=']), S('+', K['='], SHIFT), S('#', K['3'], SHIFT), S('%', K['5'], SHIFT), RET]],
+  [[{label: '⇥', code: K.tab, special: true}, S('_', K['-'], SHIFT), S('\\', K['\\']), S('|', K['\\'], SHIFT), S('~', K['`'], SHIFT), S('<', K[','], SHIFT)],
+   [S('>', K['.'], SHIFT), S('[', K['[']), S(']', K[']']), S('{', K['['], SHIFT), S('}', K[']'], SHIFT), S('^', K['6'], SHIFT)]],
+  BOTTOM({label: 'ABC', act: 'letters', w: 1.4, special: true}),
 ];
 
-let layer = LETTERS, shift = false, keyTable = [], panel = null, tab = null;
+let layer = LETTERS, shift = false, panel = null, tab = null, container = null, capsView = null;
+let keyTable = [], keyRects = [], heldKey = -1, repeatTimer = null, repeatStartTimer = null;
 let lastAttached = null, userHidden = false, manualShown = false, visible = false, ticks = 0, lastRole = null;
 
 function post(code, flags) {
@@ -50,36 +68,31 @@ function post(code, flags) {
   });
 }
 
-// Input source switching through Text Input Sources (the Carbon bridge's own constants;
-// a hand-bound TIS call silently did nothing, and Control-Space is disabled on this system).
-ObjC.import('Carbon');
-function sourceId(src) {
-  return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(src, $.kTISPropertyInputSourceID)));
-}
+// Input source switching.  TISSelectInputSource called from this app (it owns windows) changes
+// only its own input context, not the app being typed into, so a short-lived helper process with
+// no windows does the switch (checked: from such a process 2-Set Korean applies to TextEdit).
+const IME_TOGGLE = [
+  "ObjC.import('Carbon');",
+  "function sid(s){return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(s,$.kTISPropertyInputSourceID)))||'';}",
+  "var cur=sid($.TISCopyCurrentKeyboardInputSource()),l=ObjC.castRefToObject($.TISCreateInputSourceList($(),false)),ko=null,la=null;",
+  "for(var i=0;i<l.count;i++){var s=l.objectAtIndex(i),id=sid(s);",
+  " if(!ko&&/^com\\.apple\\.inputmethod\\.Korean\\./.test(id))ko=s; if(!la&&/^com\\.apple\\.keylayout\\.(ABC|US)$/.test(id))la=s;}",
+  "var w=/Korean/.test(cur)?la:ko; if(w)$.TISSelectInputSource(w); (w?sid(w):'none')",
+].join('\n');
 function toggleLanguage() {
   try {
-    const cur = sourceId($.TISCopyCurrentKeyboardInputSource()) || '';
-    const list = ObjC.castRefToObject($.TISCreateInputSourceList($(), false));
-    let korean = null, latin = null;
-    for (let i = 0; i < list.count; i++) {
-      const src = list.objectAtIndex(i), id = sourceId(src) || '';
-      if (!korean && /^com\.apple\.inputmethod\.Korean\./.test(id)) korean = src;
-      if (!latin && /^com\.apple\.keylayout\.(ABC|US)$/.test(id)) latin = src;
-    }
-    const want = /Korean/.test(cur) ? latin : korean;
-    if (want) { const rc = $.TISSelectInputSource(want); console.log('input source -> ' + sourceId(want) + ' rc ' + rc); }
-    else console.log('no input source to switch to from ' + cur);
+    const t = $.NSTask.alloc.init;
+    t.launchPath = '/usr/bin/osascript';
+    t.arguments = $(['-l', 'JavaScript', '-e', IME_TOGGLE]);
+    t.standardOutput = $.NSFileHandle.fileHandleWithNullDevice;
+    t.standardError = $.NSFileHandle.fileHandleWithNullDevice;
+    t.launch;                                     // not waited for: the run loop keeps going
   } catch (e) { console.log('input source switch failed: ' + e); }
 }
 
-function setTitle(button, text) {
-  button.font = $.NSFont.systemFontOfSizeWeight(26, 0.2);
-  button.title = $(text);
-  button.contentTintColor = $.NSColor.whiteColor;
-}
-
 function labelFor(k) {
-  if (k.letter) return shift ? k.label.toUpperCase() : k.label;
+  if (k.letter && !k.digit) return shift ? k.label.toUpperCase() : k.label;
+  if (k.act === 'shift') return shift ? '⬆' : '⇧';
   return k.label;
 }
 
@@ -95,6 +108,11 @@ function pressKey(i) {
   if (shift && k.letter) { shift = false; build(); }
 }
 
+function stopRepeat() {
+  if (repeatStartTimer) { repeatStartTimer.invalidate; repeatStartTimer = null; }
+  if (repeatTimer) { repeatTimer.invalidate; repeatTimer = null; }
+}
+
 ObjC.registerSubclass({
   name: 'TbOskTarget',
   superclass: 'NSObject',
@@ -102,8 +120,7 @@ ObjC.registerSubclass({
     'press:': {
       types: ['void', ['id']],
       implementation: function (sender) {
-        if (sender.tag === TAB_TAG) { userHidden = false; manualShown = true; showKeyboard(true); return; }
-        pressKey(sender.tag);
+        if (sender.tag === TAB_TAG) { userHidden = false; manualShown = true; showKeyboard(true); }
       },
     },
     'repeatStart:': {
@@ -125,27 +142,40 @@ ObjC.registerSubclass({
 });
 const target = $.TbOskTarget.alloc.init;
 
-// Keys act on mouse down (no wait for the finger to lift) and light up while held.  The key under
-// the touch is found from the event position, so the handler does not depend on `self`.
-let keyRects = [], keyBoxes = [], heldKey = -1, repeatTimer = null, repeatStartTimer = null;
+// Key caps are drawn by one view: a vertical gradient per key with a light rim, brighter while held.
+// (CALayer colours cannot pass through the JavaScript bridge; NSGradient and NSBezierPath can.)
+function capColors(k, held) {
+  if (held) return [$.NSColor.colorWithWhiteAlpha(1.0, 0.70), $.NSColor.colorWithWhiteAlpha(0.85, 0.55)];
+  if (k.special) return [$.NSColor.colorWithWhiteAlpha(0.42, 0.55), $.NSColor.colorWithWhiteAlpha(0.22, 0.55)];
+  return [$.NSColor.colorWithWhiteAlpha(0.80, 0.42), $.NSColor.colorWithWhiteAlpha(0.55, 0.30)];
+}
+// (drawRect: takes a struct the bridge cannot declare, so the caps are rendered into an image.)
+let capsSize = null;
+function renderCaps() {
+  const img = $.NSImage.alloc.initWithSize(capsSize);
+  img.lockFocus;
+  const rim = $.NSColor.colorWithWhiteAlpha(1.0, 0.28);
+  for (let i = 0; i < keyRects.length; i++) {
+    const r = keyRects[i], c = capColors(keyTable[i], i === heldKey);
+    const path = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(r.x, r.y, r.w, r.h), 11, 11);
+    $.NSGradient.alloc.initWithStartingColorEndingColor(c[1], c[0]).drawInBezierPathAngle(path, 90);   // c[0] on top
+    rim.setStroke; path.lineWidth = 1; path.stroke;
+  }
+  img.unlockFocus;
+  return img;
+}
+
+// Keys act on mouse down (no wait for the finger to lift).  The key is found from the touch
+// position in the container, so the handler does not depend on `self`.
 function keyAt(event) {
-  const p = event.locationInWindow;
+  const p = container.convertPointFromView(event.locationInWindow, $());
   for (let i = 0; i < keyRects.length; i++) {
     const r = keyRects[i];
     if (p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h) return i;
   }
   return -1;
 }
-function stopRepeat() {
-  if (repeatStartTimer) { repeatStartTimer.invalidate; repeatStartTimer = null; }
-  if (repeatTimer) { repeatTimer.invalidate; repeatTimer = null; }
-}
-function setHeld(i, on) {
-  const box = keyBoxes[i], k = keyTable[i];
-  if (!box || !k) return;
-  const special = !!k.act || k.code === K.del || k.code === K.ret;
-  box.fillColor = $.NSColor.colorWithWhiteAlpha(on ? 0.8 : (special ? 0.33 : 0.52), 0.95);
-}
+function redrawCaps() { if (capsView) capsView.image = renderCaps(); }
 ObjC.registerSubclass({
   name: 'TbOskKey',
   superclass: 'NSButton',
@@ -156,7 +186,7 @@ ObjC.registerSubclass({
       implementation: function (event) {
         const i = keyAt(event);
         if (i < 0) return;
-        stopRepeat(); heldKey = i; setHeld(i, true);
+        stopRepeat(); heldKey = i; redrawCaps();
         const k = keyTable[i];
         pressKey(i);
         if (k && k.repeat) {
@@ -166,13 +196,11 @@ ObjC.registerSubclass({
     },
     'mouseUp:': {
       types: ['void', ['id']],
-      implementation: function () { stopRepeat(); if (heldKey >= 0) setHeld(heldKey, false); heldKey = -1; },
+      implementation: function () { stopRepeat(); heldKey = -1; redrawCaps(); },
     },
   },
 });
-
-// A non-activating panel is never key, and a plain NSButton ignores the click that would make
-// its window key; this one acts on the first touch.
+// The restore button: a non-activating panel is never key, so accept the first touch.
 ObjC.registerSubclass({
   name: 'TbOskButton',
   superclass: 'NSButton',
@@ -181,54 +209,77 @@ ObjC.registerSubclass({
   },
 });
 
-function roundedBox(frame, white, alpha, radius) {
-  // NSBox draws the key cap; CALayer colours cannot be passed through the JavaScript bridge.
-  const box = $.NSBox.alloc.initWithFrame(frame);
-  box.boxType = 4; box.borderWidth = 0; box.cornerRadius = radius; box.titlePosition = 0;
-  box.fillColor = $.NSColor.colorWithWhiteAlpha(white, alpha);
-  return box;
-}
-
-function makeKeyButton(k, frame, parent) {
-  const special = !!k.act || k.code === K.del || k.code === K.ret;
-  const box = roundedBox(frame, special ? 0.33 : 0.52, 0.95, 9);
-  parent.addSubview(box);
-  const b = $.TbOskKey.alloc.initWithFrame(frame);
-  b.bezelStyle = 0; b.bordered = false;
-  keyTable.push(k); b.tag = keyTable.length - 1;
-  keyBoxes.push(box);
-  keyRects.push({x: frame.origin.x, y: frame.origin.y, w: frame.size.width, h: frame.size.height});
-  setTitle(b, labelFor(k));
-  parent.addSubview(b);
-  return b;
+function setTitle(button, text, size) {
+  button.font = $.NSFont.systemFontOfSizeWeight(size || 24, 0.23);
+  button.title = $(text);
+  button.contentTintColor = $.NSColor.whiteColor;
 }
 
 function screenFrame() { return $.NSScreen.mainScreen.visibleFrame; }
 
+// Glass pane: NSGlassEffectView (Liquid Glass) when the system has it, else a HUD blur.
+function glassPane(frame, radius) {
+  if (typeof $.NSGlassEffectView === 'function' && $.NSClassFromString('NSGlassEffectView')) {
+    try { const g = $.NSGlassEffectView.alloc.initWithFrame(frame); g.cornerRadius = radius; return g; }
+    catch (e) { console.log('glass view failed: ' + e); }
+  }
+  const blur = $.NSVisualEffectView.alloc.initWithFrame(frame);
+  blur.material = 13; blur.blendingMode = 0; blur.state = 1;   // HUD window, behind window, active
+  return blur;
+}
+// Backdrop of the given size: glass panes behind a transparent key container.  Areas with no
+// pane stay fully transparent, so touches there go to the app behind.
+function backdrop(W, H, panes, radius) {
+  const root = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
+  panes.forEach(function (f) { root.addSubview(glassPane(f, radius)); });
+  container = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
+  root.addSubview(container);
+  return root;
+}
+
 function build() {
   const sf = screenFrame(), W = sf.size.width, H = Math.round(sf.size.height * HEIGHT_FRACTION);
-  panel.setFrameDisplay($.NSMakeRect(sf.origin.x, sf.origin.y, W, H), true);
-  const content = $.NSVisualEffectView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
-  content.material = 21; content.blendingMode = 0; content.state = 1;   // under-window, behind, active
+  const margin = 6;
+  panel.setFrameDisplay($.NSMakeRect(sf.origin.x + margin, sf.origin.y + margin, W - margin * 2, H - margin), true);
+  const PW = W - margin * 2, PH = H - margin;
   stopRepeat(); heldKey = -1;
-  keyTable = []; keyRects = []; keyBoxes = [];
-  const pad = 8, gap = 8, rows = layer.length, rowH = (H - pad * 2 - gap * (rows - 1)) / rows;
-  layer.forEach(function (row, r) {
-    const units = row.reduce(function (s, k) { return s + (k.w || 1); }, 0);
-    const maxUnits = 10;                                       // letter rows share one key width
-    const unitW = (W - pad * 2 - gap * (maxUnits - 1)) / maxUnits;
-    let rowW = units * unitW + gap * (row.length - 1);
-    let scale = rowW > W - pad * 2 ? (W - pad * 2 - gap * (row.length - 1)) / (units * unitW) : 1;
-    rowW = units * unitW * scale + gap * (row.length - 1);
-    let x = (W - rowW) / 2;
-    const y = H - pad - (r + 1) * rowH - r * gap;
-    row.forEach(function (k) {
-      const w = (k.w || 1) * unitW * scale;
-      makeKeyButton(k, $.NSMakeRect(x, y, w, rowH), content);
-      x += w + gap;
+  keyTable = []; keyRects = [];
+  const pad = 12, gap = 8, rows = layer.length;
+  const split = Math.round(W * SPLIT_FRACTION);
+  const halfW = (PW - pad * 2 - split) / 2;
+  const paneW = halfW + pad * 2 - 4;
+  const root = backdrop(PW, PH, [$.NSMakeRect(0, 0, paneW, PH), $.NSMakeRect(PW - paneW, 0, paneW, PH)], 26);
+  const unitW = (halfW - gap * (HALF_UNITS - 1)) / HALF_UNITS;
+  const rowH = (PH - pad * 2 - gap * (rows - 1)) / rows;
+  const buttons = [];
+  layer.forEach(function (halves, r) {
+    const y = PH - pad - (r + 1) * rowH - r * gap;
+    halves.forEach(function (row, side) {
+      const units = row.reduce(function (s, k) { return s + (k.w || 1); }, 0);
+      const rowW = units * unitW + gap * (row.length - 1);
+      // left half hugs the left edge, right half the right edge (thumb reach)
+      let x = side === 0 ? pad : PW - pad - rowW;
+      row.forEach(function (k) {
+        const w = (k.w || 1) * unitW + gap * ((k.w || 1) - 1);
+        keyTable.push(k);
+        keyRects.push({x: x, y: y, w: w, h: rowH});
+        buttons.push([k, $.NSMakeRect(x, y, w, rowH)]);
+        x += w + gap;
+      });
     });
   });
-  panel.contentView = content;
+  capsSize = $.NSMakeSize(PW, PH);
+  capsView = $.NSImageView.alloc.initWithFrame($.NSMakeRect(0, 0, PW, PH));
+  capsView.imageScaling = 0;                  // NSImageScaleNone
+  capsView.image = renderCaps();
+  container.addSubview(capsView);
+  buttons.forEach(function (bk, i) {
+    const b = $.TbOskKey.alloc.initWithFrame(bk[1]);
+    b.bezelStyle = 0; b.bordered = false; b.tag = i;
+    setTitle(b, labelFor(bk[0]), bk[0].digit ? 22 : 24);
+    container.addSubview(b);
+  });
+  panel.contentView = root;
 }
 
 function makePanel(rect) {
@@ -237,19 +288,19 @@ function makePanel(rect) {
   p.level = 101;                                    // above normal and floating windows
   p.hidesOnDeactivate = false; p.floatingPanel = true; p.becomesKeyOnlyIfNeeded = true;
   p.collectionBehavior = (1 << 0) | (1 << 4) | (1 << 8);   // all spaces, stationary, full-screen auxiliary
-  p.opaque = false; p.backgroundColor = $.NSColor.clearColor;
+  p.opaque = false; p.backgroundColor = $.NSColor.clearColor; p.hasShadow = true;
   return p;
 }
 
 function buildTab() {
   const sf = screenFrame(), w = 84, h = 52;
   tab = makePanel($.NSMakeRect(sf.origin.x + sf.size.width - w - 16, sf.origin.y + 16, w, h));
-  const v = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
-  v.addSubview(roundedBox($.NSMakeRect(0, 0, w, h), 0.25, 0.85, 14));
+  const root = backdrop(w, h, [$.NSMakeRect(0, 0, w, h)], 16);
+  const v = container;
   const b = $.TbOskButton.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
   b.bezelStyle = 0; b.bordered = false;
-  b.tag = TAB_TAG; setTitle(b, '⌨'); b.target = target; b.action = 'press:';
-  v.addSubview(b); tab.contentView = v;
+  b.tag = TAB_TAG; setTitle(b, '⌨', 26); b.target = target; b.action = 'press:';
+  v.addSubview(b); tab.contentView = root;
 }
 
 function showKeyboard(on) {
@@ -269,41 +320,20 @@ function attached() {
 }
 
 // Role of the focused UI element of the frontmost app, through the Accessibility API.
-// null when it cannot be read (no permission, app not answering).
-let axSystem = null;
+// null when it cannot be read (no permission, app not answering).  The bridge hands the element
+// back as an opaque pointer; castRefToObject makes it acceptable to the next call.
+let axSystem = null, lastAxErr = null;
 function focusedRole() {
   try {
     if (axSystem === null) { axSystem = $.AXUIElementCreateSystemWide(); $.AXUIElementSetMessagingTimeout(axSystem, 0.25); }
     const r = Ref();
     const rc = $.AXUIElementCopyAttributeValue(axSystem, $('AXFocusedUIElement'), r);
-    if (rc !== lastAxErr) { lastAxErr = rc; console.log('AX focused element rc ' + rc); }
+    if (rc !== lastAxErr) { lastAxErr = rc; if (rc !== 0 && rc !== -25204) console.log('AX focused element rc ' + rc); }
     if (rc !== 0 || !r[0]) return null;
-    return roleOf(r[0]);
-  } catch (e) { if (!axThrew) { axThrew = true; console.log('AX error: ' + e); } return null; }
-}
-let lastAxErr = null, axThrew = false, roleVariant = -1;
-// The bridge hands the focused element back as an opaque pointer; find once which form of it
-// AXUIElementCopyAttributeValue accepts again.
-const ROLE_VARIANTS = [
-  function (el) { const o = Ref(); return [$.AXUIElementCopyAttributeValue(ObjC.castRefToObject(el), $('AXRole'), o), o]; },
-  function (el) { const o = Ref(); return [$.AXUIElementCopyAttributeValue(el, 'AXRole', o), o]; },
-  function (el) { const o = Ref(); return [$.AXUIElementCopyAttributeValue(ObjC.castObjectToRef(ObjC.castRefToObject(el)), $('AXRole'), o), o]; },
-];
-function roleOf(el) {
-  if (roleVariant === 99) return null;
-  const order = roleVariant >= 0 ? [roleVariant] : [0, 1, 2];
-  for (let i = 0; i < order.length; i++) {
-    try {
-      const res = ROLE_VARIANTS[order[i]](el);
-      if (res[0] !== 0 || !res[1][0]) return null;
-      const v = res[1][0];
-      const s = typeof v === 'string' ? v : ObjC.unwrap(ObjC.castRefToObject(v));
-      if (roleVariant < 0) { roleVariant = order[i]; console.log('AX role variant ' + roleVariant); }
-      return s;
-    } catch (e) { if (roleVariant < 0) console.log('AX role variant ' + order[i] + ' failed: ' + e); }
-  }
-  if (roleVariant < 0) roleVariant = 99;
-  return null;
+    const o = Ref();
+    if ($.AXUIElementCopyAttributeValue(ObjC.castRefToObject(r[0]), $('AXRole'), o) !== 0 || !o[0]) return null;
+    return ObjC.unwrap(ObjC.castRefToObject(o[0]));
+  } catch (e) { return null; }
 }
 const TEXT_ROLES = {AXTextField: 1, AXTextArea: 1, AXComboBox: 1, AXSearchField: 1, AXSecureTextField: 1};
 
@@ -318,7 +348,7 @@ function poll() {
   }
   if (lastAttached !== false) return;
   const role = focusedRole();
-  if (role !== lastRole) { console.log('focus role ' + role); lastRole = role; if (!TEXT_ROLES[role]) userHidden = false; }
+  if (role !== lastRole) { lastRole = role; if (!TEXT_ROLES[role]) userHidden = false; }
   if (role === null) return;             // unknown: leave the keyboard as it is
   const text = !!TEXT_ROLES[role];
   if (text && !visible && !userHidden) showKeyboard(true);
@@ -333,13 +363,12 @@ function run() {
       console.log('no Accessibility permission for osascript: keys will not reach other apps');
       const opts = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $('AXTrustedCheckOptionPrompt'));
       $.AXIsProcessTrustedWithOptions(opts);
-    } else {
-      console.log('Accessibility permission present');
     }
   } catch (e) { console.log('AX check failed: ' + e); }
   panel = makePanel($.NSMakeRect(0, 0, 100, 100));
   buildTab();
   poll();
   $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(POLL_SECONDS, target, 'tick:', $(), true);
+  if (/(^|\s)--show(\s|$)/.test(ObjC.deepUnwrap($.NSProcessInfo.processInfo.arguments).join(' '))) { manualShown = true; showKeyboard(true); }
   app.run;
 }
