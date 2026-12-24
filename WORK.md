@@ -179,6 +179,13 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 - [x] 슬롯 서명·검증·쓰기 (12-24)
 - [ ] 첫 부팅 (재시도 0x3F, UEFI 기본값 안드로이드)
 
+- **12-24 3·4번째 부팅 (PackedRAMDisk 수정 뒤, `-v`, 3 GiB 창)**: 매번 COM7에 `xnu: handing off 0 staged kext(s) to loader`가 찍힌 뒤 포트가 닫힌다. 즉 DarwinBoot는 커널로 넘긴다. 커널 CDC(COM5)는 5분 동안 한 번도 나타나지 않았고, `-v`를 켜도 화면에 글자가 없다. ADT의 창을 5 GiB에서 3 GiB로 줄여도(`dram-size`/`darwinboot-memory-size` 두 값만 변경) 결과는 같다. 그래서 메모리 창 크기는 원인이 아니거나 유일한 원인이 아니다.
+  - 설치된 커널은 실제 DarwinBoot 파서(5243c68) 검사를 통과했다(verify-prelink 51478985947).
+  - carrier의 UniXNU 메뉴는 `android` 동작을 모른다("unknown action" → Unsupported). 안드로이드로는 강제 종료한 뒤 중국어 메뉴에서 돌아간다. 중국어 메뉴의 Android는 slot a를 active로 바꾼다(boot_a 0x77, boot_b 0x3a). boot_b retry는 7 그대로였다. **ABL이 slot b의 retry를 줄이지 않으므로 "7번 재부팅하면 a로 돌아간다"는 안전망은 없다.**
+  - DarwinBoot 5243c68(upstream lock)과 carrier의 c6c5011 사이 커밋은 2개뿐이다(창 밖 payload 디스크, 핸드오프 표시 UI). 둘 다 PackedRAMDisk를 지원한다.
+  - **포크 패치 0004는 색 띠를 끄는 패치다**(`mov x12, xzr`, `b 2f`). 색 띠가 필요하면 `uefi-lzma.yml`을 `bands=true`로 돌린다(`ci_firmware.py --bands`). 초록 = DarwinEnter 시작, 주황 = D-cache, 노랑 = I-cache, 청록 = MMU off, 흰색 = 커널로 분기 직전.
+  - uefi-sheng FD(uefi-lzma 산출물)에는 중국어 메뉴도 Android 진입도 없다(`android` 문자열 0개). 이 FD를 slot b에 쓰고 멈추면 **안드로이드로 돌아가는 길은 EDL뿐이다.** carrier에 넣을 때는 `gzip(192 B arm64 Image 스텁 + FD) + 순정 DTB`를 그대로 따른다.
+
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
 - 우리와 같은 방식이다.
