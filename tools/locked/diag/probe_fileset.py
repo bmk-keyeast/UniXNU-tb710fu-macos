@@ -5,7 +5,9 @@ Same stages and instructions as upstream, assembled with keystone instead of cla
   stage 1 at the kernel entry (MMU off): blue band (band 1), then continue
   stage 2 just before `msr SCTLR_EL1, x0` (MMU on): magenta band (band 2), then continue
   stage 3 right after the MMU is on: wait DELAY s, then PSCI SYSTEM_RESET
-usage: probe_fileset.py IN OUT [--delay 6] [--no-reset]
+  stage 4 (--reset-after SYMBOL [--in FUNC] [--occurrence N]): instead of stage 3, make the Nth call
+          to SYMBOL in FUNC, then wait DELAY s and reset. A reboot means the kernel got past that call.
+usage: probe_fileset.py IN OUT [--delay 6] [--no-reset | --reset-after SYMBOL]
 """
 import argparse, struct, keystone
 
@@ -13,6 +15,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument('src'); ap.add_argument('dst')
 ap.add_argument('--delay', type=int, default=6)
 ap.add_argument('--no-reset', action='store_true')
+ap.add_argument('--reset-after'); ap.add_argument('--in', dest='func', default='_arm_init')
+ap.add_argument('--occurrence', type=int, default=1)
 a = ap.parse_args()
 d = bytearray(open(a.src, 'rb').read())
 magic, cpu, sub, kind, ncmds = struct.unpack_from('<5I', d, 0)
@@ -44,7 +48,7 @@ m = [va for va in range(START, START + 0x1000, 4)
      if word(va) == 0xD5181000 and word(va + 4) == 0xD5033FDF and word(va + 0x20) == 0xD2A00600 and word(va + 0x24) == 0xD5181040]
 assert len(m) == 1, 'need one SCTLR/ISB/CPACR sequence'
 MMU = m[0]; AFTER = MMU + 0x20
-CAVES = {1: ENTRY + 0x78, 2: ENTRY + 0xD8, 3: ENTRY + 0x138}
+CAVES = {1: ENTRY + 0x78, 2: ENTRY + 0xD8, 3: ENTRY + 0x138, 4: ENTRY + 0x198}
 for va in CAVES.values():
     assert not any(d[fo(va):fo(va) + 0x60]), f'cave {va:#x} not empty'
 
@@ -92,9 +96,48 @@ park3:
   b park3
 """,
 }
+WAIT_RESET = SRC[3].split('mrs x1, cntpct_el0', 1)[1].replace('wait3', 'wait4').replace('park3', 'park4')
+def kernel_symbols():
+    """com.apple.kernel's LC_SYMTAB (offsets are collection file offsets)."""
+    off = 32; kb = None
+    for _ in range(ncmds):
+        cmd, L = struct.unpack_from('<II', d, off)
+        if cmd == 0x80000035:
+            va, f, no = struct.unpack_from('<QQI', d, off + 8)
+            if d[off + no:off + L].split(b'\0')[0] == b'com.apple.kernel': kb = f
+        off += L
+    off = kb + 32
+    for _ in range(struct.unpack_from('<I', d, kb + 16)[0]):
+        cmd, L = struct.unpack_from('<II', d, off)
+        if cmd == 2: symoff, nsyms, stroff, _ = struct.unpack_from('<IIII', d, off + 8)
+        off += L
+    out = {}
+    for i in range(nsyms):
+        nx, typ, sect, desc, val = struct.unpack_from('<IBBHQ', d, symoff + 16 * i)
+        if typ & 0x0E == 0x0E and val:
+            out.setdefault(val, d[stroff + nx:d.index(b'\0', stroff + nx)].decode('latin1'))
+    return out
 ks = keystone.Ks(keystone.KS_ARCH_ARM64, keystone.KS_MODE_LITTLE_ENDIAN)
-sites = [(ENTRY, 1), (MMU, 2)] + ([] if a.no_reset else [(AFTER, 3)])
+sites = [(ENTRY, 1), (MMU, 2)]
 expect = {ENTRY: b(ENTRY, START), MMU: 0xD5181000, AFTER: 0xD2A00600}
+if a.reset_after:
+    syms = kernel_symbols(); names = {v: k for k, v in syms.items()}; starts = sorted(syms)
+    import bisect
+    f0 = names[a.func]; f1 = starts[bisect.bisect_right(starts, f0)]
+    hits = []
+    for va in range(f0, f1, 4):
+        w = word(va)
+        if w >> 26 == 0x25:
+            imm = w & 0x3FFFFFF; imm -= (1 << 26) if imm & (1 << 25) else 0
+            if syms.get(va + imm * 4) == a.reset_after: hits.append((va, va + imm * 4))
+    if len(hits) < a.occurrence: raise SystemExit(f'{a.func} has {len(hits)} call(s) to {a.reset_after}')
+    call, callee = hits[a.occurrence - 1]
+    SRC[4] = f"  bl {callee:#x}\n  mrs x1, cntpct_el0" + WAIT_RESET
+    expect[call] = word(call)
+    sites.append((call, 4))
+    print(f'stage 4: reset after call #{a.occurrence} to {a.reset_after} in {a.func} at {call:#x}')
+elif not a.no_reset:
+    sites.append((AFTER, 3))
 for site, stage in sites:
     assert word(site) == expect[site], f'{site:#x} unexpected {word(site):#x}'
     code = bytes(ks.asm(SRC[stage], CAVES[stage])[0])
