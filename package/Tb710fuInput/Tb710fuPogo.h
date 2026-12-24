@@ -108,6 +108,11 @@ struct tb710fu_pogo_state {
     int32_t accX;
     int32_t accY;
     bool scrollValid;
+    /* Last position of every contact id (0..15) seen in the previous touch frame, for click-and-drag with a
+     * second finger while the first one holds the physical button. Bit n of idPrevValid: id n was down. */
+    uint16_t idPrevValid;
+    int32_t idPrevX[16];
+    int32_t idPrevY[16];
     int32_t scrollPrevY;
     int32_t accScrollY;
     uint8_t btnRaw;

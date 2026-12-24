@@ -3138,6 +3138,32 @@ void keys_start(void)
                                             gPogoState.touchPrevX = actX[0];
                                             gPogoState.touchPrevY = actY[0];
                                             gPogoState.touchHavePrev = true;
+                                        } else if (activeCount >= 2u && outButtons != 0u) {
+                                            /* Click-and-drag: one finger holds the physical button and another
+                                             * moves. Follow the contact that moved most since the last frame
+                                             * (the button finger barely moves) instead of scrolling. */
+                                            gPogoState.touchHavePrev = false;
+                                            gPogoState.scrollValid = false;
+                                            gPogoState.accScrollY = 0;
+                                            int32_t bestDx = 0, bestDy = 0, best = 0;
+                                            for (unsigned f = 0u; f < activeCount; ++f) {
+                                                const unsigned id = (unsigned)actId[f] & 0x0Fu;
+                                                if ((gPogoState.idPrevValid & (1u << id)) == 0u) continue;
+                                                const int32_t rdx = actX[f] - gPogoState.idPrevX[id];
+                                                const int32_t rdy = actY[f] - gPogoState.idPrevY[id];
+                                                const int32_t mag = abs32(rdx) + abs32(rdy);
+                                                if (mag > best) { best = mag; bestDx = rdx; bestDy = rdy; }
+                                            }
+                                            if (best > 0 && abs32(bestDx) <= 450 && abs32(bestDy) <= 450) {
+                                                const int32_t sx = gPogoState.accX + bestDx * 2;
+                                                const int32_t sy = gPogoState.accY + bestDy * 2;
+                                                const int32_t ox = sx / 3;
+                                                const int32_t oy = sy / 3;
+                                                gPogoState.accX = sx - ox * 3;
+                                                gPogoState.accY = sy - oy * 3;
+                                                dx = clamp8(ox);
+                                                dy = clamp8(oy);
+                                            }
                                         } else if (activeCount >= 2u) {
                                             gPogoState.touchHavePrev = false;
                                             gPogoState.accX = gPogoState.accY = 0;
@@ -3162,6 +3188,13 @@ void keys_start(void)
                                             gPogoState.accX = gPogoState.accY = 0;
                                             gPogoState.scrollValid = false;
                                             gPogoState.accScrollY = 0;
+                                        }
+                                        gPogoState.idPrevValid = 0u;
+                                        for (unsigned f = 0u; f < activeCount; ++f) {
+                                            const unsigned id = (unsigned)actId[f] & 0x0Fu;
+                                            gPogoState.idPrevValid = (uint16_t)(gPogoState.idPrevValid | (1u << id));
+                                            gPogoState.idPrevX[id] = actX[f];
+                                            gPogoState.idPrevY[id] = actY[f];
                                         }
                                         const uint8_t finalBtn = outButtons ? outButtons : gPogoState.tapPendingBtn;
                                         if (finalBtn != gPogoState.prevTouchButtons || dx != 0 || dy != 0 || wheel != 0) {
