@@ -181,10 +181,10 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 
 - **12-24 3·4번째 부팅 (PackedRAMDisk 수정 뒤, `-v`, 3 GiB 창)**: 매번 COM7에 `xnu: handing off 0 staged kext(s) to loader`가 찍힌 뒤 포트가 닫힌다. 즉 DarwinBoot는 커널로 넘긴다. 커널 CDC(COM5)는 5분 동안 한 번도 나타나지 않았고, `-v`를 켜도 화면에 글자가 없다. ADT의 창을 5 GiB에서 3 GiB로 줄여도(`dram-size`/`darwinboot-memory-size` 두 값만 변경) 결과는 같다. 그래서 메모리 창 크기는 원인이 아니거나 유일한 원인이 아니다.
   - 설치된 커널은 실제 DarwinBoot 파서(5243c68) 검사를 통과했다(verify-prelink 51478985947).
-  - carrier의 UniXNU 메뉴는 `android` 동작을 모른다("unknown action" → Unsupported). 안드로이드로는 강제 종료한 뒤 중국어 메뉴에서 돌아간다. 중국어 메뉴의 Android는 slot a를 active로 바꾼다(boot_a 0x77, boot_b 0x3a). boot_b retry는 7 그대로였다. **ABL이 slot b의 retry를 줄이지 않으므로 "7번 재부팅하면 a로 돌아간다"는 안전망은 없다.**
+  - carrier의 UniXNU 메뉴는 `android` 동작을 모른다("unknown action" → Unsupported). 안드로이드로는 강제 종료한 뒤 중국어 메뉴에서 돌아간다. 중국어 메뉴의 Android는 slot a를 active로 바꾼다(boot_a 0x77, boot_b 0x3a). boot_b retry는 7 그대로였다. 이건 중국어 메뉴가 슬롯 속성을 다시 쓴 결과였다. **정정(11:32): ABL은 retry를 줄인다.** 색 띠 펌웨어(중국어 메뉴 없음)로 멈춘 뒤 자동으로 slot a로 돌아왔고, 그때 boot_b는 0x82(retry 0, unbootable)였다. 즉 "retry를 다 쓰면 a로 돌아간다"는 안전망이 있다.
   - DarwinBoot 5243c68(upstream lock)과 carrier의 c6c5011 사이 커밋은 2개뿐이다(창 밖 payload 디스크, 핸드오프 표시 UI). 둘 다 PackedRAMDisk를 지원한다.
   - **포크 패치 0004는 색 띠를 끄는 패치다**(`mov x12, xzr`, `b 2f`). 색 띠가 필요하면 `uefi-lzma.yml`을 `bands=true`로 돌린다(`ci_firmware.py --bands`). 초록 = DarwinEnter 시작, 주황 = D-cache, 노랑 = I-cache, 청록 = MMU off, 흰색 = 커널로 분기 직전.
-  - uefi-sheng FD(uefi-lzma 산출물)에는 중국어 메뉴도 Android 진입도 없다(`android` 문자열 0개). 이 FD를 slot b에 쓰고 멈추면 **안드로이드로 돌아가는 길은 EDL뿐이다.** carrier에 넣을 때는 `gzip(192 B arm64 Image 스텁 + FD) + 순정 DTB`를 그대로 따른다.
+  - uefi-sheng FD(uefi-lzma 산출물)에는 중국어 메뉴도 Android 진입도 없다(`android` 문자열 0개). 이 FD를 slot b에 쓰고 멈춰도 retry를 다 쓰면 ABL이 slot a로 돌아간다(12-24 확인). carrier에 넣을 때는 `gzip(192 B arm64 Image 스텁 + FD) + 순정 DTB`를 그대로 따른다.
 
 - **12-24 5번째 부팅 (색 띠 펌웨어 run 51485662504 + 3 GiB 페이로드)**: 화면 맨 위 띠가 **흰색**이다. DarwinEnter가 캐시·MMU·TLB 정리를 모두 마치고 커널로 분기하는 명령 직전까지 갔다. **멈춤은 커널 안이고, 커널 CDC와 `-v` 콘솔이 뜨기 전이다.** 다음 단계는 framework의 entry probe(`[payload] entry_probe_reset_*`, docs/guide/debugging.md "Color bars"): 파랑 = 커널 진입(MMU off), 자홍 = MMU 켜기 직전, 그 뒤 지정한 지점에서 PSCI 리셋한다. 커널을 다시 컴파일하지 않고 payload 단계에서 바이너리를 패치한다.
 
