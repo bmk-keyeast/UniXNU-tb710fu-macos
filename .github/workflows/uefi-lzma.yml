@@ -14,7 +14,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-uefi-lzma-cloud
+  group: tb710fu-uefi-lzma-cloud-${{ github.ref }}
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -25,7 +25,12 @@ defaults:
     shell: bash
 jobs:
   firmware:
-    runs-on: macos-26
+    # Both runner kinds: the arm64 pool is often not assigned; CLANGPDB cross-builds the AArch64 FD on either.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -64,7 +69,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tb710fu-uefi-lzma-${{ github.run_id }}
+          name: tb710fu-uefi-lzma-${{ matrix.runner }}-${{ github.run_id }}
           path: .work/firmware-artifacts/
           if-no-files-found: error
           retention-days: 3
