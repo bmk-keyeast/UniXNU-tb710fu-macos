@@ -10,7 +10,8 @@ ObjC.import('ApplicationServices');
 
 const HEIGHT_FRACTION = 0.46;   // of the visible screen height
 const SPLIT_FRACTION = 0.08;    // empty middle between the two halves, of the screen width
-const POLL_SECONDS = 0.3;       // focus check; the pogo state is read every third tick
+const POLL_SECONDS = 0.3;       // focus check while detached; the pogo state is read every third tick
+const ATTACHED_SECONDS = 1.0;   // only the pogo state is needed while the keyboard is attached
 const SHIFT = 0x20000, CTRL = 0x40000, ALT = 0x80000, CMD = 0x100000;
 const TAB_TAG = 100000;          // tag of the small button that brings the keyboard back
 
@@ -42,7 +43,7 @@ const RET = {label: '↵', code: K.ret, special: true, w: 2.25};
 // is on both halves.  Left half rows are left-aligned; right half rows share one origin, so the
 // stagger continues across the split, and end flush at the right edge.
 function MOD(label, flag) { return {label: label, act: 'mod', flag: flag, special: true}; }
-function NAV(label, code, w) { return {label: label, code: code, special: true, w: w || 1}; }
+function NAV(label, code, w) { return {label: label, code: code, special: true, w: w || 1, repeat: code !== K.esc}; }
 // Bottom row: ⌃ ⌥ ⌘ (tap: next key only, tap again: locked, third tap: off) and four arrows.
 const BOTTOM = function (layerKey) {
   return [row(0, [layerKey, MOD('⌃', CTRL), MOD('⌥', ALT), MOD('⌘', CMD), {label: '', code: K.space, w: 3.75}]),
@@ -76,48 +77,96 @@ let layer = LETTERS, shift = false, panel = null, tab = null, container = null, 
 let keyTable = [], keyRects = [], heldKey = -1, repeatTimer = null, repeatStartTimer = null;
 let lastAttached = null, userHidden = false, manualShown = false, visible = false, ticks = 0, lastRole = null;
 
+// Modifiers are pressed and released as real keys around the key.  Setting only the flags of the
+// key event left them set in the session, so every later key became a shortcut too.
+const MOD_KEYS = [[CTRL, 59], [ALT, 58], [SHIFT, 56], [CMD, 55]];
+// Arrows and navigation keys carry these flags on a real keyboard; without them text views ignore them.
+const FN = 0x800000, KEYPAD = 0x200000;
+function keyFlags(code) {
+  if (code >= K.left && code <= K.up) return FN | KEYPAD;
+  return [K.home, K.end, K.pgup, K.pgdn, K.fdel].indexOf(code) >= 0 ? FN : 0;
+}
+function postKey(code, down, flags) {
+  const ev = $.CGEventCreateKeyboardEvent($(), code, down);
+  $.CGEventSetFlags(ev, flags);                // always, also 0: new events inherit session flags
+  $.CGEventPost(0, ev);                        // kCGHIDEventTap
+}
+// The key goes down with the touch and up when the finger lifts.  Posting both at once left space,
+// arrows and delete waiting in the app until the next key.
+let down = null;
 function post(code, flags) {
-  [true, false].forEach(function (down) {
-    const ev = $.CGEventCreateKeyboardEvent($(), code, down);
-    if (flags) $.CGEventSetFlags(ev, flags);
-    $.CGEventPost(0, ev);                      // kCGHIDEventTap
-  });
+  release();
+  const used = MOD_KEYS.filter(function (m) { return flags & m[0]; });
+  let now = 0;
+  used.forEach(function (m) { now |= m[0]; postKey(m[1], true, now); });
+  postKey(code, true, flags | keyFlags(code));
+  down = {code: code, flags: flags, used: used};
+}
+function release() {
+  if (!down) return;
+  const d = down; down = null;
+  postKey(d.code, false, d.flags | keyFlags(d.code));
+  let now = d.flags;
+  d.used.reverse().forEach(function (m) { now &= ~m[0]; postKey(m[1], false, now); });
+}
+function repeatDown() {
+  const ev = $.CGEventCreateKeyboardEvent($(), down.code, true);
+  $.CGEventSetFlags(ev, down.flags | keyFlags(down.code));
+  $.CGEventSetIntegerValueField(ev, 8, 1);     // kCGKeyboardEventAutorepeat
+  $.CGEventPost(0, ev);
 }
 
 // Input source switching.  TISSelectInputSource called from this app (it owns windows) changes
-// only its own input context, not the app being typed into, so a short-lived helper process with
+// only its own input context, not the app being typed into, so a helper process with
 // no windows does the switch (checked: from such a process 2-Set Korean applies to TextEdit).
-function imeScript(toggle) {
-  return [
-    "ObjC.import('Carbon');",
-    "function sid(s){return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(s,$.kTISPropertyInputSourceID)))||'';}",
-    "var cur=sid($.TISCopyCurrentKeyboardInputSource());",
-    toggle ? [
-      "var l=ObjC.castRefToObject($.TISCreateInputSourceList($(),false)),ko=null,la=null;",
-      "for(var i=0;i<l.count;i++){var s=l.objectAtIndex(i),id=sid(s);",
-      " if(!ko&&/^com\\.apple\\.inputmethod\\.Korean\\./.test(id))ko=s; if(!la&&/^com\\.apple\\.keylayout\\.(ABC|US)$/.test(id))la=s;}",
-      "var w=/Korean/.test(cur)?la:ko; if(w){$.TISSelectInputSource(w);cur=sid(w);}",
-    ].join('\n') : '',
-    "cur",
-  ].join('\n');
+// The helper stays running (this script with --ime): starting one per switch took over a second,
+// and keys typed meanwhile came out in the old language.  Commands on stdin, one byte each:
+// k Korean, l Latin, q query; it answers every command with the selected source id.
+function imeServer() {
+  ObjC.import('Carbon');
+  const sid = function (s) { return ObjC.unwrap(ObjC.castRefToObject($.TISGetInputSourceProperty(s, $.kTISPropertyInputSourceID))) || ''; };
+  const input = $.NSFileHandle.fileHandleWithStandardInput, output = $.NSFileHandle.fileHandleWithStandardOutput;
+  for (;;) {
+    const data = input.availableData;
+    if (Number(data.length) === 0) return;               // the keyboard app is gone
+    const cmd = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, 4)).slice(-1);   // only the latest matters
+    $.CFRunLoopRunInMode($.kCFRunLoopDefaultMode, 0.01, false);   // take in switches made elsewhere
+    let now = sid($.TISCopyCurrentKeyboardInputSource());
+    const want = cmd === 'k' ? /^com\.apple\.inputmethod\.Korean\./ : cmd === 'l' ? /^com\.apple\.keylayout\.(ABC|US)$/ : null;
+    if (want && !want.test(now)) {
+      const list = ObjC.castRefToObject($.TISCreateInputSourceList($(), false));
+      for (let i = 0; i < list.count; i++) {
+        const src = list.objectAtIndex(i);
+        if (want.test(sid(src))) { if ($.TISSelectInputSource(src) === 0) now = sid(src); break; }
+      }
+    }
+    output.writeData($(now + '\n').dataUsingEncoding(4));
+  }
 }
-// Runs the helper without blocking; its answer (the selected source id) updates the key labels.
-function ime(toggle) {
+let imeIn = null, imeTask = null;
+function ime(cmd) {
   try {
-    const t = $.NSTask.alloc.init, pipe = $.NSPipe.pipe, fh = pipe.fileHandleForReading;
-    t.launchPath = '/usr/bin/osascript';
-    t.arguments = $(['-l', 'JavaScript', '-e', imeScript(toggle)]);
-    t.standardOutput = pipe;
-    t.standardError = $.NSFileHandle.fileHandleWithNullDevice;
-    $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, 'imeDone:', $.NSFileHandleReadToEndOfFileCompletionNotification, fh);
-    fh.readToEndOfFileInBackgroundAndNotify;
-    t.launch;
-  } catch (e) { console.log('input source helper failed: ' + e); }
+    if (!imeTask || !imeTask.running) {
+      const path = ObjC.deepUnwrap($.NSProcessInfo.processInfo.arguments).filter(function (a) { return /\.js$/.test(a); })[0];
+      const inPipe = $.NSPipe.pipe, outPipe = $.NSPipe.pipe;
+      imeTask = $.NSTask.alloc.init;
+      imeTask.launchPath = '/usr/bin/osascript';
+      imeTask.arguments = $(['-l', 'JavaScript', path, '--ime']);
+      imeTask.standardInput = inPipe; imeTask.standardOutput = outPipe;
+      imeTask.standardError = $.NSFileHandle.fileHandleWithNullDevice;
+      const fh = outPipe.fileHandleForReading;
+      $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(target, 'imeDone:', $.NSFileHandleReadCompletionNotification, fh);
+      fh.readInBackgroundAndNotify;
+      imeTask.launch;
+      imeIn = inPipe.fileHandleForWriting;
+    }
+    imeIn.writeData($(cmd).dataUsingEncoding(4));
+  } catch (e) { imeTask = null; console.log('input source helper failed: ' + e); }
 }
-function toggleLanguage() { korean = !korean; if (visible) build(); ime(true); }   // labels flip at once
+function toggleLanguage() { korean = !korean; if (visible) relabel(); ime(korean ? 'k' : 'l'); }   // labels flip at once
 function imeAnswer(text) {
   const now = /Korean/.test(text);
-  if (now !== korean) { korean = now; if (visible) build(); }
+  if (now !== korean) { korean = now; if (visible) relabel(); }
 }
 
 let mods = {};                   // flag -> 1 (next key only) or 2 (locked)
@@ -134,7 +183,7 @@ function labelFor(k) {
 function pressKey(i) {
   const k = keyTable[i];
   if (!k) return;
-  if (k.act === 'shift') { shift = !shift; build(); return; }
+  if (k.act === 'shift') { shift = !shift; relabel(); return; }
   if (k.act === 'symbols') { layer = SYMBOLS; build(); return; }
   if (k.act === 'letters') { layer = LETTERS; build(); return; }
   if (k.act === 'lang') { toggleLanguage(); return; }
@@ -143,11 +192,12 @@ function pressKey(i) {
   let flags = (k.flags || 0) | (k.letter && shift ? SHIFT : 0), oneShot = false;
   Object.keys(mods).forEach(function (f) { if (mods[f]) { flags |= +f; if (mods[f] === 1) { mods[f] = 0; oneShot = true; } } });
   post(k.code, flags);
-  if (shift && k.letter) { shift = false; build(); }
-  else if (oneShot) redrawCaps();
+  if (shift && k.letter) { shift = false; relabel(); }
+  if (oneShot) redrawCaps();
 }
 
 function stopRepeat() {
+  release();
   if (repeatStartTimer) { repeatStartTimer.invalidate; repeatStartTimer = null; }
   if (repeatTimer) { repeatTimer.invalidate; repeatTimer = null; }
 }
@@ -159,7 +209,7 @@ ObjC.registerSubclass({
     'press:': {
       types: ['void', ['id']],
       implementation: function (sender) {
-        if (sender.tag === TAB_TAG) { userHidden = false; manualShown = true; showKeyboard(true); }
+        if (Number(sender.tag) === TAB_TAG) { userHidden = false; manualShown = true; showKeyboard(true); }
       },
     },
     'repeatStart:': {
@@ -171,7 +221,7 @@ ObjC.registerSubclass({
     },
     'repeatTick:': {
       types: ['void', ['id']],
-      implementation: function () { if (heldKey >= 0) pressKey(heldKey); else stopRepeat(); },
+      implementation: function () { if (down) repeatDown(); else stopRepeat(); },
     },
     'tick:': {
       types: ['void', ['id']],
@@ -180,9 +230,14 @@ ObjC.registerSubclass({
     'imeDone:': {
       types: ['void', ['id']],
       implementation: function (note) {
-        $.NSNotificationCenter.defaultCenter.removeObserverNameObject(target, $.NSFileHandleReadToEndOfFileCompletionNotification, note.object);
         const data = note.userInfo.objectForKey($.NSFileHandleNotificationDataItem);
-        imeAnswer(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, 4)) || '');
+        if (Number(data.length) === 0) {                 // helper ended; the next command starts another
+          $.NSNotificationCenter.defaultCenter.removeObserverNameObject(target, $.NSFileHandleReadCompletionNotification, note.object);
+          return;
+        }
+        const lines = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, 4)).trim().split('\n');
+        imeAnswer(lines[lines.length - 1]);
+        note.object.readInBackgroundAndNotify;
       },
     },
   },
@@ -205,7 +260,7 @@ function renderCaps() {
   img.lockFocus;
   const rim = $.NSColor.colorWithWhiteAlpha(1.0, 0.28);
   for (let i = 0; i < keyRects.length; i++) {
-    const r = keyRects[i], c = capColors(keyTable[i], i === heldKey);
+    const r = keyRects[i], c = capColors(keyTable[i], false);
     const path = $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect(r.x, r.y, r.w, r.h), 11, 11);
     $.NSGradient.alloc.initWithStartingColorEndingColor(c[1], c[0]).drawInBezierPathAngle(path, 90);   // c[0] on top
     rim.setStroke; path.lineWidth = 1; path.stroke;
@@ -224,7 +279,24 @@ function keyAt(event) {
   }
   return -1;
 }
+function roundedBox(frame, white, alpha, radius) {
+  const box = $.NSBox.alloc.initWithFrame(frame);
+  box.boxType = 4; box.borderWidth = 0; box.cornerRadius = radius; box.titlePosition = 0;
+  box.fillColor = $.NSColor.colorWithWhiteAlpha(white, alpha);
+  return box;
+}
 function redrawCaps() { if (capsView) capsView.image = renderCaps(); }
+// The held key is lit by one small overlay; redrawing every cap per touch delayed typing.
+let glow = null, keyButtons = [];
+function lightKey(i) {
+  if (!glow) return;
+  if (i < 0) { glow.hidden = true; return; }
+  const r = keyRects[i];
+  glow.frame = $.NSMakeRect(r.x, r.y, r.w, r.h); glow.hidden = false;
+}
+function relabel() {
+  keyButtons.forEach(function (b, i) { const k = keyTable[i]; if (k.letter || k.act === 'shift') b.title = $(labelFor(k)); });
+}
 ObjC.registerSubclass({
   name: 'TbOskKey',
   superclass: 'NSButton',
@@ -235,9 +307,10 @@ ObjC.registerSubclass({
       implementation: function (event) {
         const i = keyAt(event);
         if (i < 0) return;
-        stopRepeat(); heldKey = i; redrawCaps();
+        stopRepeat(); heldKey = i;
         const k = keyTable[i];
-        pressKey(i);
+        pressKey(i);                    // send first, draw after
+        if (heldKey === i) lightKey(i);  // -1 when the press rebuilt the layer
         if (k && k.repeat) {
           repeatStartTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(0.4, target, 'repeatStart:', $(), false);
         }
@@ -245,7 +318,7 @@ ObjC.registerSubclass({
     },
     'mouseUp:': {
       types: ['void', ['id']],
-      implementation: function () { stopRepeat(); heldKey = -1; redrawCaps(); },
+      implementation: function () { stopRepeat(); heldKey = -1; lightKey(-1); },
     },
   },
 });
@@ -321,12 +394,16 @@ function build() {
   capsView.imageScaling = 0;                  // NSImageScaleNone
   capsView.image = renderCaps();
   container.addSubview(capsView);
+  glow = roundedBox($.NSMakeRect(0, 0, 10, 10), 1.0, 0.45, 11); glow.hidden = true;
+  container.addSubview(glow);
+  keyButtons = [];
   buttons.forEach(function (bk, i) {
     const b = $.TbOskKey.alloc.initWithFrame(bk[1]);
     b.bezelStyle = 0; b.bordered = false; b.tag = i;
     const lab = labelFor(bk[0]);
     setTitle(b, lab, bk[0].digit ? 22 : (lab.length >= 3 && lab !== '한/A' ? 18 : 24));
     container.addSubview(b);
+    keyButtons.push(b);
   });
   panel.contentView = root;
 }
@@ -354,18 +431,21 @@ function buildTab() {
 
 function showKeyboard(on) {
   visible = on;
-  if (on) { build(); panel.orderFrontRegardless; tab.orderOut($()); ime(false); }
+  stopRepeat();
+  if (on) { build(); panel.orderFrontRegardless; tab.orderOut($()); ime('q'); }
   else { panel.orderOut($()); if (lastAttached === false) tab.orderFrontRegardless; else tab.orderOut($()); }
 }
 
+// Read in-process: a sysctl child every second cost about 2 % CPU around the clock.
+ObjC.bindFunction('sysctlbyname', ['int', ['char *', 'void *', 'void *', 'void *', 'unsigned long']]);
+const sysVal = $.NSMutableData.dataWithLength(4), sysLen = $.NSMutableData.dataWithLength(8);
+const LEN4 = $.NSData.alloc.initWithBase64EncodedStringOptions($('BAAAAAAAAAA='), 0);   // size_t 4
+let pretendDetached = false;     // --detached: for testing with the pogo keyboard on
 function attached() {
-  const t = $.NSTask.alloc.init, pipe = $.NSPipe.pipe;
-  t.launchPath = '/usr/sbin/sysctl'; t.arguments = $(['-n', 'kern.tb710fu_pogo_attached']);
-  t.standardOutput = pipe; t.standardError = $.NSFileHandle.fileHandleWithNullDevice;
-  t.launch; t.waitUntilExit;
-  const s = $.NSString.alloc.initWithDataEncoding(pipe.fileHandleForReading.readDataToEndOfFile, 4);
-  const v = ObjC.unwrap(s).trim();
-  return v === '' ? true : v !== '0';   // no driver: behave as if a keyboard were attached
+  if (pretendDetached) return false;
+  sysLen.setData(LEN4);
+  if ($.sysctlbyname('kern.tb710fu_pogo_attached', sysVal.mutableBytes, sysLen.mutableBytes, $(), 0) !== 0) return true;
+  return ObjC.unwrap(sysVal.base64EncodedStringWithOptions(0)) !== 'AAAAAA==';   // no driver: as if attached
 }
 
 // Role of the focused UI element of the frontmost app, through the Accessibility API.
@@ -386,12 +466,20 @@ function focusedRole() {
 }
 const TEXT_ROLES = {AXTextField: 1, AXTextArea: 1, AXComboBox: 1, AXSearchField: 1, AXSecureTextField: 1};
 
+let timer = null;
+function startTimer(seconds) {
+  if (timer) timer.invalidate;
+  timer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(seconds, target, 'tick:', $(), true);
+  timer.tolerance = seconds / 4;         // lets the system batch the wake-up
+}
+
 function poll() {
-  if (ticks++ % 3 === 0) {
+  if (lastAttached !== false || ticks++ % 3 === 0) {
     const now = attached();
     if (now !== lastAttached) {
       lastAttached = now; userHidden = false; manualShown = false; lastRole = null;
       console.log('pogo keyboard ' + (now ? 'attached' : 'detached'));
+      startTimer(now ? ATTACHED_SECONDS : POLL_SECONDS);
       showKeyboard(false);               // detached: only the small button until a text field is focused
     }
   }
@@ -404,7 +492,9 @@ function poll() {
   else if (!text && visible && !manualShown) showKeyboard(false);
 }
 
-function run() {
+function run(argv) {
+  if (argv && argv.indexOf('--ime') >= 0) return imeServer();
+  pretendDetached = !!argv && argv.indexOf('--detached') >= 0;
   const app = $.NSApplication.sharedApplication;
   app.setActivationPolicy(1);                       // accessory: no Dock icon, no menu bar
   try {
@@ -417,7 +507,5 @@ function run() {
   panel = makePanel($.NSMakeRect(0, 0, 100, 100));
   buildTab();
   poll();
-  $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(POLL_SECONDS, target, 'tick:', $(), true);
-  if (/(^|\s)--show(\s|$)/.test(ObjC.deepUnwrap($.NSProcessInfo.processInfo.arguments).join(' '))) { manualShown = true; showKeyboard(true); }
   app.run;
 }
