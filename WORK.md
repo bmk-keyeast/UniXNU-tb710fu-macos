@@ -31,6 +31,13 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - `avbverify.exe`(워크플로 `locked-avbverify.yml`의 산출물, 실제 libavb, 잠긴 상태, testkey만 신뢰)를 `tools/locked/avb_cases.py`로 돌려 RESULT OK와 5/5 로드를 확인한다.
   - 사용자 저장소의 `build/avbcheck.py`와 `build/dtcheck.py`도 돌린다.
 
+## 2a. CI 규칙 (워크플로를 고치거나 돌리기 전에 반드시 확인)
+
+- **모든 macOS 워크플로는 Intel(`macos-26-intel`) 경로를 가진다.** arm64 `macos-26` 러너는 용량 부족으로 자주 "not acquired"가 나고 약 15분 뒤 취소된다. arm64만 걸어 두지 않는다.
+- **Intel에서는 `brew install llvm`/`lld`/`dtc`를 쓰지 않는다.** x86_64 macOS 26용 bottle이 없어서 소스에서 빌드한다(몇 시간). conda-forge `clang`/`lld`/`llvm-tools` 23.1.7과 `dtc`를 받아 `$(brew --prefix)/opt/{llvm,lld}`에 링크한다. arm64 Homebrew LLVM과 같은 버전이다. `macos-kernel.yml`과 `uefi-lzma.yml`이 그 예다.
+  - 2026-12-24에 `uefi-lzma.yml`을 Intel 매트릭스에 추가하면서 이 규칙을 빠뜨렸다. 그래서 `brew install llvm`에서 15분 넘게 멈췄다(run 51478915135, 취소). conda 경로를 넣어 다시 돌렸다(run 51482205468).
+- **산출물의 빌드 러너는 로그로 확인하고 말한다.** 기억으로 말하지 않는다. 설치된 커널(prelink run 51283725321)은 **arm64 러너 + Homebrew LLVM 23.1.7 + Xcode 26.6**으로 빌드했다(upstream과 같은 툴체인). conda로 빌드한 것이 아니다. 실제 DarwinBoot 파서(5243c68) 검사도 통과했다(verify-prelink run 51478985947, 압축을 푼 sha `d9f2ff6a…`가 설치본과 같음). Intel로 빌드한 것은 rootfs, Data 시드, payload다.
+
 ## 3. 안전 규칙
 
 - **기기에 쓰기 전에는 매번 사용자 승인을 받는다.** 검증되지 않은 새 이미지는 미검증이라고 분명히 말한다.
