@@ -186,6 +186,8 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - **포크 패치 0004는 색 띠를 끄는 패치다**(`mov x12, xzr`, `b 2f`). 색 띠가 필요하면 `uefi-lzma.yml`을 `bands=true`로 돌린다(`ci_firmware.py --bands`). 초록 = DarwinEnter 시작, 주황 = D-cache, 노랑 = I-cache, 청록 = MMU off, 흰색 = 커널로 분기 직전.
   - uefi-sheng FD(uefi-lzma 산출물)에는 중국어 메뉴도 Android 진입도 없다(`android` 문자열 0개). 이 FD를 slot b에 쓰고 멈추면 **안드로이드로 돌아가는 길은 EDL뿐이다.** carrier에 넣을 때는 `gzip(192 B arm64 Image 스텁 + FD) + 순정 DTB`를 그대로 따른다.
 
+- **12-24 5번째 부팅 (색 띠 펌웨어 run 51485662504 + 3 GiB 페이로드)**: 화면 맨 위 띠가 **흰색**이다. DarwinEnter가 캐시·MMU·TLB 정리를 모두 마치고 커널로 분기하는 명령 직전까지 갔다. **멈춤은 커널 안이고, 커널 CDC와 `-v` 콘솔이 뜨기 전이다.** 다음 단계는 framework의 entry probe(`[payload] entry_probe_reset_*`, docs/guide/debugging.md "Color bars"): 파랑 = 커널 진입(MMU off), 자홍 = MMU 켜기 직전, 그 뒤 지정한 지점에서 PSCI 리셋한다. 커널을 다시 컴파일하지 않고 payload 단계에서 바이너리를 패치한다.
+
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
 - 우리와 같은 방식이다.
