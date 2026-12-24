@@ -147,3 +147,18 @@ jobs:
             build/tb710fu-native-metal-v2/report.json
           if-no-files-found: error
           retention-days: 5
+
+      - name: Debug patched NativeMetal source on failure
+        if: failure()
+        run: |
+          F=.work/native-metal-v2-work/PadNativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+          wc -l "$F" || true
+          grep -n "std::atomic<bool> _everPurgeable\|^@interface NMV2Buffer\|^@implementation NMV2Buffer$" "$F" || true
+          tar -czf "$RUNNER_TEMP/patched-src.tgz" -C .work/native-metal-v2-work PadNativeMetal/objc PadNativeMetal/cpp || true
+
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-native-metal-v2-src-${{ github.run_id }}
+          path: ${{ runner.temp }}/patched-src.tgz
+          retention-days: 3
