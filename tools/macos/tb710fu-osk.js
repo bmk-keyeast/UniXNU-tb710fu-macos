@@ -9,7 +9,7 @@ ObjC.import('CoreGraphics');
 ObjC.import('ApplicationServices');
 
 const HEIGHT_FRACTION = 0.42;   // of the screen height
-const POLL_SECONDS = 1.0;
+const POLL_SECONDS = 0.3;       // focus check; the pogo state is read every third tick
 const SHIFT = 0x20000, CTRL = 0x40000;
 const TAB_TAG = 100000;          // tag of the small button that brings the keyboard back
 
@@ -40,7 +40,7 @@ const SYMBOLS = [
 ];
 
 let layer = LETTERS, shift = false, keyTable = [], panel = null, tab = null;
-let lastAttached = null, userHidden = false;
+let lastAttached = null, userHidden = false, manualShown = false, visible = false, ticks = 0, lastRole = null;
 
 function post(code, flags) {
   [true, false].forEach(function (down) {
@@ -100,14 +100,14 @@ ObjC.registerSubclass({
     'press:': {
       types: ['void', ['id']],
       implementation: function (sender) {
-        if (sender.tag === TAB_TAG) { userHidden = false; showKeyboard(true); return; }
+        if (sender.tag === TAB_TAG) { userHidden = false; manualShown = true; showKeyboard(true); return; }
         const k = keyTable[sender.tag];
         if (!k) return;
         if (k.act === 'shift') { shift = !shift; build(); return; }
         if (k.act === 'symbols') { layer = SYMBOLS; build(); return; }
         if (k.act === 'letters') { layer = LETTERS; build(); return; }
         if (k.act === 'lang') { toggleLanguage(); return; }
-        if (k.act === 'hide') { userHidden = true; showKeyboard(false); return; }
+        if (k.act === 'hide') { userHidden = true; manualShown = false; showKeyboard(false); return; }
         if (k.act === 'show') { userHidden = false; showKeyboard(true); return; }
         post(k.code, (k.flags || 0) | (k.letter && shift ? SHIFT : 0));
         if (shift && k.letter) { shift = false; build(); }
@@ -121,6 +121,16 @@ ObjC.registerSubclass({
 });
 const target = $.TbOskTarget.alloc.init;
 
+// A non-activating panel is never key, and a plain NSButton ignores the click that would make
+// its window key; this one acts on the first touch.
+ObjC.registerSubclass({
+  name: 'TbOskButton',
+  superclass: 'NSButton',
+  methods: {
+    'acceptsFirstMouse:': { types: ['bool', ['id']], implementation: function () { return true; } },
+  },
+});
+
 function roundedBox(frame, white, alpha, radius) {
   // NSBox draws the key cap; CALayer colours cannot be passed through the JavaScript bridge.
   const box = $.NSBox.alloc.initWithFrame(frame);
@@ -132,7 +142,7 @@ function roundedBox(frame, white, alpha, radius) {
 function makeKeyButton(k, frame, parent) {
   const special = !!k.act || k.code === K.del || k.code === K.ret;
   parent.addSubview(roundedBox(frame, special ? 0.33 : 0.52, 0.95, 9));
-  const b = $.NSButton.alloc.initWithFrame(frame);
+  const b = $.TbOskButton.alloc.initWithFrame(frame);
   b.bezelStyle = 0; b.bordered = false; b.transparent = false;
   keyTable.push(k); b.tag = keyTable.length - 1;
   setTitle(b, labelFor(k));
@@ -184,13 +194,14 @@ function buildTab() {
   tab = makePanel($.NSMakeRect(sf.origin.x + sf.size.width - w - 16, sf.origin.y + 16, w, h));
   const v = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
   v.addSubview(roundedBox($.NSMakeRect(0, 0, w, h), 0.25, 0.85, 14));
-  const b = $.NSButton.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
+  const b = $.TbOskButton.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
   b.bezelStyle = 0; b.bordered = false;
   b.tag = TAB_TAG; setTitle(b, '⌨'); b.target = target; b.action = 'press:';
   v.addSubview(b); tab.contentView = v;
 }
 
 function showKeyboard(on) {
+  visible = on;
   if (on) { build(); panel.orderFrontRegardless; tab.orderOut($()); }
   else { panel.orderOut($()); if (lastAttached === false) tab.orderFrontRegardless; else tab.orderOut($()); }
 }
@@ -205,13 +216,61 @@ function attached() {
   return v === '' ? true : v !== '0';   // no driver: behave as if a keyboard were attached
 }
 
+// Role of the focused UI element of the frontmost app, through the Accessibility API.
+// null when it cannot be read (no permission, app not answering).
+let axSystem = null;
+function focusedRole() {
+  try {
+    if (axSystem === null) { axSystem = $.AXUIElementCreateSystemWide(); $.AXUIElementSetMessagingTimeout(axSystem, 0.25); }
+    const r = Ref();
+    const rc = $.AXUIElementCopyAttributeValue(axSystem, $('AXFocusedUIElement'), r);
+    if (rc !== lastAxErr) { lastAxErr = rc; console.log('AX focused element rc ' + rc); }
+    if (rc !== 0 || !r[0]) return null;
+    return roleOf(r[0]);
+  } catch (e) { if (!axThrew) { axThrew = true; console.log('AX error: ' + e); } return null; }
+}
+let lastAxErr = null, axThrew = false, roleVariant = -1;
+// The bridge hands the focused element back as an opaque pointer; find once which form of it
+// AXUIElementCopyAttributeValue accepts again.
+const ROLE_VARIANTS = [
+  function (el) { const o = Ref(); return [$.AXUIElementCopyAttributeValue(ObjC.castRefToObject(el), $('AXRole'), o), o]; },
+  function (el) { const o = Ref(); return [$.AXUIElementCopyAttributeValue(el, 'AXRole', o), o]; },
+  function (el) { const o = Ref(); return [$.AXUIElementCopyAttributeValue(ObjC.castObjectToRef(ObjC.castRefToObject(el)), $('AXRole'), o), o]; },
+];
+function roleOf(el) {
+  if (roleVariant === 99) return null;
+  const order = roleVariant >= 0 ? [roleVariant] : [0, 1, 2];
+  for (let i = 0; i < order.length; i++) {
+    try {
+      const res = ROLE_VARIANTS[order[i]](el);
+      if (res[0] !== 0 || !res[1][0]) return null;
+      const v = res[1][0];
+      const s = typeof v === 'string' ? v : ObjC.unwrap(ObjC.castRefToObject(v));
+      if (roleVariant < 0) { roleVariant = order[i]; console.log('AX role variant ' + roleVariant); }
+      return s;
+    } catch (e) { if (roleVariant < 0) console.log('AX role variant ' + order[i] + ' failed: ' + e); }
+  }
+  if (roleVariant < 0) roleVariant = 99;
+  return null;
+}
+const TEXT_ROLES = {AXTextField: 1, AXTextArea: 1, AXComboBox: 1, AXSearchField: 1, AXSecureTextField: 1};
+
 function poll() {
-  const now = attached();
-  if (now === lastAttached) return;
-  lastAttached = now;
-  userHidden = false;
-  showKeyboard(!now);
-  console.log('pogo keyboard ' + (now ? 'attached: hidden' : 'detached: shown'));
+  if (ticks++ % 3 === 0) {
+    const now = attached();
+    if (now !== lastAttached) {
+      lastAttached = now; userHidden = false; manualShown = false; lastRole = null;
+      console.log('pogo keyboard ' + (now ? 'attached' : 'detached'));
+      showKeyboard(false);               // detached: only the small button until a text field is focused
+    }
+  }
+  if (lastAttached !== false) return;
+  const role = focusedRole();
+  if (role !== lastRole) { console.log('focus role ' + role); lastRole = role; if (!TEXT_ROLES[role]) userHidden = false; }
+  if (role === null) return;             // unknown: leave the keyboard as it is
+  const text = !!TEXT_ROLES[role];
+  if (text && !visible && !userHidden) showKeyboard(true);
+  else if (!text && visible && !manualShown) showKeyboard(false);
 }
 
 function run() {
