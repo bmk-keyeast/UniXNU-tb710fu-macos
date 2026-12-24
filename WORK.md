@@ -257,7 +257,7 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 메모리 맵 검사기(scripts/check-tb710fu-memory-map.py)는 live.dts 텍스트를 요구해서, live FDT dtb + MemoryMapLib.c로 같은 대조를 직접 했다(창 안 Conv ⊂ System RAM, reserved-memory 겹침 없음).
   - 메뉴 기본값: unixnu.toml `default = "xnu"`, `timeout = 5`.
   - 안드로이드 KSU 모듈 `tb710fu_switch_to_macos`(Reboot to macOS): HAL setActiveBootSlot(1) 뒤 재부팅. 재시도는 HAL 기본 7회.
-  - 다음 단계(약 6.3 GiB): 하위 뱅크 DXE_Heap 432 MiB를 창 밖 메모리로 채택(sheng 방식). `dram-base`를 0x80000000으로, DBI_Dump(0xA6100000, 15 MiB, MMAP_IO)는 반드시 제외.
+  - **6.3 GiB 시도 실패 (12-25)**: sheng 방식(`dram-base`·`dram-size` = 0x80000000, 창 6 GiB 유지, 커널의 창 밖 메모리 채택, kept에 DBI_Dump 0xA6100000+15 MiB·오디오 0xD0000000+64 KiB)으로 쓴 `slot-b-6g-low-gpu-auto`는 마젠타 띠 뒤 멈췄다. UFS 로그가 시작되기 전이라 로그 없음. 유력: 하위 뱅크 "free" 페이지 probe가 보안 영역을 건드려 비동기로 멈춤(probe가 동기 abort를 못 받음). 또 `is_dram_addr`가 gDramBase/gDramSize만 보므로 이 설정에서는 창(6 GiB)이 DRAM이 아니게 되어 WCOMB/IO 매핑 속성이 바뀐다(verify_adt도 dram-size 2 GiB를 거부). 6 GiB(`slot-b-6g-gpu-auto`)로 되돌렸다. 더 하려면 커널에 하위 뱅크 run별 진단이 필요하고 얻는 건 약 0.4 GiB.
 
 ## 6. 아직 모르는 것
 
