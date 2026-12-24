@@ -190,6 +190,11 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
 
 - **12-24 ADT 실물 대조**: live FDT(`/sys/firmware/fdt`, 비공개 폴더 `live-fdt-20261224.dtb`)와 비교했다. CPU(0, 0x300–0x700, cpu@100·200 fail), GIC(0x17100000/0x10000, 0x17180000/0x200000), `/memory`의 0x8C0000000 + 5 GiB, 창 안 고정 reserved-memory 없음, PSCI가 모두 맞다. 타이머는 DT가 19.2 MHz이고 우리는 24 MHz지만, upstream이 실기에서 `timebase-hz=24000000`을 쓴다. 남은 ADT 불확실성은 비공개 ADT에만 있을 노드(예: `serial=3`용 UART)뿐이다.
 - **12-24 6번째 부팅: entry probe** (`tools/locked/diag/probe_fileset.py`, upstream `patch-xnu-entry-probe.py`의 fileset 이식판, keystone으로 어셈블, `seal-source-crypto-kernel.py`로 POST HMAC 다시 봉인). stage 1 = 파랑(커널 진입, MMU off), stage 2 = 자홍(MMU 켜기 직전), stage 3 = MMU를 켜고 6초 뒤 PSCI 리셋. 페이로드는 `fat_replace.py`로 kernel.macho만 바꿨다(다른 파일 동일).
+  - 결과: **파랑·자홍이 뜨고 6초 뒤 재부팅.** 커널 진입, 페이지 테이블, MMU 켜기는 정상이다. 멈춤은 MMU를 켠 뒤 `_arm_init` 안이다.
+- **12-24 7~9번째 부팅: `_arm_init` 이분 탐색** (stage 4 = `--reset-after SYMBOL`: `_arm_init` 안 N번째 `bl SYMBOL`을 cave로 돌려 호출 뒤 6초 대기 후 PSCI 리셋. 재부팅 = 그 호출을 통과). 스크립트: scratchpad `mkprobe.sh TAG SYMBOL` (패치→봉인→LZMA(안 들어가면 preset 5)→`fat_replace`→`prep_slot_b`), `write_arm_reboot.sh SLOTDIR` (안드로이드 대기→쓰기·검증→0x3F→재부팅).
+  - `_serial_init` 뒤 리셋: **멈춤**. `_arm_vm_init` 뒤: **멈춤**. `_processor_bootstrap` 뒤: **멈춤**. 따라서 멈춤은 `_arm_init` 시작~`_processor_bootstrap` 사이다 (PE_init_platform, configure_*_apple_regs, ml_parse_cpu_topology, cpu_bootstrap, rtclock_early_init, kernel_startup_bootstrap, cpu_init 등).
+  - 아직 stage 4 자체가 동작하는지 검증되지 않았다(세 번 모두 멈춤). 다음은 `_PE_init_platform` 첫 호출 뒤; 그것도 멈추면 `_arm_init`의 첫 호출로 메커니즘부터 확인한다.
+  - 우리 ADT는 노드 7개(chosen, cpus, psci, arm-io(intc만), defaults, options, product)이고 cpu 노드에는 reg/state/compatible/timebase-frequency만 있다. upstream 문서의 hardware-proven sidecar는 16,868 B, 우리는 17,104 B. upstream 증거(docs/evidence/kernel-adt-*.json)에 따르면 그들의 ADT 입력은 `.local/adt/adt-input4.dtb`(비공개)였다.
 
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
