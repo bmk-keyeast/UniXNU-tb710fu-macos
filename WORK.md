@@ -231,6 +231,12 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - **slot-b-6g-x4 실기(14:56 재부팅)**: 부팅 성공, 6 GiB, Wi-Fi 정상. KSU 모듈 v2로 1회 설정한 뒤 부팅했고 PC 도구로 GPT 두 사본을 대조했다. 원격 로그인이 저절로 켜져 있었다(launchd에 켠 기록 없음). DisplayServices로 밝기 0.9/0.2를 주자 하드웨어 값이 78/1로 따라왔다. X4 표본은 조용할 때 약 14 → 28~34 %(코어 이동은 10초에 56 → 약 180회).
   - 원본과 비교: 소리는 HAL 플러그인이, 센서는 sensors.pack이 우리 addon에 빠져 있다. 원본 dev는 62커밋 앞서 있고 X4 문제를 0039 패치로 풀었다. 표는 HANDOFF.md.
 
+- 2026-12-25 저녁 (slot-b-6g-hw, 실기 확인): 커널은 그대로, payload만 바꿨다.
+  - addon에 6개 파일 추가(21 → 27): `audio/Tb710fuAudio.driver/…`, `EFI/UniXNU/firmware/Adsp/{aw88461_tb710fu.bin,sensors.pack}`, `EFI/UniXNU/firmware/Video/vpu33_4v.mbn`. 펌웨어는 `macos-userdata.yml`이 고정한 공개 묶음(md5 `c29a0af2…`)에서 꺼냈다. trust cache에 플러그인 cdhash 모듈 추가(7 → 8). addon 도구는 UniXNU `scripts/addon-add-dir.py`, `trust-append-module.py`.
+  - `vmm-hide`에 `bluetoothd` 추가(명령줄 1020바이트), 추가 인자에 `tb710fu-als=1`.
+  - 교훈: 원본에서 되는 기능이 안 되면 드라이버부터 의심하지 말고 addon 파일 목록과 부팅 인자를 원본과 비교한다. VM이 아니면 다르게 도는 데몬은 바이너리에서 `hv_vmm_present`를 찾는다.
+  - PC에서 접속이 안 될 때 USB 콘솔(COM8)의 `power`, `ioreg <글자>` 명령으로 드라이버 상태를 볼 수 있다.
+
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
 - 우리와 같은 방식이다.

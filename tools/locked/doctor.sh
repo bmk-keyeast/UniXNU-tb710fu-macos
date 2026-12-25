@@ -13,7 +13,7 @@ import keystone, capstone
 code, _ = keystone.Ks(keystone.KS_ARCH_ARM64, keystone.KS_MODE_LITTLE_ENDIAN).asm('nop; b #0x1000', 0)
 assert bytes(code) == bytes.fromhex('1f2003d5ff030014'), bytes(code).hex()
 PY
-for f in dump-20261223/vbmeta_a.img payload-6g-bl/payload.img tools/carrier-bands/boot-carrier.img slot-b-6g-gpu-auto/slot-b/boot_b.img; do
+for f in dump-20261223/vbmeta_a.img payload-6g-hw/payload.img tools/carrier-bands/boot-carrier.img slot-b-6g-gpu-auto/slot-b/boot_b.img; do
   [ -f "$PRIV/$f" ] && ok "private $f" || echo "absent  private $f (see HANDOFF.md)"; done
 "$ADB" get-state >/dev/null 2>&1 && ok "tablet over adb" || echo "absent  tablet over adb"
 exit $bad

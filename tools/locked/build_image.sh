@@ -3,12 +3,12 @@
 # usage: build_image.sh KERNEL TAG [BASE_PAYLOAD]
 #   KERNEL        kernel.macho of a macos-kernel.yml prelink run, or RUN:<run id> to download it
 #   TAG           output is $PRIV/slot-b-TAG (and $PRIV/payload-TAG)
-#   BASE_PAYLOAD  payload.img whose other files are kept (default $PRIV/payload-6g-bl/payload.img)
+#   BASE_PAYLOAD  payload.img whose other files are kept (default $PRIV/payload-6g-hw/payload.img)
 #   EXTRA_ARGS    kernel arguments that do not fit the 1023-byte command line
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
-KERNEL=$1 TAG=$2 BASE=${3:-$PRIV/payload-6g-bl/payload.img}
-EXTRA_ARGS=${EXTRA_ARGS:-wifi=5 bt=4 tb710fu-cdc=1 audio=4}
+KERNEL=$1 TAG=$2 BASE=${3:-$PRIV/payload-6g-hw/payload.img}
+EXTRA_ARGS=${EXTRA_ARGS:-wifi=5 bt=4 tb710fu-cdc=1 audio=4 tb710fu-als=1}
 W=$WORK/$TAG; mkdir -p "$W"
 case $KERNEL in RUN:*)
   run=${KERNEL#RUN:}; rm -rf "$W/art"
