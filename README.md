@@ -1,5 +1,9 @@
 # TB710FU · Native macOS 27.3 on Lenovo Xiaoxin Pad Pro GT
 
+> **원본 / Upstream**: 이 저장소는 [**limingerf/UniXNU-tb710fu**](https://github.com/limingerf/UniXNU-tb710fu)의 포크입니다. 커널 이식과 대부분의 드라이버는 원본 제작자들의 작업입니다. UEFI는 [limingerf/unixnu-tb710uefi](https://github.com/limingerf/unixnu-tb710uefi), 프레임워크는 [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU)입니다.
+>
+> 이 포크의 `locked-bl` 브랜치는 잠긴 부트로더의 8 GB 모델에서 부팅되게 하고 메모리 6 GB, 밝기, Bluetooth, 소리, 센서, 트랙패드를 고친 것입니다. 현재 상태는 [HANDOFF.md](HANDOFF.md), 기록은 [WORK.md](WORK.md)에 있습니다. macOS 파일은 이 저장소에 들어 있지 않습니다.
+
 Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting from internal UFS APFS into a **60/120/144 Hz zero-copy 4-pipe DPU + Adreno 750 NativeMetal** desktop with **5 Gbps USB 3.0 OTG**, **Iris33 hardware H.264/HEVC decode & encode**, **four-speaker AudioReach playback & dual-mic capture**, **Lenovo 3-pin Pogo keyboard & touchpad**, **STK6B9X auto-brightness & gravity auto-rotate**, **front & rear Virtual UVC camera**, **native Wi-Fi 7 & Bluetooth**, **NT36532 touchscreen**, and **ADSP GLINK battery telemetry**.
 
 > **Status**: [`STATUS.md`](STATUS.md) · **Build & Flash Skill (中文)**: [`docs/skills/tb710fu-build-flash/SKILL.md`](docs/skills/tb710fu-build-flash/SKILL.md) · **Sponsor**: [赞赏码](assets/sponsor/reward-qrcode.png) · [说明](docs/SPONSOR.md)
