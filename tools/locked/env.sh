@@ -9,8 +9,9 @@ if [ "$(uname)" = Darwin ]; then       # GNU stat, sha256sum, tar as the scripts
 fi
 [ -d "$ROOT/tb710fu-venv/bin" ] && PATH="$ROOT/tb710fu-venv/bin:$PATH"
 : "${PRIV:=$ROOT/tb710fu-macos-private}" "${SIGN_REPO:=$ROOT/UniXNU-tb710fu}" "${UNIXNU:=$ROOT/UniXNU}"
+: "${TB710FU_REPO:=bmk-keyeast/UniXNU-tb710fu-macos}" "${DUMP:=$PRIV/dump-20261223}"
 : "${ADB:=adb}" "${OPENSSL:=openssl}" "${PY:=python3}" "${WORK:=$ROOT/tb710fu-work}"
 : "${CARRIER:=$PRIV/tools/carrier-bands/boot-carrier.img}" "${FW:=$UNIXNU/scripts}"
 : "${AVBVERIFY:=$ROOT/tb710fu-tools/avbverify}"
 DIAG=$FORK/tools/locked/diag
-export PATH PRIV SIGN_REPO UNIXNU ADB OPENSSL PY WORK CARRIER FW AVBVERIFY
+export TB710FU_REPO DUMP PATH PRIV SIGN_REPO UNIXNU ADB OPENSSL PY WORK CARRIER FW AVBVERIFY

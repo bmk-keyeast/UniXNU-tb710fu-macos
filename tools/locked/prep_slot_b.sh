@@ -5,14 +5,14 @@
 # scripts dir), OPENSSL, AVBVERIFY, a python3 on PATH. Writes OUT_DIR/slot-b and PREP-PASS.
 set -euo pipefail
 RUN=$1; OUT=$2
-HERE="$(cd "$(dirname "$0")" && pwd)"; FORK="$(cd "$HERE/../.." && pwd)"; U="$FORK/../UniXNU-tb710fu"
-DUMP="$PRIV/dump-20261223"
+HERE="$(cd "$(dirname "$0")" && pwd)"; FORK="$(cd "$HERE/../.." && pwd)"; U="${SIGN_REPO:-$FORK/../UniXNU-tb710fu}"; REPO=${TB710FU_REPO:-bmk-keyeast/UniXNU-tb710fu-macos}
+DUMP="${DUMP:-$PRIV/dump-20261223}"
 rm -rf "$OUT"; mkdir -p "$OUT/dl" "$OUT/img"
 if [ -n "${PAYLOAD_IMG:-}" ]; then
   mkdir -p "$OUT/payload" && cp "$PAYLOAD_IMG" "$OUT/payload/payload.img"
 else
-NAME=$(gh api repos/bmk-keyeast/UniXNU-tb710fu-macos/actions/runs/$RUN/artifacts --jq '[.artifacts[]|select(.name|startswith("tb710fu-payload-"))][0].name')
-gh run download "$RUN" -R bmk-keyeast/UniXNU-tb710fu-macos -n "$NAME" -D "$OUT/dl"
+NAME=$(gh api repos/$REPO/actions/runs/$RUN/artifacts --jq '[.artifacts[]|select(.name|startswith("tb710fu-payload-"))][0].name')
+gh run download "$RUN" -R "$REPO" -n "$NAME" -D "$OUT/dl"
 "$OPENSSL" enc -d -aes-256-ctr -pbkdf2 -iter 200000 -pass "file:$PRIV/artifact.key" \
   -in "$OUT/dl/payload.tar.enc" -out "$OUT/dl/payload.tar"
 mkdir -p "$OUT/payload" && tar --force-local -xf "$OUT/dl/payload.tar" -C "$OUT/payload"

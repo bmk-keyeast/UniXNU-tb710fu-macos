@@ -12,7 +12,7 @@ EXTRA_ARGS=${EXTRA_ARGS:-wifi=5 bt=4 tb710fu-cdc=1 audio=4 tb710fu-als=1}
 W=$WORK/$TAG; mkdir -p "$W"
 case $KERNEL in RUN:*)
   run=${KERNEL#RUN:}; rm -rf "$W/art"
-  gh run download "$run" -R bmk-keyeast/UniXNU-tb710fu-macos -n "tb710fu-prelink-$run" -D "$W/art"
+  gh run download "$run" -R "$TB710FU_REPO" -n "tb710fu-prelink-$run" -D "$W/art"
   mv "$W/art/kernel/kernel.macho" "$W/kernel.raw"; rm -rf "$W/art";;
 *) cp "$KERNEL" "$W/kernel.raw";; esac
 cd "$W"

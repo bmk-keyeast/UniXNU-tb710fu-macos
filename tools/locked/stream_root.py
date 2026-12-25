@@ -15,6 +15,7 @@ import http.client
 import argparse
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import time
 import urllib.request
 import zlib
 
-REPO = "bmk-keyeast/UniXNU-tb710fu-macos"
+REPO = os.environ.get("TB710FU_REPO", "bmk-keyeast/UniXNU-tb710fu-macos")
 ENTRY = "userdata-root.img.enc"
 TARGET = "/dev/block/by-name/unixnu"
 CHUNK = 8 << 20

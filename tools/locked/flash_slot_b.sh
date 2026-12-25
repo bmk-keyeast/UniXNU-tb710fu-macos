@@ -11,7 +11,7 @@ up() { [ "$("$ADB" get-state 2>/dev/null | tr -d '\r')" = device ] && [ "$("$ADB
 for _ in $(seq 1 225); do up && break; sleep 4; done
 up || { echo "Android not back"; exit 1; }
 echo "Android $(date +%T) slot $("$ADB" shell getprop ro.boot.slot_suffix | tr -d '\r')"
-bash "$FORK/tools/locked/write_slot_b.sh" "$ADB" "$SLOT" "$PRIV/dump-20261223" --write | tee "$SLOT/../write.log"
+bash "$FORK/tools/locked/write_slot_b.sh" "$ADB" "$SLOT" "$DUMP" --write | tee "$SLOT/../write.log"
 grep -q "SLOT B WRITTEN AND VERIFIED" "$SLOT/../write.log"
 "$ADB" shell "su -c 'service call android.hardware.boot.IBootControl/default 9 i32 1 >/dev/null'"   # activate slot b
 (cd "$PRIV" && "$PY" "$SIGN_REPO/scripts/slot-b-retry.py" --write 1)      # saves both GPT copies first
