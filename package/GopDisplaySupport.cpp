@@ -628,8 +628,14 @@ extern "C" bool native_legacy_publish_brightness(IOService *display)
     const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
     const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
     const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
-    const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
-                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+    /* CoreBrightness builds its ambient curve between these two ends.  With a floor of 1 mNit the
+     * range is almost six decades wide, and one manual change of the slider taught it to run the
+     * panel down to 0.0011 nits at 2380 lux. */
+    const unsigned floor = TB710FU_BACKLIGHT_MIN_NITS * 1000u;
+    const unsigned floorLevel = tb710fu_backlight_level_for_nits(TB710FU_BACKLIGHT_MIN_NITS << 16,
+                                                                 TB710FU_BACKLIGHT_MAX_NITS);
+    const bool ok = add_brightness_range(parameters, "brightness", floorLevel, TB710FU_SY7758_MAX_LEVEL, level) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", floor, ceiling, initial) &&
                     display->setProperty("IODisplayParameters", parameters) &&
                     display->setProperty("external", false) &&
                     display->setProperty("backlight-control", true);
