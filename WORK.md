@@ -1,5 +1,7 @@
 # TB710FU macOS 작업 노트 (잠긴 부트로더)
 
+**현재 상태와 할 일은 [HANDOFF.md](HANDOFF.md)에 있다.** 이 파일은 결정, 규칙, 전체 기록이다. 본문에서 "scratchpad"라고 부르는 스크립트는 이제 `tools/locked/diag/`에 있다(`find_inode.py`, `name.py`는 제외).
+
 macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상태가 바뀌면 이 파일을 먼저 고친다.
 자세한 검증 기록은 [docs/LOCKED_BOOTLOADER.md](docs/LOCKED_BOOTLOADER.md)에 있다.
 
@@ -221,6 +223,12 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 로그인 화면에 있는 동안 audiomxd가 audioaccessoryd(사용자 세션에서만 뜸)에 쉬지 않고 재접속해 코어 하나쯤을 쓴다(부팅당 수천~수만 회). 로그인하면 멈춘다. 미해결.
   - 화면은 실제로 144 Hz. 키 입력→글자 표시 중앙값 31 ms.
 
+- 2026-12-25 (맥으로 옮기기 전 정리):
+  - 이미지 도구를 저장소로 옮겼다(`tools/locked/build_image.sh`, `flash_slot_b.sh`, `read_klog.sh`, `setup_mac.sh`, `doctor.sh`, `diag/`). 기존 이미지 재현 확인.
+  - macOS 밝기 슬라이더가 없는 원인: corebrightnessd가 `hv_vmm_present`를 보고 `Set VM Mode`로 들어가 VMBLControl을 쓴다. `vmm-hide`에 `corebrightnessd`를 넣고, 1023바이트에 맞추려고 `audio=4 wifi=5 bt=4`를 추가 인자로 옮겼다(payload-6g-bl). 하드웨어 밝기는 `sysctl kern.tb710fu_brightness=1..100`으로 된다.
+  - 커널 prelink run 51652134535(2b3909e, Intel) → `slot-b-6g-x4` VERIFY PASS.
+  - KSU 모듈 v2: 태블릿 안에서 GPT 재시도를 1로 바꾼다. CRC32는 gzip 꼬리에서 얻는다. 가짜 디스크 11가지 시험(`tests/test_ksu_gpt_retry.py`).
+
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 
 - 우리와 같은 방식이다.
@@ -262,14 +270,14 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - CPU CoreImage 우회책(`CI_ENABLE_METAL_GPU=0` LaunchAgent)은 해제했다(`~/Library/LaunchAgents.disabled/`로 옮김). 절전 방지는 `local.tb710fu.caffeinate`(caffeinate -dimsu)로 걸었다.
   - 남은 GPU 로그: `MTLBinaryArchive is unsupported`(셰이더 캐시 미지원, 앱이 바로 컴파일로 내려감, 정상), `newBufferNoCopy -> nil (ptr=0)`(앱이 null 포인터를 넘김).
   - 진단 패치 0054: pm4-a740의 모든 `NM_EMIT_ERR_*` 반환에 실패 지점을 기록하고 `nmv2-err`에 `site=파일:줄`을 붙인다. 동작 변화 없음.
-  - SSH: `bmk@192.168.45.212`, 키는 비공개 `ssh/tb710fu_mac`. macOS에서는 zsh 내장 `log` 대신 `/usr/bin/log`를 쓴다.
+  - SSH 접속 방법은 HANDOFF.md에 있다. macOS에서는 zsh 내장 `log` 대신 `/usr/bin/log`를 쓴다.
 - **12-25 RAM 6 GiB 창 (slot-b-6g-gpu-auto, 실기 성공 `hw.memsize` 6041 MiB)**
   - 커널은 그대로다. DarwinBoot가 창 안에서 UEFI Conv가 아닌 구간을 `darwinboot-memory-excluded`(64칸)로 넘기고 XNU가 건너뛴다(docs/MEMORY_MAP_8GB.md 6–7절).
   - slot b 펌웨어(carrier FD)에는 이미 `RAM_Mid0` 0x880000000+0x2FB00000, `RAM_Mid1` 0x8B0000000+0x9F00000이 Conv로 있다(boot_b.img gzip FD에서 확인).
   - ADT만 바꿨다: `dram-base` 0x8C0000000 → 0x880000000, `dram-size`·`darwinboot-memory-size` 0x140000000 → 0x180000000(비공개 `adt-tb19-6g`). 창은 0x880004000부터, 구멍 5 MiB + 97 MiB + 꼬리 16 KiB 제외, 예측 6042 MiB.
   - 메모리 맵 검사기(scripts/check-tb710fu-memory-map.py)는 live.dts 텍스트를 요구해서, live FDT dtb + MemoryMapLib.c로 같은 대조를 직접 했다(창 안 Conv ⊂ System RAM, reserved-memory 겹침 없음).
   - 메뉴 기본값: unixnu.toml `default = "xnu"`, `timeout = 5`.
-  - 안드로이드 KSU 모듈 `tb710fu_switch_to_macos`(Reboot to macOS): HAL setActiveBootSlot(1) 뒤 재부팅. 재시도는 HAL 기본 7회.
+  - 안드로이드 KSU 모듈 `tb710fu_switch_to_macos`(Reboot to macOS): HAL setActiveBootSlot(1) 뒤 재부팅. 재시도는 HAL 기본 7회(v1). v2(`tools/locked/ksu-switch-to-macos/`)는 GPT 재시도를 1로 고친 뒤 재부팅한다.
   - **6.3 GiB 시도 실패 (12-25)**: sheng 방식(`dram-base`·`dram-size` = 0x80000000, 창 6 GiB 유지, 커널의 창 밖 메모리 채택, kept에 DBI_Dump 0xA6100000+15 MiB·오디오 0xD0000000+64 KiB)으로 쓴 `slot-b-6g-low-gpu-auto`는 마젠타 띠 뒤 멈췄다. UFS 로그가 시작되기 전이라 로그 없음. 유력: 하위 뱅크 "free" 페이지 probe가 보안 영역을 건드려 비동기로 멈춤(probe가 동기 abort를 못 받음). 또 `is_dram_addr`가 gDramBase/gDramSize만 보므로 이 설정에서는 창(6 GiB)이 DRAM이 아니게 되어 WCOMB/IO 매핑 속성이 바뀐다(verify_adt도 dram-size 2 GiB를 거부). 6 GiB(`slot-b-6g-gpu-auto`)로 되돌렸다. 더 하려면 커널에 하위 뱅크 run별 진단이 필요하고 얻는 건 약 0.4 GiB.
 
 ## 6. 아직 모르는 것

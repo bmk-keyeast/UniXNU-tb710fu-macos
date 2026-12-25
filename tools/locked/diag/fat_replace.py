@@ -32,8 +32,35 @@ for k, part in enumerate(parts):
     off, e = hit[0]; c = struct.unpack_from('<H', e, 20)[0] << 16 | struct.unpack_from('<H', e, 26)[0]
 old_size = struct.unpack_from('<I', img, off + 28)[0]
 ch = chain(c); cap = len(ch) * cs
-assert len(new) <= cap, f'new {len(new)} > allocated {cap}'
+if len(new) > cap:  # grow the chain with free clusters, in every FAT copy
+    nf_, fsz_ = nf, fsz
+    nclus = (len(img) - data) // cs + 2
+    need = (len(new) + cs - 1) // cs - len(ch)
+    free = [x for x in range(2, nclus) if struct.unpack_from('<I', img, fat + 4 * x)[0] & 0x0FFFFFFF == 0][:need]
+    assert len(free) == need, 'volume full'
+    for k in range(nf_):
+        base = fat + k * fsz_ * bps
+        seq = ch + free
+        for a_, b_ in zip(seq, seq[1:]): struct.pack_into('<I', img, base + 4 * a_, b_)
+        struct.pack_into('<I', img, base + 4 * free[-1], 0x0FFFFFFF)
+    fi = struct.unpack_from('<H', img, 48)[0] * bps
+    if img[fi:fi + 4] == b'RRaA' and struct.unpack_from('<I', img, fi + 488)[0] != 0xFFFFFFFF:
+        struct.pack_into('<I', img, fi + 488, struct.unpack_from('<I', img, fi + 488)[0] - need)
+    ch = ch + free; cap = len(ch) * cs
+    print(f'grew chain by {need} cluster(s)')
 assert all(ch[i] + 1 == ch[i + 1] for i in range(len(ch) - 1)) or True
+keep = max(1, (len(new) + cs - 1) // cs)
+if keep < len(ch):  # release clusters the smaller file no longer uses, in every FAT copy
+    extra = ch[keep:]
+    for k in range(nf):
+        base = fat + k * fsz * bps
+        struct.pack_into('<I', img, base + 4 * ch[keep - 1], 0x0FFFFFFF)
+        for x in extra: struct.pack_into('<I', img, base + 4 * x, 0)
+    fi = struct.unpack_from('<H', img, 48)[0] * bps
+    if img[fi:fi + 4] == b'RRaA' and struct.unpack_from('<I', img, fi + 488)[0] != 0xFFFFFFFF:
+        struct.pack_into('<I', img, fi + 488, struct.unpack_from('<I', img, fi + 488)[0] + len(extra))
+    print(f'released {len(extra)} cluster(s)')
+    ch = ch[:keep]; cap = len(ch) * cs
 buf = new + b'\0' * (cap - len(new))
 for i, cl in enumerate(ch):
     img[data + (cl - 2) * cs:data + (cl - 1) * cs] = buf[i * cs:(i + 1) * cs]

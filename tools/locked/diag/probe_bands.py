@@ -15,6 +15,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('src'); ap.add_argument('dst')
 ap.add_argument('--syms', required=True)
 ap.add_argument('--panic-text', action='store_true', help='draw every panic() message at the top of the screen')
+ap.add_argument('--panic-vars', default='', help='sym[:u32|u64|str],... printed after the panic message')
 ap.add_argument('--set', default='boot', choices=['boot', 'bsd', 'ss'])
 a = ap.parse_args()
 d = bytearray(open(a.src, 'rb').read())
@@ -238,6 +239,7 @@ hexnext:
   b.ge hexloop
   b loop
 done:
+  bl pvars
   dsb sy
 out:
   ldp x0, x1, [sp], #16
@@ -289,6 +291,91 @@ pret:
 newline:
   mov w13, #24
   add w14, w14, #34
+  ret
+"""
+    TABLE = ENTRY + 0x1300
+    assert not any(d[fo(TABLE):fo(ENTRY + 0x1b70)]), 'table cave not empty'
+    vars_ = [v.split(':') + ['u32'] for v in a.panic_vars.split(',') if v]
+    strs = TABLE + 24 * (len(vars_) + 1); blob = b''; rows = b''
+    for v in vars_:
+        nm, kind = v[0], v[1]
+        rows += struct.pack('<QQQ', strs + len(blob), names[nm], {'u32': 0, 'u64': 1, 'str': 2}[kind])
+        blob += nm.lstrip('_').replace('native_owner_', '').encode() + b'\0'
+    rows += b'\0' * 24
+    assert strs + len(blob) <= ENTRY + 0x1b70
+    d[fo(TABLE):fo(TABLE) + len(rows)] = rows; d[fo(strs):fo(strs) + len(blob)] = blob
+    HOOK += f"""
+pvars:
+  str x30, [sp, #-16]!
+  {mov64('x10', TABLE)}
+  mov w1, #10
+  bl putc
+pvloop:
+  ldr x2, [x10], #8
+  cbz x2, pvend
+  bl pstr
+  mov w1, #0x3d
+  bl putc
+  ldp x2, x8, [x10], #16
+  cmp x8, #2
+  b.eq pvstr
+  cmp x8, #1
+  b.eq pvu64
+  ldr w2, [x2]
+  b pvhex
+pvu64:
+  ldr x2, [x2]
+pvhex:
+  bl phex
+  b pvsep
+pvstr:
+  bl pstr
+pvsep:
+  mov w1, #0x20
+  bl putc
+  mov w1, #0x20
+  bl putc
+  b pvloop
+pvend:
+  ldr x30, [sp], #16
+  ret
+pstr:
+  mov x9, x30
+pstrl:
+  ldrb w1, [x2], #1
+  cbz w1, pstre
+  bl putc
+  b pstrl
+pstre:
+  mov x30, x9
+  ret
+phex:
+  mov x9, x30
+  mov w1, #0x30
+  bl putc
+  mov w1, #0x78
+  bl putc
+  mov w8, #60
+  mov w0, #0
+phl:
+  lsr x1, x2, x8
+  and w1, w1, #15
+  cbnz w1, phe
+  cbnz w0, phe
+  cbz w8, phe
+  b phn
+phe:
+  mov w0, #1
+  cmp w1, #10
+  b.lo phd
+  add w1, w1, #0x27
+phd:
+  add w1, w1, #0x30
+  bl putc
+phn:
+  subs w8, w8, #4
+  b.ge phl
+  mov x30, x9
   ret
 """
     code = asm(HOOK, hook); assert hook + len(code) <= ENTRY + 0xB70, hex(len(code))
