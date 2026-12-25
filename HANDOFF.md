@@ -49,7 +49,7 @@ gh auth login                                           # CI 산출물을 받을
 `setup_mac.sh`는 옆 폴더에 서명 도구(UniXNU-tb710fu), 프레임워크(UniXNU 0c1bac3), venv, avbverify를 만든다. 워크플로 `locked-tools-mac.yml`이 깨끗한 Apple 실리콘 러너에서 이 준비 과정을 시험한다.
 이후 스크립트는 bash 4 이상으로 실행한다: `$(brew --prefix)/bin/bash tools/locked/…`
 
-**비공개 폴더는 GitHub에 없다.** 윈도우 PC의 `tb710fu-macos-private/handoff-mac.tar`(약 1.2 GB)를 직접 옮겨 `~/tb710fu/`에서 푼다(`tar -xf`). 없으면 이미지를 만들거나 쓸 수 없지만, 소스 수정과 CI 빌드는 할 수 있다.
+**비공개 폴더는 GitHub에 없다.** 태블릿 macOS에는 2026-12-25에 `~/tb710fu/tb710fu-macos-private/`로 이미 복사해 두었다(SHA-256 대조함). 다른 컴퓨터에서는 윈도우 PC의 `tb710fu-macos-private/handoff-mac.tar`(약 1.2 GB)를 직접 옮겨 `~/tb710fu/`에서 푼다(`tar -xf`). 없으면 이미지를 만들거나 쓸 수 없지만, 소스 수정과 CI 빌드는 할 수 있다.
 
 ## 커널을 고쳐서 태블릿에 올리기
 
