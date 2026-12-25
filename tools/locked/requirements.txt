@@ -1,3 +1,4 @@
 keystone-engine==0.9.2
 capstone==5.0.9
 unicorn==2.1.4   # only for diag/emu_*.py
+setuptools<81               # keystone-engine imports distutils/pkg_resources, gone from new Pythons

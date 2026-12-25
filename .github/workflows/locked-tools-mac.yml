@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-26-intel]
+        runner: [macos-26]      # Intel builds the brew tools from source for longer than the limit
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:

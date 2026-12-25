@@ -228,6 +228,8 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - macOS 밝기 슬라이더가 없는 원인: corebrightnessd가 `hv_vmm_present`를 보고 `Set VM Mode`로 들어가 VMBLControl을 쓴다. `vmm-hide`에 `corebrightnessd`를 넣고, 1023바이트에 맞추려고 `audio=4 wifi=5 bt=4`를 추가 인자로 옮겼다(payload-6g-bl). 하드웨어 밝기는 `sysctl kern.tb710fu_brightness=1..100`으로 된다.
   - 커널 prelink run 51652134535(2b3909e, Intel) → `slot-b-6g-x4` VERIFY PASS.
   - KSU 모듈 v2: 태블릿 안에서 GPT 재시도를 1로 바꾼다. CRC32는 gzip 꼬리에서 얻는다. 가짜 디스크 11가지 시험(`tests/test_ksu_gpt_retry.py`).
+  - **slot-b-6g-x4 실기(14:56 재부팅)**: 부팅 성공, 6 GiB, Wi-Fi 정상. KSU 모듈 v2로 1회 설정한 뒤 부팅했고 PC 도구로 GPT 두 사본을 대조했다. 원격 로그인이 저절로 켜져 있었다(launchd에 켠 기록 없음). DisplayServices로 밝기 0.9/0.2를 주자 하드웨어 값이 78/1로 따라왔다. X4 표본은 조용할 때 약 14 → 28~34 %(코어 이동은 10초에 56 → 약 180회).
+  - 원본과 비교: 소리는 HAL 플러그인이, 센서는 sensors.pack이 우리 addon에 빠져 있다. 원본 dev는 62커밋 앞서 있고 X4 문제를 0039 패치로 풀었다. 표는 HANDOFF.md.
 
 ## 5a. 다른 잠긴 부트로더 포트에서 얻은 단서 (ZHUYAOXI/TB710FU-WOA-unlockfree, 2026-12-17)
 

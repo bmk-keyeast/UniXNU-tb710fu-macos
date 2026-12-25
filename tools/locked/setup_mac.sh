@@ -2,6 +2,8 @@
 # One-time setup on a Mac (Apple silicon or Intel) with Homebrew: tools, companion repositories, the
 # offline AVB verifier.  Safe to run again.  usage: setup_mac.sh   (works with macOS's own bash 3.2)
 set -euo pipefail
+xcode-select -p >/dev/null 2>&1 || { echo "Xcode command line tools are missing: run  xcode-select --install  first" >&2; exit 1; }
+command -v brew >/dev/null || eval "$(/opt/homebrew/bin/brew shellenv)"      # not on PATH in a fresh shell
 FORK=$(cd "$(dirname "$0")/../.." && pwd); ROOT=$(dirname "$FORK"); T=$ROOT/tb710fu-tools; mkdir -p "$T"
 for p in bash coreutils gnu-tar gh cmake; do brew list --formula "$p" >/dev/null 2>&1 || brew install -q "$p"; done
 command -v adb >/dev/null || brew install -q --cask android-platform-tools
