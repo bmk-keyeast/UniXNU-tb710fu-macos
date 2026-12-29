@@ -335,9 +335,11 @@ public:
             ctrlThreadRunning = true;
             ctrlThreadStop = false;
             thread_t thr = nullptr;
+            retain(); // the completer sleeps on qLock, so it must keep this object alive
             if (kernel_thread_start(ctrlCompleterEntry, this, &thr) == KERN_SUCCESS) {
                 thread_deallocate(thr);
             } else {
+                release();
                 ctrlThreadRunning = false;
             }
         }
@@ -378,20 +380,14 @@ public:
 
     void ctrlCompleterLoop() {
         while (!ctrlThreadStop) {
-            void *req = nullptr;
             IOLockLock(qLock);
-            if (ctrlDoneCnt > 0) {
-                req = ctrlDoneQ[0];
-                for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
-                --ctrlDoneCnt;
-            }
+            while (ctrlDoneCnt == 0) IOLockSleep(qLock, &ctrlDoneCnt, THREAD_UNINT);
+            void *req = ctrlDoneQ[0];
+            for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
+            --ctrlDoneCnt;
             IOLockUnlock(qLock);
-            if (req) {
-                completeReqOnWorkLoop(req);
-                gUvcStats.ctrlDone++;
-            } else {
-                IOSleep(1);
-            }
+            completeReqOnWorkLoop(req);
+            gUvcStats.ctrlDone++;
         }
     }
 
@@ -610,6 +606,7 @@ public:
         IOLockLock(qLock);
         if (ctrlDoneCnt < kMaxQueue) {
             ctrlDoneQ[ctrlDoneCnt++] = req;
+            IOLockWakeup(qLock, &ctrlDoneCnt, true);
             IOLockUnlock(qLock);
         } else {
             IOLockUnlock(qLock);
@@ -691,6 +688,7 @@ public:
                 IOLockLock(qLock);
                 if (ctrlDoneCnt < kMaxQueue) {
                     ctrlDoneQ[ctrlDoneCnt++] = toAbort[i];
+                    IOLockWakeup(qLock, &ctrlDoneCnt, true);
                     IOLockUnlock(qLock);
                     continue;
                 }

@@ -2076,7 +2076,8 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
             if (!yield_marked) cdc_lane_op(NULL, "cdcblk");
             static uint64_t idle_ev = 0;
             static unsigned idle_ticks = 0;
-            if (gCdc.controller.configured && !gPendingCmd &&
+            /* An unplugged port idles like a quiet console; CONNECT_DONE is an event, so it returns to 2 ms. */
+            if ((!gCdc.controller.connected || gCdc.controller.configured) && !gPendingCmd &&
                 gCdc.controller.events == idle_ev) {
                 if (idle_ticks < 25u) ++idle_ticks;
             } else {

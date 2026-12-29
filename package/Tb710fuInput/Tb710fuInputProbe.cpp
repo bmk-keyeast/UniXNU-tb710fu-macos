@@ -3160,6 +3160,7 @@ void keys_start(void)
             uint32_t attachRxFrames = 0u;
             uint32_t retryCount = 0u;
             uint64_t lastKickNs = 0u;
+            uint64_t lastRxNs = 0u;
             tb710fu_pogo_motion pad = {};
             uint32_t padEpoch = __atomic_load_n(&gPogoPadEpoch, __ATOMIC_ACQUIRE);
 
@@ -3257,6 +3258,7 @@ void keys_start(void)
                     attachRxFrames = gPogoState.rxFrames;
                     retryCount = 0u;
                     lastKickNs = now;
+                    lastRxNs = now;
                     if (firstAttachDone) {
                         (void)pogo_vote_vrm_rails(&gPogoState);
                         IOSleep(40);
@@ -3284,6 +3286,7 @@ void keys_start(void)
 
                 uint8_t chunk[64];
                 const size_t n = pogo_uart_read_bytes(&gPogoState, chunk, sizeof(chunk));
+                if (n) lastRxNs = now;
                 for (size_t i = 0u; i < n; ++i) {
                     const uint8_t b = chunk[i];
                     if (gPogoState.parseState == 0u) {
@@ -3516,7 +3519,8 @@ void keys_start(void)
                     lastKickNs = now;
                     pogo_send_enable_seq(&gPogoState, true);
                 }
-                IOSleep(2);
+                /* 2 ms only while the keyboard is talking: this loop was ~450 wakeups/s at idle. */
+                IOSleep(now - lastRxNs < 1000000000ull ? 2u : tb710fu_backlight_is_off() ? 20u : 8u);
             }
             resetPad();
             thread_terminate(current_thread());
