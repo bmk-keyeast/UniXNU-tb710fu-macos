@@ -44,3 +44,4 @@
 0053-tb710fu-range-tlbi.patch
 0054-tb710fu-strip-development-tracking.patch
 0055-tb710fu-akd-auth-compat-inject.patch
+0056-tb710fu-platform-serial-identity.patch
