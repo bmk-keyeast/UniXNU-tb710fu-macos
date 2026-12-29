@@ -887,9 +887,18 @@ bool deriveMacFile(const uint8_t **data, size_t *size)
     static char text[40];
     static size_t len;
     if (!len) {
+        uint8_t m[6] = {};
+        bool have = false;
         uint64_t seed = 0x5442373130465700ull;
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
         if (chosen) {
+            /* The boot ADT's platform identity (tools/tb710fu_platform_identity.py) is the
+             * single source of truth: en0, the station and NVRAM's ROM all use this MAC. */
+            OSData *mac = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"));
+            if (mac && mac->getLength() == sizeof(m)) {
+                memcpy(m, mac->getBytesNoCopy(), sizeof(m));
+                have = !(m[0] & 1u) && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]);
+            }
             OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
             if (id && id->getLength() >= sizeof(seed)) {
                 uint64_t chip = 0;
@@ -900,15 +909,17 @@ bool deriveMacFile(const uint8_t **data, size_t *size)
             }
             chosen->release();
         }
-        uint64_t h = 0xcbf29ce484222325ull;
-        for (unsigned i = 0; i < 8; ++i) {
-            h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+        if (!have) {
+            /* Same derivation as deriveBoardMac() and tb710fu_platform_identity.derive_mac(). */
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (unsigned i = 0; i < 8; ++i) {
+                h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+            }
+            for (unsigned i = 0; i < 6; ++i) {
+                m[i] = (uint8_t)(h >> (8 * i));
+            }
+            m[0] = (uint8_t)((m[0] & 0xfeu) | 0x02u);
         }
-        uint8_t m[6];
-        for (unsigned i = 0; i < 6; ++i) {
-            m[i] = (uint8_t)(h >> (8 * i));
-        }
-        m[0] = (uint8_t)((m[0] & 0xfeu) | 0x02u);
         len = (size_t)snprintf(text, sizeof(text), "address=%02x%02x%02x%02x%02x%02x\n",
                                m[0], m[1], m[2], m[3], m[4], m[5]);
     }

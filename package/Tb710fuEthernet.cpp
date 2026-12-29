@@ -113,15 +113,24 @@ void installOverride(unsigned slot, void *fn)
 
 void deriveBoardMac(uint8_t out[6])
 {
-    uint64_t seed = 0x5442373130465500ull; /* "TB710FU\0" fallback */
+    uint64_t seed = 0x5442373130465700ull;
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (chosen) {
+        /* Same platform identity as /chosen/mac-address-wifi0 (boot ADT) and WifiNet. */
+        OSData *mac = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"));
+        if (mac && mac->getLength() == 6) {
+            memcpy(out, mac->getBytesNoCopy(), 6);
+            if (!(out[0] & 1u) && (out[0] | out[1] | out[2] | out[3] | out[4] | out[5])) {
+                chosen->release();
+                return;
+            }
+        }
         OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
         if (id && id->getLength() >= sizeof(seed)) {
             uint64_t chip = 0;
             memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
             if (chip != 0) {
-                seed = chip;
+                seed = chip ^ 0x5749464930313130ull;
             }
         }
         chosen->release();

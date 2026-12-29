@@ -72,7 +72,7 @@ def text(value):
     return value.rstrip(b'\0').decode('latin-1', 'replace')
 
 
-def inspect(blob, require_model):
+def inspect(blob, require_model, require_identity=False):
     root_props, children = read_nodes(blob)
     root = {key: value for key, value in root_props if key != 'name'}
     model = text(root.get('model', b''))
@@ -119,6 +119,16 @@ def inspect(blob, require_model):
     check('unique-chip-id' in chosen_keys, '/chosen has unique-chip-id',
           'present' if 'unique-chip-id' in chosen_keys else 'MISSING')
 
+    if require_identity:
+        # The working SM8750 ports publish a complete Apple platform identity
+        # (root serial/MLB, /chosen mac-address-wifi0, 64 KiB NVV3 NVRAM with
+        # MLB/ROM and /product/udid-version=2).  Apple Account / iCloud reject
+        # a device without it (ICLOUD_UNSUPPORTED_DEVICE).
+        from tb710fu_platform_identity import verify_identity
+        problems = verify_identity(blob)
+        check(not problems, 'platform identity is complete and consistent',
+              'present' if not problems else '; '.join(problems))
+
     # Honest limitation, reported but not failed: the board DTS exports no
     # unixnu,adt-name nodes, so /arm-io has no hardware children yet.
     findings.append({'check': '/arm-io hardware nodes', 'result': 'INFO',
@@ -135,11 +145,13 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--adt', type=Path, required=True)
     parser.add_argument('--require-model', default='Mac17,11')
+    parser.add_argument('--require-identity', action='store_true',
+                        help='also require the complete per-device Apple platform identity')
     args = parser.parse_args()
 
     if not args.adt.exists():
         raise SystemExit(f'no such ADT: {args.adt}')
-    report = inspect(args.adt.read_bytes(), args.require_model)
+    report = inspect(args.adt.read_bytes(), args.require_model, args.require_identity)
     print(f"ADT {args.adt} ({report['bytes']:,} B, {report['sha256']})")
     print(f"  model={report['model']!r} compatible={report['compatible'][:2]} "
           f"product={report['product_props']} arm-io={report['arm_io_nodes']}\n")

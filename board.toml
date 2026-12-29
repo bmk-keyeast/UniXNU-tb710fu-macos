@@ -116,7 +116,7 @@ kernel_args = [
   "aks=1",
   "aks-sls=3",
   "acm_fastsim=1",
-  "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,WindowServer,corebrightnessd,bluetoothd",
+  "vmm-hide=*",
   "no-lc=1",
   "timebase-hz=24000000",
   "timebase-user=1",
@@ -168,8 +168,10 @@ source = "device:dts/tb710fu.dts"
 # This board has no PMGR (XNU_SHENG_PMGR=0, no ApplePMGRNub). AMFI reads /defaults/vmm-present
 # straight from the ADT (patches/xnu/core/0017) and, without it, waits for a PMGR and panics
 # "AMFI: No PMGR"; the framework's payload gate requires it for native-ufs-root=1 for the same
-# reason (UniXNU d1x/evb10/opi5plus/vermeer records). vmm-hide scopes it away from the daemons
-# that need the physical path, and the QuartzCore/watchdogd handling already assumes it.
+# reason (UniXNU d1x/evb10/opi5plus/vermeer records). Kernel components such as Sandbox keep
+# seeing PE_vmm_present=1, while vmm-hide=* makes every userspace sysctl caller (including
+# MobileGestalt's IsVirtualDevice users in account/App Store daemons) see 0, matching the
+# working SM8750 ports whose ADT has vmm-present=0.
 vmm-present = 1
 # Idle sleep does not wake on this board (tools/adt_set_defaults.py); IOPMrootDomain reads this
 # through PE_get_default and there is no boot argument for it.

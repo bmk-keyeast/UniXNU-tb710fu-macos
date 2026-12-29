@@ -30,8 +30,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from check_payload_fat import geometry  # noqa: E402
+from tb710fu_platform_identity import apply_identity, verify_identity  # noqa: E402
 
 KERNEL = "EFI/UniXNU/Payloads/kernel.macho"
+ADT = "EFI/UniXNU/Payloads/kernel.macho.adt"
 CONFIG = "EFI/UniXNU/unixnu.toml"
 # Safety for the locked-bootloader install (WORK.md section 3): the slot-b UEFI menu
 # shows for MENU_TIMEOUT seconds and then returns to Android (limingerf
@@ -115,6 +117,18 @@ def main():
         before = tree_hashes(stage)
         if KERNEL not in before:
             raise SystemExit(f"{KERNEL} missing from the framework payload")
+        if ADT not in before:
+            raise SystemExit(f"{ADT} missing from the framework payload")
+        apath = stage / ADT
+        # Publish the complete per-device Apple platform identity (root serial/MLB,
+        # /chosen mac-address-wifi0, 64 KiB NVV3 NVRAM with MLB/ROM, udid-version 2)
+        # before the FAT is written.  Values are derived from /chosen/unique-chip-id,
+        # which came from the private build secret; nothing device-specific is committed.
+        adt = apply_identity(apath.read_bytes())
+        problems = verify_identity(adt)
+        if problems:
+            raise SystemExit("platform identity verification failed: " + "; ".join(problems))
+        apath.write_bytes(adt)
         kpath = stage / KERNEL
         kernel = kpath.read_bytes()
         if kernel[:4] != b"\xcf\xfa\xed\xfe":
@@ -144,7 +158,7 @@ def main():
         check.mkdir()
         extract(args.output, check)
         after = tree_hashes(check)
-        expected = dict(before, **{KERNEL: sha(packed), CONFIG: sha(config.encode())})
+        expected = dict(before, **{KERNEL: sha(packed), ADT: sha(adt), CONFIG: sha(config.encode())})
         if after != expected:
             raise SystemExit("repacked FAT file set or contents differ")
         if unpack_kernel((check / KERNEL).read_bytes()) != kernel:
@@ -157,7 +171,8 @@ def main():
     report = {"size_mib": size_mib, "label": label, "payload_sha256": sha(out_bytes),
               "kernel_sha256": sha(kernel), "kernel_lzma_sha256": sha(packed),
               "kernel_lzma_bytes": len(packed), "content_bytes": content,
-              "files": expected, "geometry": geo, "unixnu_toml": config}
+              "files": expected, "geometry": geo, "unixnu_toml": config,
+              "platform_identity": True}
     args.output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: report[k] for k in ("payload_sha256", "kernel_lzma_bytes", "content_bytes")}))
 
