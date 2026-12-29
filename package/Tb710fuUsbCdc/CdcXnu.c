@@ -2138,6 +2138,10 @@ void tb710fu_cdc_start(void)
         return;
     }
     if (__atomic_exchange_n(&gAttempted, 1u, __ATOMIC_ACQ_REL)) return;
+    /* Android's ramoops console area: ramoops_region 0xac300000, after one 256 KiB dump record. The firmware keeps it
+     * reserved, so macOS never uses it as memory. */
+    const vm_offset_t kept = ml_io_map(0xac340000ull, 0x40000u);
+    if (kept) tb710fu_cdc_log_tap_keep((volatile void *)kept, 0x40000u);
     /* pl95: arm the post-root settle deadline from the actual CDC start,
      * before the worker exists, so even an instant host drain (or the
      * platform-failed path) cannot start GopDisplay before root mount and

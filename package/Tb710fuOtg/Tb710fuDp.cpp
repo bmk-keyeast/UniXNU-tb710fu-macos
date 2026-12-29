@@ -422,7 +422,7 @@ struct DpState {
     Tb710fuDpHotplugCb hotplugCb = nullptr;
     void *hotplugCtx = nullptr;
     bool extAttached = false;
-    bool dpuWhite = false;   // control 20/21: the pipe paints white instead of reading memory
+    uint32_t dpuFill = 0;    // not 0: the pipes paint this colour instead of reading memory (control 20/21, start check)
     bool manualDisabled = false;
 
     // Live DPCD / Sink CRC diagnostic capture (cmd=24)
@@ -791,6 +791,8 @@ void dispccDisableLinkClks() {
         gDp.pixelClkOn = false;
         __asm__ volatile("dsb sy" ::: "memory");
         dispccBranchEnable(kDispPixel0Cbcr, false);
+        // Off (bit 31) before its source changes or the PHY PLL goes down, as UniXNU-sheng does.
+        (void)waitMask(gDp.dispCc.va, kDispPixel0Cbcr, 1u << 31, 1u << 31, 200, 5);
         wr32(gDp.dispCc.va, kDispPixel0Rcg + 4u, 0u);
         dispccUpdateRcg(kDispPixel0Rcg);
     }
@@ -799,6 +801,8 @@ void dispccDisableLinkClks() {
         __asm__ volatile("dsb sy" ::: "memory");
         dispccBranchEnable(kDispLinkIntfCbcr, false);
         dispccBranchEnable(kDispLinkCbcr, false);
+        (void)waitMask(gDp.dispCc.va, kDispLinkIntfCbcr, 1u << 31, 1u << 31, 200, 5);
+        (void)waitMask(gDp.dispCc.va, kDispLinkCbcr, 1u << 31, 1u << 31, 200, 5);
         wr32(gDp.dispCc.va, kDispLinkRcg + 4u, 0u);
         dispccUpdateRcg(kDispLinkRcg);
     }
@@ -1459,14 +1463,25 @@ void dpAdjustLevels(const uint8_t st[6], uint8_t lanes, uint8_t &v, uint8_t &p) 
     p = maxP;
 }
 
+// Stops P0 and the main link while their clocks still run, then the clocks. NEVER touch dpP0 without pixel0_clk or
+// dpLink without link_clk (causes SM8650 NOC hang!)
+void dpStopLinkLocked() {
+    if (gDp.pixelClkOn) {
+        wr32(gDp.dpP0.va, kDpP0TpgMainCtrl, 0u);
+        wr32(gDp.dpP0.va, kDpP0BistEnable, 0u);
+        wr32(gDp.dpP0.va, kDpP0TimingEngEn, 0u);
+    }
+    if (gDp.linkClkOn) dpCtrlMainlinkDisable();
+    dispccDisableLinkClks();
+}
+
 bool dpTrainAt(uint32_t rateKhz, uint8_t lanes, bool reverse) {
     gDp.trained = false;
     gDp.crOk = false;
     gDp.eqOk = false;
 
     // Tear down any previous link clocks cleanly before reconfiguring PHY PLL (keep AUX alive!)
-    if (gDp.linkClkOn) dpCtrlMainlinkDisable();
-    dispccDisableLinkClks();
+    dpStopLinkLocked();
     if (gDp.phyPowered) phyPowerOff(true);
     IODelay(1000);
 
@@ -1808,9 +1823,9 @@ void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t outX, uint32_t sw,
     wr32(m, dmaBase + 0x024u, stride);        // SRC_YSTRIDE0
     wr32(m, dmaBase + 0x030u, 0x000237ffu);   // SRC_FORMAT: BGRX/BGRA8888 (exact LIVE_DMA0)
     wr32(m, dmaBase + 0x034u, 0x03020001u);   // SRC_UNPACK_PATTERN: BGRA
-    const bool solid = solidBlack || gDp.dpuWhite;
+    const bool solid = solidBlack || gDp.dpuFill;
     wr32(m, dmaBase + 0x038u, solid ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
-    wr32(m, dmaBase + 0x044u, gDp.dpuWhite ? 0xffffffffu : 0u);   // SRC_CONSTANT_COLOR
+    wr32(m, dmaBase + 0x044u, gDp.dpuFill);                      // SRC_CONSTANT_COLOR
     // SRC_OP_MODE bit 31 takes the pixel counts from here. They reset to 0, and the pipe then fetches nothing.
     for (uint32_t plane = 0x100u; plane <= 0x120u; plane += 0x10u) {
         wr32(m, dmaBase + plane + 0x0u, 0u);  // SW_PIX_EXT LR
@@ -1872,7 +1887,7 @@ void dpDpuStopLocked() {
     gDp.dpuDual = false;
 }
 
-bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
+bool dpDpuStartOnceLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
     if (!ensureMapped() || !dpDpuEnsureMapped()) return false;
     if (!gDp.trained) return false;
 
@@ -2070,6 +2085,25 @@ bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, bool solidBlack) {
     return true;
 }
 
+// Some starts sent only black until the next start, also with a white pipe (hardware, 2026-12-30). So start with an
+// almost black colour, see that the link's own CRC is not 0, then show the picture.
+bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
+    const uint32_t fill = gDp.dpuFill;
+    for (unsigned tries = 1;; ++tries) {
+        gDp.dpuFill = 0xff010101u;
+        const bool started = dpDpuStartOnceLocked(mode, iova, stride, solidBlack);
+        gDp.dpuFill = fill;
+        if (!started) return false;
+        // The CRC is of the last whole frame: let the first ones pass.
+        for (unsigned ms = 0; ms < 150 && rd32(gDp.mdss.va, kDpuIntf0 + 0x0acu) < 4u; ms += 5) IOSleep(5);
+        const bool pixels = rd32(gDp.dpLink.va, kDpSrcCrcRg) || rd32(gDp.dpLink.va, kDpSrcCrcB);
+        if (pixels || tries == 4) {
+            IOLog("TB710FU DP: start %u: %s\n", tries, pixels ? "pixels" : "still black");
+            return dpDpuFlipLocked(iova, stride, solidBlack);
+        }
+    }
+}
+
 bool dpDpuStartTestBarsLocked() {
     // The external framebuffer owns SMMU slots 8..11 once it is registered.
     if (gDp.hotplugCb != nullptr) return false;
@@ -2207,16 +2241,7 @@ void dpTeardownLocked() {
     gDp.dpuRestarting = false;
     dpDpuStopLocked();
     if (gDp.mapped) {
-        // NEVER touch dpP0 without pixel0_clk or dpLink without link_clk (causes SM8650 NOC hang!)
-        if (gDp.pixelClkOn) {
-            wr32(gDp.dpP0.va, kDpP0TpgMainCtrl, 0u);
-            wr32(gDp.dpP0.va, kDpP0BistEnable, 0u);
-            wr32(gDp.dpP0.va, kDpP0TimingEngEn, 0u);
-        }
-        if (gDp.linkClkOn) {
-            dpCtrlMainlinkDisable();
-        }
-        dispccDisableLinkClks();
+        dpStopLinkLocked();
         // The PHY registers need the clocks that the PHY driver holds for us.
         if (gDp.phyLanes) {
             phyPowerOff(false);
@@ -2422,7 +2447,7 @@ void dpRunStepLocked(int cmd) {
         return;
     }
     if (cmd == 20 || cmd == 21) {
-        gDp.dpuWhite = cmd == 20;
+        gDp.dpuFill = cmd == 20 ? 0xffffffffu : 0u;
         gDp.stage = dpDpuFlipLocked(gDp.dpuIova, gDp.dpuStride, false) ? cmd * 10 + 1 : -(cmd * 10 + 1);
         return;
     }

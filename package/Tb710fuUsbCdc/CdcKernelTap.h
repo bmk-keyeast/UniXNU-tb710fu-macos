@@ -14,5 +14,8 @@ size_t tb710fu_cdc_log_tap_read(uint8_t *out, size_t capacity, uint64_t *end_ind
 void tb710fu_cdc_log_tap_commit(uint64_t end_index);
 size_t tb710fu_cdc_log_tap_pending(void);
 uint64_t tb710fu_cdc_log_tap_dropped(void);
+/* Also keep every byte from here on in this uncached memory, which survives a reset. bytes: size of Android's
+ * ramoops console area; after a reset Android shows it as /sys/fs/pstore/console-ramoops-0. */
+void tb710fu_cdc_log_tap_keep(volatile void *memory, uint32_t bytes);
 
 #endif
