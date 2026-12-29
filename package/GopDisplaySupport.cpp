@@ -41,6 +41,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "GopPanelPower.h"
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
@@ -2320,23 +2321,117 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
     return ok ? 1u : 5u;
 }
 
-static volatile uint32_t gSleepPanelOff = 0u;
+// Boot, control requests and both power callbacks share one DSI DMA buffer,
+// one pair of host register sets and the vblank interrupt mask.
+static Tb710fuPanelPower gPanelPower = {};
+
+static IOLock *tb710fuPanelLock()
+{
+    static IOLock *shared;
+    IOLock *lock = __atomic_load_n(&shared, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *created = IOLockAlloc();
+    if (!created) return nullptr;
+    if (__atomic_compare_exchange_n(&shared, &lock, created, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return created;
+    IOLockFree(created);
+    return lock;
+}
 
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
-    if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    tb710fu_vblank_switch_quiet(true);
-    const unsigned rc = dsiSendShortDcsPair(0x28u);
-    printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const unsigned rc = gPanelPower.suspend(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    IOLockUnlock(lock);
+    if (rc) printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
 {
-    if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) == 0u) return;
-    const unsigned rc = dsiSendShortDcsPair(0x29u);
-    tb710fu_vblank_switch_quiet(false);
-    printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    IOLockUnlock(lock);
+    if (rc) printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
 }
+
+/* Backlight off alone leaves the DPU fetching 3200x2136 at 120 Hz and the panel driving it.
+ * hw.tb710fu_panel_dark: 1 = stop the DDR fetch, 2 = panel DCS sleep, 3 = both, 0 = neither.
+ * It applies at once when the panel is already dark, so writing 0 over SSH undoes it. */
+static int gDarkMode = 0;
+static bool gDark, gPanelAsleep;
+static uint64_t gPanelSleepAt;
+static Tb710fuDarkFetch gDarkFetch = {};
+
+static unsigned dsiSendRetry(uint8_t cmd)
+{
+    const unsigned rc = dsiSendShortDcsPair(cmd);
+    return rc == 5u ? dsiSendShortDcsPair(cmd) : rc;
+}
+
+static void panelDarkApplyLocked()
+{
+    const int want = gDark ? gDarkMode : 0;
+    volatile uint32_t *mdp = scanoutCtl();
+    if ((want & 2) && !gPanelAsleep) {
+        const unsigned off = dsiSendRetry(0x28u), in = dsiSendRetry(0x10u);
+        gPanelAsleep = true;
+        gPanelSleepAt = mach_absolute_time();
+        printf("TB710FU GopDisplay: panel sleep dcs28=%u dcs10=%u\n", off, in);
+    }
+    if (mdp && (want & 1) && !gDarkFetch.active) {
+        const bool ok = gDarkFetch.off(mdp);
+        printf("TB710FU GopDisplay: fetch off=%u\n", ok ? 1u : 0u);
+    } else if (mdp && !(want & 1) && gDarkFetch.active) {
+        const uint32_t pending = mdp[kCtlFlushStatus / 4u];
+        gDarkFetch.on(mdp);
+        printf("TB710FU GopDisplay: fetch on pending=%08x\n", pending);
+    }
+    if (!(want & 2) && gPanelAsleep) {
+        // MIPI DCS: 120 ms between sleep in and sleep out, and again before display on.
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - gPanelSleepAt, &ns);
+        if (ns < 120000000ull) IOSleep(unsigned((120000000ull - ns) / 1000000ull) + 1u);
+        const unsigned out = dsiSendRetry(0x11u);
+        IOSleep(120);
+        const unsigned on = dsiSendRetry(0x29u);
+        gPanelAsleep = out != 1u || on != 1u; // the next wake retries
+        printf("TB710FU GopDisplay: panel wake dcs11=%u dcs29=%u\n", out, on);
+    }
+}
+
+extern "C" void tb710fu_gop_dark(bool dark)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    gDark = dark;
+    panelDarkApplyLocked();
+    IOLockUnlock(lock);
+}
+
+static int panelDarkSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int mode = __atomic_load_n(&gDarkMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &mode, 0, req);
+    if (err || !req->newptr) return err;
+    if (mode < 0 || mode > 3) return EINVAL;
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return ENOMEM;
+    IOLockLock(lock);
+    __atomic_store_n(&gDarkMode, mode, __ATOMIC_RELAXED);
+    panelDarkApplyLocked();
+    IOLockUnlock(lock);
+    return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_dark,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, panelDarkSysctl, "I",
+    "TB710FU dark panel power (1=stop DDR fetch, 2=panel sleep, 3=both)");
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
  * dsi_display_get_dfps_timing + dsi_bridge_pre_enable): keeps the 120 Hz PLL
@@ -2473,11 +2568,10 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
 
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
 {
-    /* Both DSI hosts and the command buffer are shared by boot and CDC. */
-    static bool switching;
-    if (__atomic_test_and_set(&switching, __ATOMIC_ACQUIRE)) return -6;
-    const int rc = tb710fu_panel_switch_hz_impl(targetHz, true);
-    __atomic_clear(&switching, __ATOMIC_RELEASE);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock || !IOLockTryLock(lock)) return -6;
+    const int rc = gPanelPower.canSwitch() && !gPanelAsleep ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
+    IOLockUnlock(lock);
     return rc;
 }
 

@@ -890,6 +890,8 @@ extern "C" void tb710fu_backlight_init(void)
 
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
+extern "C" void tb710fu_gop_dark(bool dark) __attribute__((weak_import));
+
 extern "C" bool tb710fu_backlight_power(bool on)
 {
     IOLock *lock = ensure_bl_lock();
@@ -920,8 +922,10 @@ extern "C" bool tb710fu_backlight_power(bool on)
     /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
      * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
      * waking then shows the frame immediately without a lit-black flash. */
+    if (on && tb710fu_gop_dark) tb710fu_gop_dark(false); // picture first, light second
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
+        if (!on && tb710fu_gop_dark) tb710fu_gop_dark(true);
         __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
@@ -968,8 +972,10 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const bool currentlyOff = tb710fu_backlight_is_off();
     const bool waking = level && currentlyOff;
     const bool sleeping = !level && !currentlyOff;
+    if (waking && tb710fu_gop_dark) tb710fu_gop_dark(false);
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
+        if (sleeping && tb710fu_gop_dark) tb710fu_gop_dark(true);
         ++gBlSets;
         if (waking || sleeping) {
             __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
