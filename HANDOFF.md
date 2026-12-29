@@ -8,11 +8,12 @@ Lenovo TB710FU(Snapdragon 8 Gen 3, RAM 8 GB, 256 GB, 잠긴 부트로더)에서 
 
 - **작업 브랜치는 `locked-bl-pl367`이다.** `locked-bl`은 옛 안정판(4 KiB 커널), `locked-bl-uefi32`는 펌웨어 전용, `main`·`dev`는 원본이다.
 - **이미지는 하나만 만든다**(사용자 결정 2026-12-28): 새 UEFI + 모든 최적화 + USB-C 화면 + 충전 제한 + RAM 확장. 변형은 원인을 가를 때만 만든다.
-- **바로 이어서 할 일:** 최종 이미지 `slot-b-7g-opt2`는 2026-12-28 11:33에 썼고 정상으로 부팅했지만, 날씨 앱에서 패닉이 났다. "할 일" 8번의 방법으로 패닉 문구부터 받는다. 그다음 모니터로 USB-C 화면을 시험한다.
+- **바로 이어서 할 일:** `slot-b-monitor`를 설치하고 모니터를 확인한다("할 일" 1번). 날씨 앱 패닉은 원인을 모른다("할 일" 8번).
 
 사용자가 정한 것:
 - 검증된(`VERIFY PASS`) 이미지를 슬롯 b에 쓰고 재부팅하는 것은 다시 묻지 않아도 된다. 다른 파티션, EDL, 검증기 예외는 매번 묻는다. 사용자가 쓰고 있는 macOS를 말없이 재시동하지 않는다.
 - 기술 방향은 에이전트가 정한다. 과하게 복잡하게 만들지 않는다. 앱 하나하나 시험하는 일은 중지했다.
+- 슬롯 전환은 지금 방식(KSU 모듈로 macOS 1회, 재시동하면 안드로이드)을 그대로 쓴다(2026-12-30). 원본의 0019(boot_b를 0x7F로 표시)는 켜도 동작하지 않는다: `hostWrite4k`가 LUN 0만 허용한다. 검사만 풀면 LUN 4가 아니라 LUN 0에 쓰게 되므로 풀지 않는다.
 - 지인 배포용 묶음은 만들지 않기로 했다. 다시 시작하지 않는다.
 - 실기에서 확인한 것만 "된다"고 말한다. 켜진 것과 빨라진 것은 다르다.
 
@@ -24,10 +25,12 @@ Lenovo TB710FU(Snapdragon 8 Gen 3, RAM 8 GB, 256 GB, 잠긴 부트로더)에서 
 | `slot-b-7g-opt2` | 위 + 고친 USB-C 화면(`tb710fu-dp=2`) | 2026-12-28 11:33 설치, 이후 교체됨. 내장 화면 정상(로그), 외부 모니터는 미확인 |
 | `slot-b-auth-scroll-gesture` | `opt2` + Apple Account 앱 이름 헤더 호환(`akd`에 `auth/libTb710fuAuthCompat.dylib` 주입, cdhash trustcache 추가) + 트랙패드/포고 최저 스크롤 4배 완화 + 3손가락 스와이프/핀치 오인 수정 (커널 run 52226379312, 2026-12-28 13:45) | 2026-12-29 19:58 설치, 지금은 `slot-b-idle`로 교체됨. 문제가 있으면 이걸로 되돌린다. 슬롯 b 8개 파티션 readback 일치, `VERIFY PASS`, macOS 부팅 확인(Wi-Fi·DHCP·서비스 기동, 패닉 없음). 로그인·스크롤·3손가락 동작은 사용자 확인 대기 |
 | `slot-b-nocam` | 위와 같은 커널 + `tb710fu-cam=0`(부팅 때 카메라를 켜지 않음) | 옛 커널이라 쓰지 않는다. `slot-b-idle-nocam`으로 대체 |
-| `slot-b-idle` | `auth-scroll-gesture` + 헛도는 드라이버 셋 수정(커널 run 52523963719, `ef8a94d`), 카메라는 그대로 | **지금 설치됨**(2026-12-29 23:46 다시 씀, 카메라 앞뒤 인식 확인). 평소에 쓸 이미지. 2026-12-29 22:24 첫 설치. readback 일치, macOS 부팅·로그인·Wi-Fi 확인. 화면 꺼짐 약 2.73 W. 쉬다가 친 첫 키·첫 터치는 사용자 확인 대기 |
+| `slot-b-idle` | `auth-scroll-gesture` + 헛도는 드라이버 셋 수정(커널 run 52523963719, `ef8a94d`), 카메라는 그대로 | `slot-b-identity`로 교체됨. 예비로 둔다(카메라 앞뒤 인식 확인). 2026-12-29 22:24 첫 설치. readback 일치, macOS 부팅·로그인·Wi-Fi 확인. 화면 꺼짐 약 2.73 W. 쉬다가 친 첫 키·첫 터치는 사용자 확인 대기 |
 | `slot-b-idle-nocam` | `slot-b-idle` + `tb710fu-cam=0` | 쓰지 않는다. 카메라 전력 비교용이었고 비교는 끝났다(차이 없음) |
 | `slot-b-dark` | `slot-b-idle` + `hw.tb710fu_panel_dark`(화면 꺼짐 때 화면 메모리 읽기 정지·패널 절전, 기본 0=꺼짐), 커널 run 52545230070 (`f592e2f`) | 설치하지 않음. `slot-b-ext`가 포함하므로 따로 쓰지 않는다 |
-| `slot-b-ext` | `slot-b-dark` + USB-C 외부 화면 수정(`d8a7d9f`), 커널 run 52554426248, `tb710fu-dp=2` | **다음에 설치할 이미지.** ALIGN/FAT/VERIFY PASS, 실기 미확인. 내장 화면이 멈추면 강제 재시작 후 안드로이드에서 `slot-b-idle`을 다시 쓴다 |
+| `slot-b-ext` | `slot-b-dark` + USB-C 외부 화면 수정(`d8a7d9f`), 커널 run 52554426248 | 설치하지 않음. Apple 계정 로그인 수정이 없어 쓰지 않는다 |
+| `slot-b-identity` | 위 화면 수정 + Apple 계정 로그인 수정(`bf54cdf`, 사용자가 만든 것. **건드리거나 지우지 않는다**), 커널 run 52559021870, payload `payload-identity` | **지금 설치됨**(2026-12-30 01:46). 계정 로그인 됨. 모니터는 두 번째 화면으로 잡히지만 대개 검고, 한 번은 반쪽만 나왔다. 문제가 있으면 이걸로 되돌린다 |
+| `slot-b-monitor` | `slot-b-identity`와 같은 payload·인자 + 모니터 수정(`4d13c6e`), **태블릿에서 빌드한 커널**(sha256 `f29976ab…`) | **다음에 설치할 이미지.** 실기 미확인 |
 | `slot-b-auth-scroll` | 위와 같으나 3손가락 수정 전 | 쓰지 않는다(`-gesture`로 대체) |
 | `slot-b-7g-opt` | 위와 같으나 USB-C 화면 수정 전 | **쓰지 않는다.** 부팅은 되지만 화면이 초록 사각형에서 멈춘다 |
 | `slot-b-6g-hw` | 옛 커널·옛 UEFI, RAM 6 GiB, 소리·센서·Bluetooth | 실기 확인. 새 커널 자체가 문제면 이걸로 되돌린다 |
@@ -132,14 +135,14 @@ gh auth login                                           # CI 산출물을 받을
 ## 커널을 고쳐서 태블릿에 올리기
 
 1. 소스를 고치고 `locked-bl-pl367`에 푸시한다(`[skip ci]`).
-2. 빌드: `gh workflow run macos-kernel.yml -R bmk-keyeast/UniXNU-tb710fu-macos --ref locked-bl-pl367 -f stage=prelink -f runner=macos-26-intel` (약 20분. arm64 `macos-26`은 약 12분이지만 러너를 못 잡는 일이 많아 둘 다 돌린다). `-R`을 빼면 원본 저장소를 볼 수 있다. 산출물은 **3일** 뒤 사라진다. 로그 앞쪽 bootstrap 단계의 `symbol(s) not found`는 늘 나오는 것이라 실패 원인이 아니다.
-3. 최종 이미지(약 2분). 새 커널은 `CARRIER`로 새 UEFI를 꼭 지정한다. 기본값은 옛 UEFI라 `check_align.py`가 거부한다.
+2. 빌드: 태블릿 macOS에서 `tools/locked/tablet_build.sh`(처음 약 9분, 다시 할 때 약 3분, Xcode 27.3) 또는 `gh workflow run macos-kernel.yml -R bmk-keyeast/UniXNU-tb710fu-macos --ref locked-bl-pl367 -f stage=prelink -f runner=macos-26-intel` (약 20분. arm64 `macos-26`은 약 12분이지만 러너를 못 잡는 일이 많아 둘 다 돌린다). `-R`을 빼면 원본 저장소를 볼 수 있다. 산출물은 **3일** 뒤 사라진다. 로그 앞쪽 bootstrap 단계의 `symbol(s) not found`는 늘 나오는 것이라 실패 원인이 아니다.
+3. 최종 이미지(약 2분). 새 커널은 `CARRIER`로 새 UEFI를 꼭 지정한다. 기본값은 옛 UEFI라 `check_align.py`가 거부한다. 태블릿에서 빌드했으면 `RUN:` 대신 그 `kernel.macho` 경로를 준다. 첫 빌드는 경로가 짧아 `__TEXT`가 다른 자리에 놓였다(`__NATIVE_RODATA` 없음). 부팅된 적 없는 배치라 버렸고, 스크립트가 늘 서버와 같은 배치로 묶는다.
 
    ```sh
    . tools/locked/env.sh        # 윈도우 PC는 그 전에: . ../tb710fu-macos-private/tools/winenv.sh
    export CARRIER="$PRIV/tools/carrier-uefi32/boot-carrier.img" TB710FU_REPO=bmk-keyeast/UniXNU-tb710fu-macos
    export EXTRA_ARGS="wifi=5 bt=4 tb710fu-cdc=1 audio=4 tb710fu-als=1 tb710fu-charge-limit=80 vm-swapin-io=1 tb710fu-dp=2"
-   bash tools/locked/build_image.sh RUN:<run id> 7g-opt2 "$PRIV/payload-7g-opt/payload.img"
+   bash tools/locked/build_image.sh RUN:<run id> TAG "$PRIV/payload-identity/payload.img"
    ```
 
    바탕 payload에 새 ADT, GPU addon, 명령줄이 들어 있고 커널만 바뀐다. `ALIGN CHECK`, `FAT CHECK PASS`, `VERIFY PASS`가 모두 나와야 한다. 인자만 바꾸려면 `RUN:` 대신 `$WORK/TAG/kernel.raw`를 준다.
@@ -166,7 +169,7 @@ JXA 함정: NSInteger는 문자열로 온다(`Number()` 필요). 구조체를 �
 
 ## 할 일 (중요한 순서)
 
-1. **USB-C 화면: 링크는 되지만 그림이 안 나온다(2026-12-30 실기, `slot-b-idle`).** 4레인 1.62 Gbps로 연결되고 1920x1200@60 신호가 나가지만 `accepted=0 flips=0`이다. ioreg에서 외부 `IOMobileFramebuffer`에 WindowServer의 UserClient가 하나도 없다. `4fbd14c`가 외부 화면을 WindowServer 시작 뒤에 등록하게 바꿨고, WindowServer가 나중에 생긴 화면을 열지 않는 것으로 보인다(추정). 원본 UniXNU-caihong은 부팅 때 등록하고 hotplug만 보낸다. WindowServer를 `killall -9`로 다시 시작하자(일반 종료 신호는 무시함) 외부 화면을 열었고 1920x1200@120으로 초당 약 120장을 보냈다(4x2.7 Gbps로 다시 연결). 남은 문제 둘: **(가) 내장 화면이 버려진다.** WindowServer 로그에 외부 화면인 Display 1만 있고 `Reference FB count = 1 < Enumerated FB count = 2`가 나온다. 태블릿 화면에는 노이즈가 나왔다(비워진 메모리를 계속 읽는 것으로 추정). **(나) 모니터에는 검은 화면만 간다.** `kern.tb710fu_dp_control=1`의 컨트롤러 무늬는 모니터에 나왔고 보낸 CRC와 모니터가 받은 CRC가 같다(`4c75a36c/8d09`). macOS 그림일 때는 CRC가 0이다. 그래서 링크는 정상이고 문제는 DPU 경로(DMA4/5, LM4/5, INTF_0)나 그림 내용에 있다. 무늬 끄기는 2, CRC 재기는 24. **수정(`d8a7d9f`, 이미지 `slot-b-ext`, 실기 미확인):** (나) `SW_PIX_EXT_*_REQ_PIXELS`(SSPP+0x108/118/128)를 쓰지 않아 파이프가 0픽셀을 읽었다. 내장 화면 코드와 메인라인·sheng은 쓴다. (가) 장치 트리에 `ext-display-subsystem` 노드(`/arm-io/dispext0`)를 넣고 부팅 때 연결 안 된 상태로 등록한다. 시험: 모니터를 꽂아 두 화면이 다 나오는지 본다. 그래도 검으면 `kern.tb710fu_dp_control=20`(흰색, 끄기 21): 흰색이 나오면 메모리 읽기나 그림 내용, 안 나오면 LM/INTF 문제다. 이전 시험 계획: 모니터와 DP 지원 USB-C 케이블을 꽂아 두 번째 화면이 나오는지 → 뺐다 꽂아도 되는지. `sysctl kern.tb710fu_dp_status`. 실패하면 `tb710fu-dp=0`인 `slot-b-7g-opt-nodp`로 되돌린다.
+1. **USB-C 화면(2026-12-30 실기, `slot-b-identity`).** WindowServer가 두 화면을 모두 열고(Type-c 1920x1200) swap도 받는다. 그러나 대부분 검은 화면이고 원본 CRC가 0이다. 주사율을 120→60→120으로 바꾸면 켜졌고, 그때 화면의 반쪽만 나왔다. 원인으로 본 것은 두 가지다: (a) 멈출 때 INTF_0를 먼저 꺼서 CTL_1 flush가 남고 다음 시작을 망친다, (b) 두 믹서에 두 파이프를 함께 올리지 않았고 DMA5의 출력 x가 0이었다. `4d13c6e`가 둘 다 고쳤고 **실기 미확인**이다. 확인: 뽑았다 꽂기, 60/120 Hz, 전체 화면, `sudo sysctl kern.tb710fu_dp_control=24` 뒤 `kern.tb710fu_dp_status`의 CRC.
 2. **충전 제한 확인.** `sysctl kern.tb710fu_charge_limit`(80이어야 함), 80 %에서 충전이 멈추는지. macOS 설정과 연결하는 서비스는 `$PRIV/services-52194883373`에 있고 사용자가 `sudo ./install-services.sh`로 설치한다.
 3. **안정성과 이득 측정.** 며칠 써 보고, 최적화를 하나씩 끈 상태와 비교한다. 이상하면 위 표의 끄기 인자로 범위를 좁힌다. USB 직렬 포트가 끊기던 이유도 본다.
 4. **새 화면 키보드 설치**(위 "화면 키보드" 절). 태블릿에는 예전 파일이 있다.
