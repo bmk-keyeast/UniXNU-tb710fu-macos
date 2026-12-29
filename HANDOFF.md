@@ -94,7 +94,7 @@ Lenovo TB710FU(Snapdragon 8 Gen 3, RAM 8 GB, 256 GB, 잠긴 부트로더)에서 
 | macOS 밝기 조절 | 됨 | 원본 설정만으로는 슬라이더가 없었다. `vmm-hide`에 corebrightnessd를 넣어 해결 |
 | 전·후면 카메라 | macOS에 장치로 보임 | 화면이 나오는지는 미확인 |
 | 하드웨어 동영상(Iris33), USB 3.0 OTG, 펜, PlayCover | 미확인 | 동영상 펌웨어 `vpu33_4v.mbn`도 빠져 있어 넣었다(드라이버가 읽음, 재생 미확인) |
-| App Store / Apple 계정 | 원인 확인, 수정 이미지 준비 | 시스템 설정·App Store 로그인/계정 생성이 `AKAuthenticationServerError -20970`으로 실패. Apple이 2026-12-25부터 GrandSlam SRP init에 앱 이름 헤더를 요구하는데 macOS 27.3 `akd`가 보내지 않는다. `slot-b-auth-scroll`에 `akd` 주입 호환 dylib과 커널 패치를 넣었다(실기 미검증). 계정 생성은 웹/아이폰에서 가능 |
+| App Store / Apple 계정 | iCloud는 서버가 기기를 거부 | 시스템 설정·App Store 로그인/계정 생성이 `AKAuthenticationServerError -20970`으로 실패. Apple이 2026-12-25부터 GrandSlam SRP init에 앱 이름 헤더를 요구하는데 macOS 27.3 `akd`가 보내지 않는다. `slot-b-auth-scroll`에 `akd` 주입 호환 dylib과 커널 패치를 넣었다. **2026-12-29 실기: -20970은 더 안 보이고, 그다음 iCloud 단계에서 서버가 `com.apple.appleaccount Code=403`(화면에는 `ICLOUD_UNSUPPORTED_DEVICE`)으로 거부한다.** 기기 쪽에서 확인된 차이: IORegistry에 `IOPlatformSerialNumber`가 없고, 기기 증명(BAA)용 보안 키 생성이 실패한다(-26275). 서버가 이 중 무엇을 보는지는 모른다. 다른 Mac의 일련번호나 증명을 흉내 내는 방법은 쓰지 않는다. App Store 앱에서만 로그인하는 것은 미확인. 계정 생성은 웹/아이폰에서 가능 |
 | 소리 | 스피커 재생됨 | 앰프 설정 `aw88461_tb710fu.bin`과 플러그인이 addon에 빠져 있었다. 플러그인은 한 번 수동 복사(할 일 5). 마이크는 장치로 보이나 녹음 미확인 |
 | 자동 밝기, 방향 센서 | 됨 | `sensors.pack`과 부팅 인자 `tb710fu-als=1`이 빠져 있었다. **화면 자동 회전은 안 됨**: OPDTouchControl 앱(`tools/tb710fu-touch-suite`)이 필요 |
 | Bluetooth | 켜짐 | `bluetoothd`가 `kern.hv_vmm_present`를 보고 `APPLE_VIRTUAL`로 떨어졌다. `vmm-hide`에 `bluetoothd`를 넣어 해결. 기기 연결은 미확인 |
