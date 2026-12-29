@@ -1786,7 +1786,7 @@ bool dpDpuEnsureMapped() {
     return mapRegion(kMdssBase, 0x80000, gDp.mdss);
 }
 
-void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t sw, uint32_t sh,
+void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t outX, uint32_t sw, uint32_t sh,
                       uint32_t iova, uint32_t stride, bool solidBlack) {
     const uintptr_t m = gDp.mdss.va;
     // Copy ABL-tuned SM8650 QoS/LUT/CDP/CLK defaults from VIG0
@@ -1803,7 +1803,7 @@ void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t sw, uint32_t sh,
     wr32(m, dmaBase + 0x000u, sz);            // SRC_SIZE
     wr32(m, dmaBase + 0x008u, sx);            // SRC_XY (sy=0, sx=sx)
     wr32(m, dmaBase + 0x00cu, sz);            // OUT_SIZE
-    wr32(m, dmaBase + 0x010u, 0u);            // OUT_XY
+    wr32(m, dmaBase + 0x010u, outX);          // OUT_XY
     wr32(m, dmaBase + 0x014u, iova);          // SRC0_ADDR
     wr32(m, dmaBase + 0x024u, stride);        // SRC_YSTRIDE0
     wr32(m, dmaBase + 0x030u, 0x000237ffu);   // SRC_FORMAT: BGRX/BGRA8888 (exact LIVE_DMA0)
@@ -1837,25 +1837,37 @@ void dpDpuStopLocked() {
         return;
     }
     const uintptr_t m = gDp.mdss.va;
-    wr32(m, kDpuIntf0 + 0x000u, 0u); // INTF_TIMING_ENGINE_EN = 0
-    IOSleep(20);
+    // CTL_1 takes a flush only at INTF_0's vsync, and only while the two are bound. Empty the mixers first, with INTF_0
+    // running. A flush written after INTF_0 stopped stayed pending and left the next start black (hardware, 2026-12-30).
     wr32(m, kDpuCtl1 + 0x010u, 0u);  // CTL_LAYER(LM_4)
     wr32(m, kDpuCtl1 + 0x024u, 0u);  // CTL_LAYER(LM_5)
     wr32(m, kDpuCtl1 + 0x0c8u, 0u);  // CTL_LAYER_EXT4(LM_4)
     wr32(m, kDpuCtl1 + 0x0ccu, 0u);  // CTL_LAYER_EXT4(LM_5)
     wr32(m, kDpuCtl1 + 0x0fcu, 0u);  // CTL_FETCH_PIPE_ACTIVE
+    wr32(m, kDpuCtl1 + 0x018u, (1u << 13) | (1u << 10) | (1u << 17) | (gDp.dpuDual ? (1u << 14) | (1u << 20) : 0u));
+    for (unsigned ms = 0; ms < 40 && rd32(m, kDpuCtl1 + 0x018u); ++ms) IOSleep(1);
+    wr32(m, kDpuIntf0 + 0x000u, 0u); // INTF_TIMING_ENGINE_EN = 0
+    for (unsigned ms = 0; ms < 40 && (rd32(m, kDpuIntf0 + 0x26cu) & 1u); ++ms) IOSleep(1); // INTF_STATUS: active
+    wr32(m, kDpuCtl1 + 0x030u, 1u);  // CTL_SW_RESET drops whatever is still pending
+    if (!waitMask(m, kDpuCtl1 + 0x030u, 1u, 0u, 400, 5)) IOLog("TB710FU DP: CTL_1 reset timed out\n");
+    wr32(m, kDpuCtl1 + 0x014u, 0xf0000000u); // CTL_TOP
+    wr32(m, kDpuMerge3d2 + 0x000u, 0u);
+    wr32(m, kDpuMerge3d2 + 0x004u, 0u);
+    wr32(m, kDpuLm5 + 0x000u, 0u);   // no longer the right half of a pair
+    wr32(m, kDpuCtl1 + 0x010u, 0u);
+    wr32(m, kDpuCtl1 + 0x024u, 0u);
+    wr32(m, kDpuCtl1 + 0x0c8u, 0u);
+    wr32(m, kDpuCtl1 + 0x0ccu, 0u);
+    wr32(m, kDpuCtl1 + 0x0fcu, 0u);
     wr32(m, kDpuCtl1 + 0x0e4u, 0u);  // CTL_MERGE_3D_ACTIVE
     wr32(m, kDpuCtl1 + 0x0f4u, 0u);  // CTL_INTF_ACTIVE
     wr32(m, kDpuCtl1 + 0x134u, 0u);  // CTL_INTF_MASTER
-    wr32(m, kDpuCtl1 + 0x110u, 1u);  // CTL_INTF_FLUSH (INTF_0)
-    wr32(m, kDpuCtl1 + 0x018u, (1u << 17) | (1u << 31)); // CTL_FLUSH
-    wr32(m, kDpuDma4 + 0x200u, 0u);
-    wr32(m, kDpuDma4 + 0x700u, 0u);
-    if (gDp.dpuDual) {
-        wr32(m, kDpuDma5 + 0x200u, 0u);
-        wr32(m, kDpuDma5 + 0x700u, 0u);
-    }
     wr32(m, kDpuIntf0 + 0x25cu, 0xf000fu); // unbind INTF_MUX
+    wr32(m, kDpuCtl1 + 0x100u, 1u << 2);   // CTL_MERGE_3D_FLUSH (MERGE_3D_2)
+    wr32(m, kDpuCtl1 + 0x110u, 1u);        // CTL_INTF_FLUSH (INTF_0)
+    wr32(m, kDpuCtl1 + 0x128u, 1u);        // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
+    wr32(m, kDpuCtl1 + 0x018u, (1u << 10) | (1u << 20) | (1u << 23) | (1u << 30) | (1u << 31) | (1u << 17));
+    wr32(m, kDpuCtl1 + 0x01cu, 1u);        // CTL_START
     gDp.dpuActive = false;
     gDp.dpuDual = false;
 }
@@ -1912,9 +1924,9 @@ bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t strid
     wr32(m, kDpuIntf0 + 0x000u, 0u);
 
     // 2. Program DMA4 (and DMA5 with two mixers)
-    dpDpuProgramSspp(kDpuDma4, 0u, sliceW, h, iova, stride, solidBlack);
+    dpDpuProgramSspp(kDpuDma4, 0u, 0u, sliceW, h, iova, stride, solidBlack);
     if (dual) {
-        dpDpuProgramSspp(kDpuDma5, sliceW, w - sliceW, h, iova, stride, solidBlack);
+        dpDpuProgramSspp(kDpuDma5, sliceW, sliceW, w - sliceW, h, iova, stride, solidBlack);
     }
 
     // 3. Program LM_4 (and LM_5 if dual-LM) with opaque Stage-0 blend
@@ -1931,6 +1943,9 @@ bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t strid
         wr32(m, kDpuLm5 + 0x010u, 0u);
         wr32(m, kDpuLm5 + 0x024u, 0x00ff0000u);
         wr32(m, kDpuLm5 + 0x020u, 0x00000400u);
+    } else {
+        wr32(m, kDpuLm5 + 0x000u, 0u);
+        wr32(m, kDpuLm5 + 0x004u, 0u);
     }
 
     // 4. Program PP_4/5 & MERGE_3D_2 (PP_DITHER is at +0xe0, stock qcom,sde-dither-off)
@@ -1938,6 +1953,7 @@ bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t strid
     if (dual) wr32(m, kDpuPp5 + 0x0e0u, 0u);
     // The mux at +0 selects the source. H_ROW_INT is mode 2 encoded
     // as ENABLE | ((mode-1)<<1) at +4, as on the two clone mergers.
+    wr32(m, kDpuMerge3d2 + 0x000u, 0u);
     wr32(m, kDpuMerge3d2 + 0x004u, dual ? 3u : 0u);
 
     // 5. Program INTF_0 (EXACT stock Android SM8650 widebus=1 golden register values!)
@@ -1996,16 +2012,23 @@ bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t strid
     wr32(m, kDpuCtl1 + 0x134u, 1u);                           // CTL_INTF_MASTER (INTF_0)
     wr32(m, kDpuCtl1 + 0x0fcu, dual ? ((1u << 4) | (1u << 5)) : (1u << 4)); // FETCH_PIPE_ACTIVE (DMA4[/5])
 
+    for (uint32_t ext = 0x050u; ext <= 0x0b0u; ext += 0x030u) { // CTL_LAYER_EXT..EXT3 (LM_4, LM_5)
+        wr32(m, kDpuCtl1 + ext, 0u);
+        wr32(m, kDpuCtl1 + ext + 4u, 0u);
+    }
+    // The mixers of a pair share their pipes: both get DMA4 and DMA5, and OUT_XY says which half a pipe fills.
+    // With one pipe each, the monitor showed only one half.
+    const uint32_t stages = dual ? (2u | (2u << 4)) : 2u;     // DMA4 [and DMA5] @ SDE_STAGE_0 (2 -> BLEND0!)
     wr32(m, kDpuCtl1 + 0x010u, 1u << 24);                     // CTL_LAYER(LM_4) = BORDER_OUT
-    wr32(m, kDpuCtl1 + 0x0c8u, 2u);                           // CTL_LAYER_EXT4(LM_4): DMA4 @ SDE_STAGE_0 (2 -> BLEND0!)
+    wr32(m, kDpuCtl1 + 0x0c8u, stages);                       // CTL_LAYER_EXT4(LM_4)
     wr32(m, kDpuCtl1 + 0x024u, dual ? (1u << 24) : 0u);       // CTL_LAYER(LM_5)
-    wr32(m, kDpuCtl1 + 0x0ccu, dual ? (2u << 4) : 0u);        // CTL_LAYER_EXT4(LM_5): DMA5 @ SDE_STAGE_0 (2 -> BLEND0!)
+    wr32(m, kDpuCtl1 + 0x0ccu, dual ? stages : 0u);           // CTL_LAYER_EXT4(LM_5)
 
-    wr32(m, kDpuCtl1 + 0x100u, dual ? (1u << 2) : 0u);        // CTL_MERGE_3D_FLUSH
+    wr32(m, kDpuCtl1 + 0x100u, 1u << 2);                      // CTL_MERGE_3D_FLUSH, also to leave a pair
     wr32(m, kDpuCtl1 + 0x110u, 1u);                           // CTL_INTF_FLUSH (INTF_0)
     wr32(m, kDpuCtl1 + 0x128u, 1u);                           // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
-    uint32_t flush = (1u << 13) | (1u << 10) | (1u << 31) | (1u << 30) | (1u << 17);
-    if (dual) flush |= (1u << 14) | (1u << 20) | (1u << 23);
+    const uint32_t flush = (1u << 13) | (1u << 10) | (1u << 31) | (1u << 30) | (1u << 17) |
+                           (1u << 14) | (1u << 20) | (1u << 23);
     wr32(m, kDpuCtl1 + 0x018u, flush);                        // CTL_FLUSH
     wr32(m, kDpuCtl1 + 0x01cu, 1u);                           // CTL_START (exact sde_hw_ctl_trigger_start!)
 
@@ -2034,10 +2057,10 @@ bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, bool solidBlack) {
     const uintptr_t m = gDp.mdss.va;
     const uint32_t w = gDp.dpuWidth, h = gDp.dpuHeight;
     const uint32_t sliceW = gDp.dpuDual ? (w / 2u) : w;
-    dpDpuProgramSspp(kDpuDma4, 0u, sliceW, h, iova, stride, solidBlack);
+    dpDpuProgramSspp(kDpuDma4, 0u, 0u, sliceW, h, iova, stride, solidBlack);
     uint32_t flush = (1u << 13) | (1u << 10) | (1u << 17);
     if (gDp.dpuDual) {
-        dpDpuProgramSspp(kDpuDma5, sliceW, w - sliceW, h, iova, stride, solidBlack);
+        dpDpuProgramSspp(kDpuDma5, sliceW, sliceW, w - sliceW, h, iova, stride, solidBlack);
         flush |= (1u << 14) | (1u << 20);
     }
     wr32(m, kDpuCtl1 + 0x018u, flush);
@@ -2690,10 +2713,10 @@ void dpReport(char *out, size_t capacity) {
            linkReg(kDpMainlinkCtrl), linkReg(kDpStateCtrl), linkReg(kDpConfigCtrl), linkReg(kDpTu),
            linkReg(kDpValidBoundary), linkReg(kDpValidBoundary2), linkReg(kDpTotalHorVer), linkReg(kDpActiveHorVer),
            p0Reg(kDpP0TimingEngEn), p0Reg(kDpP0IntfConfig), linkReg(kDpSrcCrcRg), linkReg(kDpSrcCrcB));
-    append(out, capacity, pos, "dpu: on=%u mixers=%u %ux%u iova=%#x stride=%u flips=%u frames=%u line=%u underrun=%u flush=%#x\n",
+    append(out, capacity, pos, "dpu: on=%u mixers=%u %ux%u iova=%#x stride=%u flips=%u frames=%u line=%u underrun=%u flush=%#x layers=%#x/%#x fetch=%#x\n",
            gDp.dpuActive ? 1u : 0u, gDp.dpuDual ? 2u : 1u, gDp.dpuWidth, gDp.dpuHeight, gDp.dpuIova, gDp.dpuStride,
            gDp.dpuFlips, dpuReg(kDpuIntf0 + 0x0acu), dpuReg(kDpuIntf0 + 0x0b0u), dpuReg(kDpuIntf0 + 0x268u),
-           dpuReg(kDpuCtl1 + 0x018u));
+           dpuReg(kDpuCtl1 + 0x018u), dpuReg(kDpuCtl1 + 0x0c8u), dpuReg(kDpuCtl1 + 0x0ccu), dpuReg(kDpuCtl1 + 0x0fcu));
     append(out, capacity, pos, "diag %u: power=%#x status=%02x:%02x:%02x:%02x:%02x:%02x crc=%02x%02x/%02x%02x/%02x%02x\n",
            gDp.diagSeq, gDp.diagPwr, gDp.diag200[0], gDp.diag200[1], gDp.diag200[2], gDp.diag200[3], gDp.diag200[4],
            gDp.diag200[5], gDp.diagCrc[1], gDp.diagCrc[0], gDp.diagCrc[3], gDp.diagCrc[2], gDp.diagCrc[5], gDp.diagCrc[4]);
