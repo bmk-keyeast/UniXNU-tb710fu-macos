@@ -1787,9 +1787,6 @@ static uint32_t gLastRejectDims[2] = {};
 static uint64_t gLastRejectSurfW = 0, gLastRejectSurfH = 0;
 static uint32_t gLastRejectSurfFmt = 0, gLastRejectSurfPlanes = 0;
 
-/* 1 once the panel has taken a picture: WindowServer has chosen it as the main display. */
-extern "C" { volatile uint32_t tb710fu_panel_swap_seen = 0; }
-
 extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned reason,
                                                        const void *request, const void *surface)
 {
@@ -1797,7 +1794,6 @@ extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned r
      * options/dimensions refused, 4 surface format/geometry/backing refused,
      * 5 accepted blank swap, 0 accepted. */
     if (accepted) {
-        if (reason == 0) __atomic_store_n(&tb710fu_panel_swap_seen, 1u, __ATOMIC_RELEASE);
         if (!gAcceptLogged) {
             gAcceptLogged = true;
             OSObject *object = (OSObject *)const_cast<void *>(surface);

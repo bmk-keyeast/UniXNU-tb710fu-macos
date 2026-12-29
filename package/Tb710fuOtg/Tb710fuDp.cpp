@@ -422,6 +422,7 @@ struct DpState {
     Tb710fuDpHotplugCb hotplugCb = nullptr;
     void *hotplugCtx = nullptr;
     bool extAttached = false;
+    bool dpuWhite = false;   // control 20/21: the pipe paints white instead of reading memory
     bool manualDisabled = false;
 
     // Live DPCD / Sink CRC diagnostic capture (cmd=24)
@@ -1807,8 +1808,15 @@ void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t sw, uint32_t sh,
     wr32(m, dmaBase + 0x024u, stride);        // SRC_YSTRIDE0
     wr32(m, dmaBase + 0x030u, 0x000237ffu);   // SRC_FORMAT: BGRX/BGRA8888 (exact LIVE_DMA0)
     wr32(m, dmaBase + 0x034u, 0x03020001u);   // SRC_UNPACK_PATTERN: BGRA
-    wr32(m, dmaBase + 0x038u, solidBlack ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
-    wr32(m, dmaBase + 0x044u, 0u);            // SRC_CONSTANT_COLOR (black)
+    const bool solid = solidBlack || gDp.dpuWhite;
+    wr32(m, dmaBase + 0x038u, solid ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
+    wr32(m, dmaBase + 0x044u, gDp.dpuWhite ? 0xffffffffu : 0u);   // SRC_CONSTANT_COLOR
+    // SRC_OP_MODE bit 31 takes the pixel counts from here. They reset to 0, and the pipe then fetches nothing.
+    for (uint32_t plane = 0x100u; plane <= 0x120u; plane += 0x10u) {
+        wr32(m, dmaBase + plane + 0x0u, 0u);  // SW_PIX_EXT LR
+        wr32(m, dmaBase + plane + 0x4u, 0u);  // SW_PIX_EXT TB
+        wr32(m, dmaBase + plane + 0x8u, sz);  // SW_PIX_EXT REQ_PIXELS
+    }
     wr32(m, dmaBase + 0x048u, fetchCfg);
     wr32(m, dmaBase + 0x060u, dangerLut);
     wr32(m, dmaBase + 0x064u, safeLut);
@@ -2390,6 +2398,11 @@ void dpRunStepLocked(int cmd) {
         dpTeardownLocked();
         return;
     }
+    if (cmd == 20 || cmd == 21) {
+        gDp.dpuWhite = cmd == 20;
+        gDp.stage = dpDpuFlipLocked(gDp.dpuIova, gDp.dpuStride, false) ? cmd * 10 + 1 : -(cmd * 10 + 1);
+        return;
+    }
     if (cmd == 24) {
         // Live DPCD status + Sink CRC + MISR refresh (100% safe!)
         if (gDp.auxClkOn && gDp.phyAuxReady) {
@@ -2456,7 +2469,19 @@ void dpTakeAltState() {
 }
 
 void dpWorker(void *, wait_result_t) {
-    // Wait for internal DPU SMMU bring-up before attaching external display or touching DP MMIO
+    // The external framebuffer has to exist, unplugged, before WindowServer starts.
+    if (gDpMode == 2 && &tb710fu_ext_display_attach) {
+        int rc = 1;
+        for (unsigned w = 0; w < 1200 && rc > 0; ++w) {
+            rc = tb710fu_ext_display_attach();
+            if (rc > 0) IOSleep(50);
+        }
+        IOLockLock(gDp.lock);
+        gDp.extAttached = (rc == 0);
+        IOLockUnlock(gDp.lock);
+    }
+
+    // Wait for internal DPU SMMU bring-up before touching DP MMIO
     for (unsigned w = 0; w < 60; ++w) {
         if (&native_ufs_dpu_state && (native_ufs_dpu_state >> 31)) break;
         IOSleep(500);
@@ -2469,20 +2494,8 @@ void dpWorker(void *, wait_result_t) {
     unsigned autoRetries = 0;
     unsigned autoWaitTicks = 0;
 
-    // The external framebuffer is registered at the first monitor, and asks to be tried again (1) until the panel shows a picture.
-    bool wantAttach = gDpMode == 2 && &tb710fu_ext_display_attach;
-
     for (;;) {
         dpTakeAltState();
-        if (wantAttach && tb710fu_dp_is_ready()) {
-            const int rc = tb710fu_ext_display_attach();
-            wantAttach = rc > 0;
-            if (rc <= 0) {
-                IOLockLock(gDp.lock);
-                gDp.extAttached = (rc == 0);
-                IOLockUnlock(gDp.lock);
-            }
-        }
         bool needAction = false;
         int cmd = 0;
         bool hpdHigh = false;
@@ -2564,7 +2577,7 @@ void dpWorker(void *, wait_result_t) {
 
         if (cmd != 0 && needAction) {
             IOLockLock(gDp.lock);
-            if ((cmd >= 10 && cmd <= 19) || cmd == 24 || cmd == 31) {
+            if ((cmd >= 10 && cmd <= 21) || cmd == 24 || cmd == 31) {
                 gDp.ctrlCmd = 0;
                 dpRunStepLocked(cmd);
             } else if (cmd == 1) {
@@ -2736,7 +2749,7 @@ void registerControls() {
     registerOid(gStatusOid, "tb710fu_dp_status", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2),
                 "A", statusSysctl, "USB-C DisplayPort link, stream and display state");
     registerOid(gControlOid, "tb710fu_dp_control", int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
-                "I", controlSysctl, "1 pattern, 2 pattern off, 3 connect, 4 disconnect, 19 bars, 24 sample");
+                "I", controlSysctl, "1 pattern, 2 pattern off, 3 connect, 4 disconnect, 19 bars, 20 white, 21 white off, 24 sample");
 }
 
 } // namespace
