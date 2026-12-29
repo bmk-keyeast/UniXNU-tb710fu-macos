@@ -22,7 +22,7 @@ Lenovo TB710FU(Snapdragon 8 Gen 3, RAM 8 GB, 256 GB, 잠긴 부트로더)에서 
 |---|---|---|
 | `slot-b-7g-opt-nodp` | 새 UEFI, 새 커널(run 52200490070, 4999572), GPU addon(run 52196302311), 아래 최적화 전부, 충전 제한 80 %, RAM 확장, 외부 화면 끔(`tb710fu-dp=0`) | 화면·로그인 실기 확인. **`opt2`에 문제가 있으면 먼저 이걸로 되돌린다** |
 | `slot-b-7g-opt2` | 위 + 고친 USB-C 화면(`tb710fu-dp=2`) | **지금 설치됨**(2026-12-28 11:33). 최종 이미지. 내장 화면 정상(로그), 외부 모니터는 미확인 |
-| `slot-b-auth-scroll-gesture` | `opt2` + Apple Account 앱 이름 헤더 호환(`akd`에 `auth/libTb710fuAuthCompat.dylib` 주입, cdhash trustcache 추가) + 트랙패드/포고 최저 스크롤 4배 완화 + 3손가락 스와이프/핀치 오인 수정 (커널 run 52226379312, 2026-12-28 13:45) | **아직 안 씀.** `VERIFY PASS`, 호스트 테스트 통과, 실기 미검증. **이걸 쓴다** |
+| `slot-b-auth-scroll-gesture` | `opt2` + Apple Account 앱 이름 헤더 호환(`akd`에 `auth/libTb710fuAuthCompat.dylib` 주입, cdhash trustcache 추가) + 트랙패드/포고 최저 스크롤 4배 완화 + 3손가락 스와이프/핀치 오인 수정 (커널 run 52226379312, 2026-12-28 13:45) | **지금 설치됨**(2026-12-29 19:58). 슬롯 b 8개 파티션 readback 일치, `VERIFY PASS`, macOS 부팅 확인(Wi-Fi·DHCP·서비스 기동, 패닉 없음). 로그인·스크롤·3손가락 동작은 사용자 확인 대기 |
 | `slot-b-auth-scroll` | 위와 같으나 3손가락 수정 전 | 쓰지 않는다(`-gesture`로 대체) |
 | `slot-b-7g-opt` | 위와 같으나 USB-C 화면 수정 전 | **쓰지 않는다.** 부팅은 되지만 화면이 초록 사각형에서 멈춘다 |
 | `slot-b-6g-hw` | 옛 커널·옛 UEFI, RAM 6 GiB, 소리·센서·Bluetooth | 실기 확인. 새 커널 자체가 문제면 이걸로 되돌린다 |
