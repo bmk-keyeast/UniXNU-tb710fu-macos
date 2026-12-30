@@ -5,8 +5,6 @@ set -euo pipefail
 . "$(dirname "$0")/env.sh"
 OUT=$1; mkdir -p "$OUT"
 sh_su() { "$ADB" shell "su -c '$1'" | tr -d '\r'; }
-# The log kept in RAM up to the last instruction before a reset, panics included (CdcKernelTap.c). Only the first Android boot after macOS has it.
-"$ADB" exec-out "su -c 'cat /sys/fs/pstore/console-ramoops* 2>/dev/null'" > "$OUT/last-reset.txt"; echo "saved $OUT/last-reset.txt $(wc -c < "$OUT/last-reset.txt") bytes"
 DEV=$(sh_su 'readlink -f /dev/block/by-name/unixnu'); FIRST=$(( $(sh_su "blockdev --getsize64 $DEV") / 4096 - 8192 ))
 "$ADB" exec-out "su -c 'dd if=$DEV bs=4096 skip=$FIRST count=33 2>/dev/null'" > "$OUT/all.bin"
 $PY -I - "$OUT" <<'PY'

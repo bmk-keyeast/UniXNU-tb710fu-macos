@@ -855,6 +855,20 @@ extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) {
     return __atomic_load_n(&gQmpReq.done, __ATOMIC_ACQUIRE) ? gQmpReq.rc : -60;
 }
 
+// An item another subsystem keeps in SMEM (qcom_stats.c reads the sleep counters this way): 0 when out was filled.
+extern "C" int tb710fu_smem_words(uint16_t remote, uint16_t item, uint32_t *out, unsigned words) {
+    if (!gSmem.base) return -1;
+    QcomSmemPartition part;
+    uint32_t at = 0, size = 0;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part) &&
+        qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part)) return -2;
+    const int rc = qcom_smem_find(&gSmem, &part, item, &at, &size);
+    if (rc) return rc;
+    if (size < words * 4) return -3;
+    for (unsigned i = 0; i < words; ++i) out[i] = qcom_smem_read32(&gSmem, at + 4 * i);
+    return 0;
+}
+
 extern "C" int tb710fu_adsp_is_ready(void) {
     return gGlinkStarted && native_tb710fu_adsp_stats[0] >= StGlink && !(gSlave & kFatal);
 }

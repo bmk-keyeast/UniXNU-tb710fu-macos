@@ -55,6 +55,19 @@ QcomRscLayout qcom_rsc_layout(uint32_t drv_id)
     return (QcomRscLayout){672, 20, 0x04, 0x08, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38};
 }
 
+volatile QcomRpmhVote qcom_rpmh_votes[QCOM_RPMH_VOTES];
+
+static void remember(uint32_t address, uint32_t value)
+{
+    for (unsigned i = 0; i < QCOM_RPMH_VOTES; ++i) {
+        uint32_t seen = 0;
+        if (!__atomic_compare_exchange_n(&qcom_rpmh_votes[i].address, &seen, address, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            seen != address) continue;
+        __atomic_store_n(&qcom_rpmh_votes[i].value, value, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
 #define MSGID_WRITE_RESPONSE (8u | (1u << 8) | (1u << 16))
 #define CONTROL_ACTIVE_MODE  (1u << 16)
 #define CONTROL_TRIGGER      (1u << 24)
@@ -72,6 +85,7 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
         w[n++] = (QcomRpmhWrite){cmd + l->cmd_msgid, MSGID_WRITE_RESPONSE};
         w[n++] = (QcomRpmhWrite){cmd + l->cmd_addr, addresses[c]};
         w[n++] = (QcomRpmhWrite){cmd + l->cmd_data, values[c]};
+        remember(addresses[c], values[c]);
     }
     const uint32_t mask = (1u << count) - 1;
     w[n++] = (QcomRpmhWrite){base + l->wait_for_cmpl, mask};

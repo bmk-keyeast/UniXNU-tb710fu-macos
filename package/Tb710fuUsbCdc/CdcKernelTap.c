@@ -13,59 +13,17 @@ static struct tb710fu_cdc_log_ring gKernelLog = {
     .capacity = sizeof(gKernelLogBytes),
 };
 
-/* Linux persistent_ram_buffer */
-struct kept_log {
-    uint32_t signature, start, size;
-    uint8_t data[];
-};
-static volatile struct kept_log *gKept;
-static uint32_t gKeptCapacity;
-static uint32_t gKeptIndex;
-
-/* Any CPU, any context, no lock: a reset may follow the very next instruction. */
-static void keep(const char *bytes, size_t length)
-{
-    volatile struct kept_log *log = __atomic_load_n(&gKept, __ATOMIC_ACQUIRE);
-    if (log == NULL) {
-        return;
-    }
-    for (size_t i = 0; i < length; ++i) {
-        /* shortcut: the index wraps after 4 GiB of log, which only misplaces the oldest text. */
-        const uint32_t index = __atomic_fetch_add(&gKeptIndex, 1u, __ATOMIC_RELAXED);
-        log->data[index % gKeptCapacity] = (uint8_t)bytes[i];
-        log->start = index + 1u < gKeptCapacity ? index + 1u : (index + 1u) % gKeptCapacity;
-        if (index < gKeptCapacity) {
-            log->size = index + 1u;
-        }
-    }
-}
-
-void tb710fu_cdc_log_tap_keep(volatile void *memory, uint32_t bytes)
-{
-    volatile struct kept_log *log = memory;
-    /* ramoops ecc-size 16: 16 parity bytes for each 128 of data and for the header, at the end. They are not
-     * written: Android then calls the blocks unrecoverable and still shows the text. */
-    const uint32_t area = bytes - (uint32_t)sizeof(*log);
-    gKeptCapacity = area - ((area - 16u + 143u) / 144u + 1u) * 16u;
-    log->start = 0;
-    log->size = 0;
-    log->signature = 0x43474244u;
-    __atomic_store_n(&gKept, log, __ATOMIC_RELEASE);
-}
-
 void tb710fu_cdc_log_tap_putc(char byte)
 {
     const uint8_t value = (uint8_t)byte;
     if (value == '\r') {
         return;
     }
-    keep(&byte, 1u);
     (void)tb710fu_cdc_log_ring_append_overwrite(&gKernelLog, &value, sizeof(value));
 }
 
 void tb710fu_cdc_log_tap_append(const char *bytes, size_t length)
 {
-    keep(bytes, length);
     (void)tb710fu_cdc_log_ring_append_overwrite(&gKernelLog, (const uint8_t *)bytes, length);
 }
 

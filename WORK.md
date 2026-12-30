@@ -343,6 +343,19 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 사용자 공간 `kern.hv_vmm_present`: 작업 포트들은 ADT `vmm-present=0`이라 모든 프로세스가 0을 보지만, 우리는 SM8650 AMFI 때문에 ADT를 1로 둬야 한다. `0017` 필터에 `*` 와일드카드를 추가하고 `board.toml`을 `vmm-hide=*`로 바꿔 커널(AMFI/Sandbox)만 `PE_vmm_present=1`을 보고 모든 사용자 프로세스는 0을 보게 했다(작업 포트와 같은 사용자 공간 동작). 이 변경으로 부팅 인자 길이도 줄었다.
   - 호스트 테스트 `tests/test_tb710fu_platform_identity.py` 7개, `tools/test_tb710fu_bootargs.py` 7개 통과, `0017` 패치는 XNU `ac9718f`에 `git apply --check` 통과. 빌드/실기에서 여전히 `ICLOUD_UNSUPPORTED_DEVICE`면 BAA/SEP(-26275)와 커널 쪽 가상화 소비자를 확인해야 한다.
 
+- **12-30 외부 모니터 검은 시작의 원인**
+  - 판별: DP 자체 무늬는 CRC가 정상인데 DPU에서 온 그림은 흰색까지 0이었다. 믹서 바탕색을 칠하자 그 색이 나왔으므로 링크·INTF·믹서는 정상이고 파이프만 멈춘 것이다. VBIF의 오류 레지스터(0x190, 0x194)는 정상일 때 0이다. 검정일 때 값은 읽지 못했다.
+  - 틀린 가설: 클록 게이팅, 60 Hz 단일 믹서 경로, 커서용 파이프 DMA4/5. DMA0/1로 바꾼 이미지(`slot-b-dma0`)도 재연결 12번 중 5번 검었다.
+  - 고침: 파이프를 INTF_0가 두 프레임 돈 뒤에 올린다. 횟수는 HANDOFF.md "할 일" 1번.
+  - RAM 로그(ramoops)는 이 기기에서 쓸 수 없다. 정상 재시동과 갑작스러운 리셋 뒤 모두 `/sys/fs/pstore`가 비어 있었다. `a7676af`에 넣었던 콘솔 복사는 다시 뺐다. 패닉 문구를 남기려면 저장 장치에 써야 한다.
+
+- **12-31 깊은 절전**
+  - 리눅스와의 차이: 리눅스는 마지막 CPU가 꺼질 때 PSCI `0x4100c344`(이 태블릿 FDT의 `/idle-states/cluster-e3`)로 들어가고 apps RSC의 SLEEP/WAKE TCS로 버스와 레일을 내린다. 우리는 코어 0이 WFI만 했다. 같은 칩 포트 `breezeczz/UniXNU-caihong`(`PadSleep.cpp`, `PadRpmhVote.cpp`)의 배치를 따랐다.
+  - 실기(15초, 타이머로 깸): `0x4100c344`만 → 정상(`apss count=1 ms=14999`). + mxc·MC0·SH0 → 정상. + cx → 정상. + mx → 정상. + 화면 읽기 정지 → 정상(35초도 정상).
+  - 리셋된 조합: `0x40000004`; `0x4100c344` + BCM 전부(mxc는 남김); 위의 정상 조합 + MM0·MM1. `UniXNU/UniXNU-sheng#389`도 DDR BCM은 mxc와 함께 내리고 MM0은 MDSS GDSC가 꺼졌을 때만 내린다.
+  - 리셋 시각은 안드로이드의 `ipc_logging/pmic_pon`과 `qcom_stats`의 카운터로 맞춰 봤다. PMIC 기록은 모두 PS_HOLD/HARD_RESET이라 원인은 말해 주지 않는다.
+  - 자원 이름은 안드로이드 `/sys/kernel/debug/cmd-db`에서 읽는다.
+
 ## 6. 아직 모르는 것
 
 - 96 MiB vendor_boot를 잠긴 ABL이 로드하는지 (언락 기기에서는 된다)

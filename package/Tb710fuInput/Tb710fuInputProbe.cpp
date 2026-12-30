@@ -51,6 +51,11 @@ extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((
 extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
+extern "C" const uint32_t tb710fu_deep_wake_irqs[3];
+extern "C" void tb710fu_deep_start(int ponApid);
+extern "C" void tb710fu_deep_prepare(bool coverClosed);
+extern "C" int tb710fu_deep_wake_source(uint32_t intid);
+extern "C" void tb710fu_deep_restore(void);
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
 #include <IOKit/IOLocks.h>
@@ -2643,10 +2648,17 @@ void prepareStandby()
     gStandbyCoverOpenCnt = 0u;
     gStandbyCoverClosed = (gCoverPin.va != 0u) &&
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
+    tb710fu_deep_prepare(gStandbyCoverClosed);
 }
 
 int checkStandbyPower(uint32_t intid)
 {
+    const int deep = tb710fu_deep_wake_source(intid);
+    if (deep) {
+        if (deep == 1) __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+        if (deep == 3) __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
+        return 1;
+    }
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
@@ -2667,6 +2679,7 @@ int checkStandbyPower(uint32_t intid)
 
 void restoreStandby()
 {
+    tb710fu_deep_restore();
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
@@ -2674,7 +2687,7 @@ void restoreStandby()
 }
 
 const armcpu_sleep_board gStandbyBoard = {
-    prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
+    prepareStandby, checkStandbyPower, restoreStandby, tb710fu_deep_wake_irqs, 3, nullptr, 0
 };
 
 IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
@@ -2757,6 +2770,7 @@ void registerStandby()
         TB710FU_LOG("standby unavailable (no PMRootDomain), retaining sleep-disabled\n");
         return;
     }
+    tb710fu_deep_start(gKeys.pon_apid);
     const int armRc = armcpu_sleep_register(&gStandbyBoard);
     if (armRc != 0) {
         __atomic_store_n(&gStandbyFail, 5, __ATOMIC_RELEASE);

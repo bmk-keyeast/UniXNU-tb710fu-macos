@@ -4,7 +4,7 @@
 // the class is bound to the live IOMobileFramebufferLegacy like the panel's (GopDisplayStart.cpp), refresh
 // times come from the interface's line counter instead of an interrupt, and only 8-bit SDR is offered.
 //
-// Tb710fuDp.cpp trains the link and owns the display pipeline (DMA4/5, LM4/5, INTF_0). This class lists the
+// Tb710fuDp.cpp trains the link and owns the display pipeline (DMA0/1, LM4/5, INTF_0). This class lists the
 // monitor's modes, checks swaps and flips surfaces through display SMMU slots 8..11.
 #include "NativeLegacyRequest.h"
 #include "OriginalLegacyFramebufferABI.h"

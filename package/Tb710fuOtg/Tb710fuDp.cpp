@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB710FU (SM8650) USB-C DisplayPort source: AUX switch, DPTX0 clocks, QMP DP PHY, link training
-// and a second DPU pipeline (CTL_1, DMA4/5, LM_4/5, PP_4/5, MERGE_3D_2, INTF_0).
+// and a second DPU pipeline (CTL_1, DMA0/1, LM_4/5, PP_4/5, MERGE_3D_2, INTF_0).
 //
 // Origin: breezeczz/UniXNU-caihong drivers/PadDp (BSD-2-Clause-Patent), written for the OPD2404,
 // which has the same SoC and the same WCD939x AUX switch on QUP1 SE3. Changed for this tablet:
@@ -52,12 +52,12 @@ constexpr uint64_t kDpAhbBase    = 0x0af54000ULL; // dp_ahb (0x104) + dp_aux (+0
 constexpr uint64_t kDpLinkBase   = 0x0af55000ULL; // dp_link (0x770)
 constexpr uint64_t kDpP0Base     = 0x0af56000ULL; // dp_p0 (0x9c)
 
-// SM8650 DPU 10.0 second display pipeline (100% disjoint from internal DSI CTL_0/VIG0..3/DMA0..3/LM0..3/INTF1..2)
+// SM8650 DPU 10.0 second display pipeline (100% disjoint from internal DSI CTL_0/VIG0..3/LM0..3/INTF1..2)
 // All offsets are relative to kMdssBase (0x0ae00000) = catalog offset + 0x1000.
 constexpr uint32_t kDpuVig0      = 0x05000u; // read-only QoS/LUT template from ABL-tuned VIG0
 constexpr uint32_t kDpuCtl1      = 0x17000u; // CTL_1
-constexpr uint32_t kDpuDma4      = 0x2d000u; // SSPP_DMA4 (left / single pipe)
-constexpr uint32_t kDpuDma5      = 0x2f000u; // SSPP_DMA5 (right pipe when width > 2560)
+constexpr uint32_t kDpuDma0      = 0x25000u; // SSPP_DMA0 (left / single pipe)
+constexpr uint32_t kDpuDma1      = 0x27000u; // SSPP_DMA1 (right pipe with two mixers)
 constexpr uint32_t kDpuIntf0     = 0x35000u; // INTF_0 (INTF_DP -> DP0)
 constexpr uint32_t kDpuLm4       = 0x49000u; // LM_4 (paired with PP_4)
 constexpr uint32_t kDpuLm5       = 0x4a000u; // LM_5 (paired with PP_5)
@@ -422,7 +422,7 @@ struct DpState {
     Tb710fuDpHotplugCb hotplugCb = nullptr;
     void *hotplugCtx = nullptr;
     bool extAttached = false;
-    uint32_t dpuFill = 0;    // not 0: the pipes paint this colour instead of reading memory (control 20/21, start check)
+    bool dpuWhite = false;   // control 20/21: the pipe paints white instead of reading memory
     bool manualDisabled = false;
 
     // Live DPCD / Sink CRC diagnostic capture (cmd=24)
@@ -1793,9 +1793,9 @@ void dpBringUpLocked(bool enableTpg);
 
 // ---------------------------------------------------------------------------
 // Block G: SM8650 DPU 10.0 External Scanout Pipeline
-//   CTL_1 (0x17000) + DMA4/5 (0x2d000/0x2f000) + LM_4/5 (0x49000/0x4a000) +
+//   CTL_1 (0x17000) + DMA0/1 (0x25000/0x27000) + LM_4/5 (0x49000/0x4a000) +
 //   PP_4/5 (0x6e000/0x6f000) + MERGE_3D_2 (0x51000) + INTF_0 (0x35000)
-//   100% disjoint from internal DSI (CTL_0/VIG0..3/DMA0..3/LM0..3/PP0..3/INTF1..2)
+//   100% disjoint from internal DSI (CTL_0/VIG0..3/LM0..3/PP0..3/INTF1..2)
 // ---------------------------------------------------------------------------
 bool dpDpuEnsureMapped() {
     return mapRegion(kMdssBase, 0x80000, gDp.mdss);
@@ -1823,9 +1823,9 @@ void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t outX, uint32_t sw,
     wr32(m, dmaBase + 0x024u, stride);        // SRC_YSTRIDE0
     wr32(m, dmaBase + 0x030u, 0x000237ffu);   // SRC_FORMAT: BGRX/BGRA8888 (exact LIVE_DMA0)
     wr32(m, dmaBase + 0x034u, 0x03020001u);   // SRC_UNPACK_PATTERN: BGRA
-    const bool solid = solidBlack || gDp.dpuFill;
+    const bool solid = solidBlack || gDp.dpuWhite;
     wr32(m, dmaBase + 0x038u, solid ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
-    wr32(m, dmaBase + 0x044u, gDp.dpuFill);                      // SRC_CONSTANT_COLOR
+    wr32(m, dmaBase + 0x044u, gDp.dpuWhite ? 0xffffffffu : 0u);   // SRC_CONSTANT_COLOR
     // SRC_OP_MODE bit 31 takes the pixel counts from here. They reset to 0, and the pipe then fetches nothing.
     for (uint32_t plane = 0x100u; plane <= 0x120u; plane += 0x10u) {
         wr32(m, dmaBase + plane + 0x0u, 0u);  // SW_PIX_EXT LR
@@ -1859,7 +1859,7 @@ void dpDpuStopLocked() {
     wr32(m, kDpuCtl1 + 0x0c8u, 0u);  // CTL_LAYER_EXT4(LM_4)
     wr32(m, kDpuCtl1 + 0x0ccu, 0u);  // CTL_LAYER_EXT4(LM_5)
     wr32(m, kDpuCtl1 + 0x0fcu, 0u);  // CTL_FETCH_PIPE_ACTIVE
-    wr32(m, kDpuCtl1 + 0x018u, (1u << 13) | (1u << 10) | (1u << 17) | (gDp.dpuDual ? (1u << 14) | (1u << 20) : 0u));
+    wr32(m, kDpuCtl1 + 0x018u, (1u << 11) | (1u << 10) | (1u << 17) | (gDp.dpuDual ? (1u << 12) | (1u << 20) : 0u));
     for (unsigned ms = 0; ms < 40 && rd32(m, kDpuCtl1 + 0x018u); ++ms) IOSleep(1);
     wr32(m, kDpuIntf0 + 0x000u, 0u); // INTF_TIMING_ENGINE_EN = 0
     for (unsigned ms = 0; ms < 40 && (rd32(m, kDpuIntf0 + 0x26cu) & 1u); ++ms) IOSleep(1); // INTF_STATUS: active
@@ -1887,7 +1887,9 @@ void dpDpuStopLocked() {
     gDp.dpuDual = false;
 }
 
-bool dpDpuStartOnceLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
+bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, bool solidBlack);
+
+bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
     if (!ensureMapped() || !dpDpuEnsureMapped()) return false;
     if (!gDp.trained) return false;
 
@@ -1938,13 +1940,7 @@ bool dpDpuStartOnceLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t s
     // 1. Disable INTF_0 timing engine while reconfiguring
     wr32(m, kDpuIntf0 + 0x000u, 0u);
 
-    // 2. Program DMA4 (and DMA5 with two mixers)
-    dpDpuProgramSspp(kDpuDma4, 0u, 0u, sliceW, h, iova, stride, solidBlack);
-    if (dual) {
-        dpDpuProgramSspp(kDpuDma5, sliceW, sliceW, w - sliceW, h, iova, stride, solidBlack);
-    }
-
-    // 3. Program LM_4 (and LM_5 if dual-LM) with opaque Stage-0 blend
+    // 2. Program LM_4 (and LM_5 if dual-LM) with opaque Stage-0 blend
     wr32(m, kDpuLm4 + 0x000u, 0u);                      // LM_OP_MODE
     wr32(m, kDpuLm4 + 0x004u, (h << 16) | sliceW);      // LM_OUT_SIZE
     wr32(m, kDpuLm4 + 0x008u, 0u);                      // BORDER_COLOR_0
@@ -2025,25 +2021,24 @@ bool dpDpuStartOnceLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t s
     wr32(m, kDpuCtl1 + 0x0e4u, dual ? (1u << 2) : 0u);        // CTL_MERGE_3D_ACTIVE (MERGE_3D_2)
     wr32(m, kDpuCtl1 + 0x0f4u, 1u);                           // CTL_INTF_ACTIVE (INTF_0)
     wr32(m, kDpuCtl1 + 0x134u, 1u);                           // CTL_INTF_MASTER (INTF_0)
-    wr32(m, kDpuCtl1 + 0x0fcu, dual ? ((1u << 4) | (1u << 5)) : (1u << 4)); // FETCH_PIPE_ACTIVE (DMA4[/5])
+    wr32(m, kDpuCtl1 + 0x0fcu, 0u);                           // CTL_FETCH_PIPE_ACTIVE: none yet
 
     for (uint32_t ext = 0x050u; ext <= 0x0b0u; ext += 0x030u) { // CTL_LAYER_EXT..EXT3 (LM_4, LM_5)
         wr32(m, kDpuCtl1 + ext, 0u);
         wr32(m, kDpuCtl1 + ext + 4u, 0u);
     }
-    // The mixers of a pair share their pipes: both get DMA4 and DMA5, and OUT_XY says which half a pipe fills.
+    // The mixers of a pair share their pipes: both get DMA0 and DMA1, and OUT_XY says which half a pipe fills.
     // With one pipe each, the monitor showed only one half.
-    const uint32_t stages = dual ? (2u | (2u << 4)) : 2u;     // DMA4 [and DMA5] @ SDE_STAGE_0 (2 -> BLEND0!)
     wr32(m, kDpuCtl1 + 0x010u, 1u << 24);                     // CTL_LAYER(LM_4) = BORDER_OUT
-    wr32(m, kDpuCtl1 + 0x0c8u, stages);                       // CTL_LAYER_EXT4(LM_4)
-    wr32(m, kDpuCtl1 + 0x024u, dual ? (1u << 24) : 0u);       // CTL_LAYER(LM_5)
-    wr32(m, kDpuCtl1 + 0x0ccu, dual ? stages : 0u);           // CTL_LAYER_EXT4(LM_5)
+    wr32(m, kDpuCtl1 + 0x0c8u, 0u);                           // CTL_LAYER_EXT4(LM_4)
+    wr32(m, kDpuCtl1 + 0x024u, dual ? 1u << 24 : 0u);         // CTL_LAYER(LM_5)
+    wr32(m, kDpuCtl1 + 0x0ccu, 0u);                           // CTL_LAYER_EXT4(LM_5)
 
     wr32(m, kDpuCtl1 + 0x100u, 1u << 2);                      // CTL_MERGE_3D_FLUSH, also to leave a pair
     wr32(m, kDpuCtl1 + 0x110u, 1u);                           // CTL_INTF_FLUSH (INTF_0)
     wr32(m, kDpuCtl1 + 0x128u, 1u);                           // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
-    const uint32_t flush = (1u << 13) | (1u << 10) | (1u << 31) | (1u << 30) | (1u << 17) |
-                           (1u << 14) | (1u << 20) | (1u << 23);
+    const uint32_t flush = (1u << 11) | (1u << 10) | (1u << 31) | (1u << 30) | (1u << 17) |
+                           (1u << 12) | (1u << 20) | (1u << 23);
     wr32(m, kDpuCtl1 + 0x018u, flush);                        // CTL_FLUSH
     wr32(m, kDpuCtl1 + 0x01cu, 1u);                           // CTL_START (exact sde_hw_ctl_trigger_start!)
 
@@ -2058,13 +2053,20 @@ bool dpDpuStartOnceLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t s
     gDp.mainlinkReady = waitMask(gDp.dpLink.va, kDpMainlinkReady, 1u, 1u, 200, 500);
     gDp.mainlinkReadyRaw = rd32(gDp.dpLink.va, kDpMainlinkReady);
 
+    // The pipes join only now. Those in place when INTF_0 started often stayed stuck until a later start: the mixers
+    // showed their border colour alone, with every register right (4 of 5 starts, against 0 of 24 when they join late;
+    // hardware, 2026-12-30).
+    for (unsigned ms = 0; ms < 60 && rd32(m, kDpuIntf0 + 0x0acu) < 2u; ++ms) IOSleep(1); // INTF_FRAME_COUNT
+    const uint32_t stages = (1u << 24) | (2u << 18) | (dual ? 2u << 21 : 0u); // DMA0 [and DMA1] @ SDE_STAGE_0 (2 -> BLEND0!)
+    wr32(m, kDpuCtl1 + 0x010u, stages);
+    if (dual) wr32(m, kDpuCtl1 + 0x024u, stages);
+    wr32(m, kDpuCtl1 + 0x0fcu, dual ? 3u : 1u);
+
     gDp.dpuActive = true;
     gDp.dpuDual = dual;
     gDp.dpuWidth = w;
     gDp.dpuHeight = h;
-    gDp.dpuIova = iova;
-    gDp.dpuStride = stride;
-    return true;
+    return dpDpuFlipLocked(iova, stride, solidBlack); // programs the pipes and flushes
 }
 
 bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, bool solidBlack) {
@@ -2072,36 +2074,17 @@ bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, bool solidBlack) {
     const uintptr_t m = gDp.mdss.va;
     const uint32_t w = gDp.dpuWidth, h = gDp.dpuHeight;
     const uint32_t sliceW = gDp.dpuDual ? (w / 2u) : w;
-    dpDpuProgramSspp(kDpuDma4, 0u, 0u, sliceW, h, iova, stride, solidBlack);
-    uint32_t flush = (1u << 13) | (1u << 10) | (1u << 17);
+    dpDpuProgramSspp(kDpuDma0, 0u, 0u, sliceW, h, iova, stride, solidBlack);
+    uint32_t flush = (1u << 11) | (1u << 10) | (1u << 17);
     if (gDp.dpuDual) {
-        dpDpuProgramSspp(kDpuDma5, sliceW, sliceW, w - sliceW, h, iova, stride, solidBlack);
-        flush |= (1u << 14) | (1u << 20);
+        dpDpuProgramSspp(kDpuDma1, sliceW, sliceW, w - sliceW, h, iova, stride, solidBlack);
+        flush |= (1u << 12) | (1u << 20);
     }
     wr32(m, kDpuCtl1 + 0x018u, flush);
     gDp.dpuIova = iova;
     gDp.dpuStride = stride;
     ++gDp.dpuFlips;
     return true;
-}
-
-// Some starts sent only black until the next start, also with a white pipe (hardware, 2026-12-30). So start with an
-// almost black colour, see that the link's own CRC is not 0, then show the picture.
-bool dpDpuStartLocked(const Tb710fuDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
-    const uint32_t fill = gDp.dpuFill;
-    for (unsigned tries = 1;; ++tries) {
-        gDp.dpuFill = 0xff010101u;
-        const bool started = dpDpuStartOnceLocked(mode, iova, stride, solidBlack);
-        gDp.dpuFill = fill;
-        if (!started) return false;
-        // The CRC is of the last whole frame: let the first ones pass.
-        for (unsigned ms = 0; ms < 150 && rd32(gDp.mdss.va, kDpuIntf0 + 0x0acu) < 4u; ms += 5) IOSleep(5);
-        const bool pixels = rd32(gDp.dpLink.va, kDpSrcCrcRg) || rd32(gDp.dpLink.va, kDpSrcCrcB);
-        if (pixels || tries == 4) {
-            IOLog("TB710FU DP: start %u: %s\n", tries, pixels ? "pixels" : "still black");
-            return dpDpuFlipLocked(iova, stride, solidBlack);
-        }
-    }
 }
 
 bool dpDpuStartTestBarsLocked() {
@@ -2447,7 +2430,7 @@ void dpRunStepLocked(int cmd) {
         return;
     }
     if (cmd == 20 || cmd == 21) {
-        gDp.dpuFill = cmd == 20 ? 0xffffffffu : 0u;
+        gDp.dpuWhite = cmd == 20;
         gDp.stage = dpDpuFlipLocked(gDp.dpuIova, gDp.dpuStride, false) ? cmd * 10 + 1 : -(cmd * 10 + 1);
         return;
     }
@@ -2741,7 +2724,7 @@ void dpReport(char *out, size_t capacity) {
     append(out, capacity, pos, "dpu: on=%u mixers=%u %ux%u iova=%#x stride=%u flips=%u frames=%u line=%u underrun=%u flush=%#x layers=%#x/%#x fetch=%#x\n",
            gDp.dpuActive ? 1u : 0u, gDp.dpuDual ? 2u : 1u, gDp.dpuWidth, gDp.dpuHeight, gDp.dpuIova, gDp.dpuStride,
            gDp.dpuFlips, dpuReg(kDpuIntf0 + 0x0acu), dpuReg(kDpuIntf0 + 0x0b0u), dpuReg(kDpuIntf0 + 0x268u),
-           dpuReg(kDpuCtl1 + 0x018u), dpuReg(kDpuCtl1 + 0x0c8u), dpuReg(kDpuCtl1 + 0x0ccu), dpuReg(kDpuCtl1 + 0x0fcu));
+           dpuReg(kDpuCtl1 + 0x018u), dpuReg(kDpuCtl1 + 0x010u), dpuReg(kDpuCtl1 + 0x024u), dpuReg(kDpuCtl1 + 0x0fcu));
     append(out, capacity, pos, "diag %u: power=%#x status=%02x:%02x:%02x:%02x:%02x:%02x crc=%02x%02x/%02x%02x/%02x%02x\n",
            gDp.diagSeq, gDp.diagPwr, gDp.diag200[0], gDp.diag200[1], gDp.diag200[2], gDp.diag200[3], gDp.diag200[4],
            gDp.diag200[5], gDp.diagCrc[1], gDp.diagCrc[0], gDp.diagCrc[3], gDp.diagCrc[2], gDp.diagCrc[5], gDp.diagCrc[4]);
@@ -2943,7 +2926,7 @@ uint32_t tb710fu_dp_dpu_line(void) {
 
 bool tb710fu_dp_dpu_flush_pending(void) {
     if (!gDp.dpuActive || !gDp.mdss.va) return false;
-    const uint32_t mask = gDp.dpuDual ? ((1u << 13) | (1u << 14)) : (1u << 13);
+    const uint32_t mask = gDp.dpuDual ? ((1u << 11) | (1u << 12)) : (1u << 11);
     return (rd32(gDp.mdss.va, kDpuCtl1 + 0x018u) & mask) != 0u;
 }
 

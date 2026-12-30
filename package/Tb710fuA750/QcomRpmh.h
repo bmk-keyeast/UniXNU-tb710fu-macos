@@ -38,6 +38,10 @@ typedef struct {
 QcomRscLayout qcom_rsc_layout(uint32_t drv_id);
 unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses,
                                   const uint32_t *values, unsigned count, QcomRpmhWrite *writes, unsigned capacity);
+/* What APPS last asked of each resource, in the order first seen; address 0 is a free slot. */
+#define QCOM_RPMH_VOTES 40u
+typedef struct { uint32_t address, value; } QcomRpmhVote;
+extern volatile QcomRpmhVote qcom_rpmh_votes[QCOM_RPMH_VOTES];
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
 
 #ifdef __cplusplus
