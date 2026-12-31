@@ -2275,7 +2275,8 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
     __asm__ volatile("dsb sy" ::: "memory");
 
     volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
-    w[0] = 0xc0050000u | static_cast<uint32_t>(cmd);
+    // Linux dsi_cmd_dma_add: bit 31 last, bit 30 only for long packets. With it set the host waited for a payload.
+    w[0] = 0x80050000u | static_cast<uint32_t>(cmd);
     __asm__ volatile("dsb sy" ::: "memory");
 
     dsi1[0x0110u / 4u] = 3u;

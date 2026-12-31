@@ -19,6 +19,7 @@ extern "C" int armcpu_sleep_psci_control(int set, uint32_t value);
 extern "C" volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
+extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) __attribute__((weak_import));
 extern "C" int tb710fu_smem_words(uint16_t remote, uint16_t item, uint32_t *out, unsigned words) __attribute__((weak_import));
 
 namespace {
@@ -41,6 +42,33 @@ constexpr uint32_t kRisingToApps = 1u | (1u << 1) | (1u << 2) | (1u << 4) | (3u 
 uintptr_t gTlmm;
 uint32_t gPinCfg[kPins];
 bool gPinsSaved;
+
+// kern.tb710fu_sleep_parts: what else stops while the cluster is off.
+enum : int { kPartAoss = 1, kPartUsb = 2, kPartUfs = 4, kPartDisplay = 8, kPartBootVotes = 16 };
+int gParts;
+int gAossRc[2] = {-1, -1};
+uintptr_t gGcc, gDispCc, gGpuCc, gMdp;
+bool gDisplayStopped;
+uint32_t gIntfOn, gClockErrors;
+
+struct Clocks { const uint32_t *offsets; unsigned count; uint32_t stopped; };
+// gcc-sm8650.c / dispcc-sm8550.c CBCRs, in the order they stop; they start again in reverse.
+constexpr uint32_t kUsbClocks[] = {0x39028u, 0x39024u, 0x39018u, 0x3908cu, 0x39088u};
+constexpr uint32_t kUfsClocks[] = {0x77028u, 0x7702cu, 0x770ccu, 0x770b0u, 0x77074u, 0x77068u, 0x77018u, 0x770e4u, 0x77024u};
+constexpr uint32_t kPanelClocks[] = {0x8004u, 0x8008u, 0x802cu, 0x8034u, 0x8028u, 0x8030u, 0x8038u, 0x803cu, 0x8024u, 0x8018u, 0x800cu};
+constexpr uint32_t kDispAxiClock[] = {0x2700cu};
+Clocks gUsb = {kUsbClocks, 5, 0}, gUfs = {kUfsClocks, 9, 0}, gPanel = {kPanelClocks, 11, 0}, gDispAxi = {kDispAxiClock, 1, 0};
+// Buses the bootloader voted for and no driver here does (bcm-voter.c keepalive: 1,1 awake, nothing asleep).
+constexpr uint32_t kBootBuses[] = {0x50030u, 0x5003cu, 0x50040u, 0x50044u}; // CN0 QUP0 QUP1 QUP2
+constexpr uint32_t kBusKeepalive = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
+
+// Power domains read right before the cluster goes off (GDSCR bit 31 = on, bit 1 = hardware control).
+struct Domain { const char *name; uintptr_t *base; uint32_t offset; };
+const Domain kDomains[] = {{"pcie0", &gGcc, 0x6b004u}, {"pcie0phy", &gGcc, 0x6c000u}, {"pcie1", &gGcc, 0x8d004u},
+    {"pcie1phy", &gGcc, 0x8e000u}, {"usb", &gGcc, 0x39004u}, {"usbphy", &gGcc, 0x50018u}, {"ufs", &gGcc, 0x77004u},
+    {"ufsphy", &gGcc, 0x9e000u}, {"mdss", &gDispCc, 0x9000u}, {"gpucx", &gGpuCc, 0x9108u}, {"gpugx", &gGpuCc, 0x905cu}};
+constexpr unsigned kDomainCount = sizeof kDomains / sizeof kDomains[0];
+uint32_t gDomainState[kDomainCount];
 
 uint32_t rd(uintptr_t at) { return *reinterpret_cast<volatile uint32_t *>(at); }
 void wr(uintptr_t at, uint32_t v)
@@ -142,8 +170,64 @@ void pinsBack()
         if (!pinReserved(i) && (gPinCfg[i] & 1u)) wr(gTlmm + 0x1000u * i + kPinCfg, gPinCfg[i]);
 }
 
+void clocksStop(uintptr_t base, Clocks &c)
+{
+    for (unsigned i = 0; i < c.count; ++i) {
+        const uint32_t v = rd(base + c.offsets[i]);
+        if (!(v & 1u)) continue;
+        wr(base + c.offsets[i], v & ~1u);
+        c.stopped |= 1u << i;
+    }
+}
+
+void clocksStart(uintptr_t base, Clocks &c)
+{
+    for (unsigned i = c.count; i-- > 0;) {
+        if (!(c.stopped & (1u << i))) continue;
+        const uintptr_t at = base + c.offsets[i];
+        wr(at, rd(at) | 1u);
+        unsigned us = 0;
+        while ((rd(at) & (1u << 31)) && us < 500u) { IODelay(1); ++us; }
+        if (us == 500u) ++gClockErrors;
+    }
+    c.stopped = 0;
+}
+
+// The two DSI timing engines, then the clocks. The domain keeps its power, so every register keeps its value.
+// The panel is asleep by now (hw.tb710fu_panel_dark bit 1) and starts again from its own sleep-out.
+void displayStop()
+{
+    if (rd(gMdp + 0x34000u) & 1u) return; // INTF_0: an external display is running
+    gIntfOn = 0;
+    for (unsigned i = 1; i <= 2u; ++i) {
+        const uintptr_t intf = gMdp + 0x34000u + 0x1000u * i;
+        if (!(rd(intf) & 1u)) continue;
+        gIntfOn |= 1u << i;
+        wr(intf, 0u);
+    }
+    for (unsigned i = 1; i <= 2u; ++i)
+        for (unsigned us = 0; us < 20000u && (rd(gMdp + 0x34000u + 0x1000u * i + 0x26cu) & 1u); us += 10u) IODelay(10);
+    clocksStop(gDispCc, gPanel);
+    clocksStop(gGcc, gDispAxi);
+    gDisplayStopped = true;
+}
+
+void displayStart()
+{
+    if (!gDisplayStopped) return;
+    clocksStart(gGcc, gDispAxi);
+    clocksStart(gDispCc, gPanel);
+    for (unsigned i = 1; i <= 2u; ++i)
+        if (gIntfOn & (1u << i)) wr(gMdp + 0x34000u + 0x1000u * i, 1u);
+    wr(gMdp + 0x15110u, gIntfOn);  // CTL_INTF_FLUSH
+    wr(gMdp + 0x15018u, 1u << 31); // CTL_FLUSH, as in dsiApplyHfpDfps
+    gDisplayStopped = false;
+}
+
 bool voteSelected(unsigned i, uint32_t address)
 {
+    // The display's own bus and rail only while its clocks are stopped; dropping them under it resets the tablet.
+    if ((address == 0x50028u || address == 0x5002cu || address == 0x30080u) && !gDisplayStopped) return false;
     const uint32_t slave = (address >> 16) & 7u; // 3 rails (ARC), 5 buses (BCM); regulators (VRM) stay
     return (slave == 3u || slave == 5u) && i < 31u && ((gVotesMask >> i) & 1);
 }
@@ -158,11 +242,7 @@ void programSleepVotes(bool on)
         wr(base + l.wait_for_cmpl, 0u);
     }
     unsigned n = 0;
-    for (unsigned i = 0; on && i < QCOM_RPMH_VOTES && n < 2u * kCommands; ++i) {
-        const uint32_t address = __atomic_load_n(&qcom_rpmh_votes[i].address, __ATOMIC_ACQUIRE);
-        if (!address || !voteSelected(i, address)) continue;
-        const uint32_t wake = qcom_rpmh_votes[i].value;
-        const uint32_t sleep = ((address >> 16) & 7u) == 5u ? 1u << 30 : 0u; // bcm-voter.c: no bandwidth, commit
+    auto put = [&](uint32_t address, uint32_t sleep, uint32_t wake) {
         const uint32_t at = (n % kCommands) * l.cmd_stride;
         const uintptr_t s = gRsc + kTcs + (kSleepTcs + n / kCommands) * l.tcs_stride + at;
         const uintptr_t w = gRsc + kTcs + (kWakeTcs + n / kCommands) * l.tcs_stride + at;
@@ -173,7 +253,16 @@ void programSleepVotes(bool on)
         wr(w + l.cmd_addr, address);
         wr(w + l.cmd_data, wake);
         ++n;
+    };
+    for (unsigned i = 0; on && i < QCOM_RPMH_VOTES && n < 2u * kCommands; ++i) {
+        const uint32_t address = __atomic_load_n(&qcom_rpmh_votes[i].address, __ATOMIC_ACQUIRE);
+        if (!address || !voteSelected(i, address)) continue;
+        const uint32_t wake = qcom_rpmh_votes[i].value;
+        // Buses: bcm-voter.c, no bandwidth, commit. The display domain stays powered, so its rail keeps the lowest level.
+        put(address, ((address >> 16) & 7u) == 5u ? 1u << 30 : address == 0x30080u ? 1u : 0u, wake);
     }
+    for (unsigned i = 0; on && (gParts & kPartBootVotes) && i < 4u && n < 2u * kCommands; ++i)
+        put(kBootBuses[i], 1u << 30, kBusKeepalive);
     for (unsigned t = 0; t < 2u; ++t) {
         const unsigned count = n > t * kCommands ? (n - t * kCommands > kCommands ? kCommands : n - t * kCommands) : 0u;
         const uint32_t mask = (1u << count) - 1u;
@@ -205,6 +294,24 @@ int stateSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return gReady && armcpu_sleep_psci_control(1, static_cast<uint32_t>(v)) == 0 ? 0 : ENXIO;
 }
 
+int partsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int v = gParts;
+    const int err = sysctl_handle_int(oid, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 31) return EINVAL;
+    if (v && (!gGcc || !gDispCc || !gGpuCc || !gMdp)) return ENXIO;
+    if ((v & kPartAoss) && gAossRc[1] != 0) {
+        // The bootloader's own holds on the rails and the DDR; Linux gcc-sm8650.c clears the GDSC sleep votes.
+        if (!tb710fu_aoss_qmp_send) return ENXIO;
+        gAossRc[0] = tb710fu_aoss_qmp_send("{class: cx_mol, res: cx, val: off}", 1000u);
+        gAossRc[1] = tb710fu_aoss_qmp_send("{class: ddr_mol, res: ddr, val: off}", 1000u);
+        wr(gGcc + 0x52150u, 0u);
+    }
+    gParts = v;
+    return 0;
+}
+
 int statusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     constexpr size_t kBytes = 3072;
@@ -221,6 +328,9 @@ int statusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gReady, armcpu_sleep_deep[0], armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3], armcpu_sleep_deep[4],
         static_cast<int>(armcpu_sleep_deep[5]), armcpu_sleep_deep[7], st.entries, st.last_reason, st.last_intid, st.ticks,
         st.spurious, gLastWake, gKeyErrors, gLastProgrammed);
+    add("parts=%d aoss=%d/%d clock_errors=%u at sleep:", gParts, gAossRc[0], gAossRc[1], gClockErrors);
+    for (unsigned i = 0; i < kDomainCount; ++i) add(" %s=%u%s", kDomains[i].name, gDomainState[i] >> 31, gDomainState[i] & 2u ? "h" : "");
+    add("\n");
     if (gStats) {
         // qcom_stats.c rpmh_data: three 32-byte records at 0x48, the DDR table at 0xb8.
         for (unsigned i = 0; i < 3u; ++i) {
@@ -264,6 +374,8 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_state, CTLTYPE_INT | CTLFLAG_RW | CTL
             "TB710FU PSCI state while asleep (0 = shallow WFI)");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_votes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVotesMask, 0, intSysctl, "I",
             "TB710FU votes dropped while asleep (bit = index in tb710fu_sleep_status)");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_parts, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, partsSysctl, "I",
+            "TB710FU stopped while asleep: 1 AOSS holds, 2 USB clocks, 4 UFS clocks, 8 display, 16 bootloader buses");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gWakeAfter, 0, intSysctl, "I",
             "TB710FU wake the next sleep after this many seconds");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, statusSysctl, "A",
@@ -279,6 +391,10 @@ extern "C" void tb710fu_deep_start(int ponApid)
     gFrame = mapRegisters(0x17421000ull, 0x1000);
     gStats = mapRegisters(0x0c3f0000ull, 0x1000);
     gTlmm = mapRegisters(0x0f100000ull, 0x1000ull * kPins);
+    gGcc = mapRegisters(0x00100000ull, 0xb0000);
+    gDispCc = mapRegisters(0x0af00000ull, 0x10000);
+    gGpuCc = mapRegisters(0x03d90000ull, 0xa000);
+    gMdp = mapRegisters(0x0ae01000ull, 0x40000);
     if (!gChannel || !gRsc || !gFrame || !gTlmm) {
         printf("TB710FU sleep: deep sleep not available (channel=%d rsc=%d frame=%d tlmm=%d)\n", gChannel != 0,
                gRsc != 0, gFrame != 0, gTlmm != 0);
@@ -301,7 +417,13 @@ extern "C" void tb710fu_deep_prepare(bool coverClosed)
     pinsForSleep(coverClosed);
     keyIrqArm(true);
     if (gWakeAfter) frameTimer(gWakeAfter);
-    if (gVotesMask && armcpu_sleep_psci_control(0, 0) > 0) programSleepVotes(true);
+    if (armcpu_sleep_psci_control(0, 0) <= 0) return;
+    if (gParts & kPartDisplay) displayStop();
+    if (gParts & kPartUsb) clocksStop(gGcc, gUsb);
+    if (gParts & kPartUfs) clocksStop(gGcc, gUfs);
+    if (gParts)
+        for (unsigned i = 0; i < kDomainCount; ++i) gDomainState[i] = rd(*kDomains[i].base + kDomains[i].offset);
+    if (gVotesMask || (gParts & kPartBootVotes)) programSleepVotes(true);
 }
 
 // 1 power key, 2 timer, 3 cover opened, 0 none of them.
@@ -327,6 +449,9 @@ extern "C" void tb710fu_deep_restore(void)
 {
     if (!gReady) return;
     programSleepVotes(false);
+    clocksStart(gGcc, gUfs);
+    clocksStart(gGcc, gUsb);
+    displayStart();
     frameTimer(0);
     keyIrqArm(false);
     pinsBack();

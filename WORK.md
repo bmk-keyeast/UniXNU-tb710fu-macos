@@ -355,6 +355,7 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 리셋된 조합: `0x40000004`; `0x4100c344` + BCM 전부(mxc는 남김); 위의 정상 조합 + MM0·MM1. `UniXNU/UniXNU-sheng#389`도 DDR BCM은 mxc와 함께 내리고 MM0은 MDSS GDSC가 꺼졌을 때만 내린다.
   - 리셋 시각은 안드로이드의 `ipc_logging/pmic_pon`과 `qcom_stats`의 카운터로 맞춰 봤다. PMIC 기록은 모두 PS_HOLD/HARD_RESET이라 원인은 말해 주지 않는다.
   - 자원 이름은 안드로이드 `/sys/kernel/debug/cmd-db`에서 읽는다.
+  - deep3 단계 시험(실기): 패널 28/10/11/29 모두 rc 1. 절전 + parts 1 → 17 → 25 정상(`clock_errors=0`, aoss 0/0). + MM0·MM1·mmcx → 리셋, 안드로이드로 복귀. 이 표는 버린다.
 
 ## 6. 아직 모르는 것
 

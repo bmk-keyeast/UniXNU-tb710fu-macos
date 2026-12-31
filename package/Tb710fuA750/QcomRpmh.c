@@ -59,6 +59,7 @@ volatile QcomRpmhVote qcom_rpmh_votes[QCOM_RPMH_VOTES];
 
 static void remember(uint32_t address, uint32_t value)
 {
+    if (((address >> 16) & 7u) == 4u) return; /* regulators are never dropped */
     for (unsigned i = 0; i < QCOM_RPMH_VOTES; ++i) {
         uint32_t seen = 0;
         if (!__atomic_compare_exchange_n(&qcom_rpmh_votes[i].address, &seen, address, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
