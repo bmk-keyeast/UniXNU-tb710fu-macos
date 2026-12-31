@@ -59,7 +59,8 @@ constexpr uint32_t kPanelClocks[] = {0x8004u, 0x8008u, 0x802cu, 0x8034u, 0x8028u
 constexpr uint32_t kDispAxiClock[] = {0x2700cu};
 Clocks gUsb = {kUsbClocks, 5, 0}, gUfs = {kUfsClocks, 9, 0}, gPanel = {kPanelClocks, 11, 0}, gDispAxi = {kDispAxiClock, 1, 0};
 // Buses the bootloader voted for and no driver here does (bcm-voter.c keepalive: 1,1 awake, nothing asleep).
-constexpr uint32_t kBootBuses[] = {0x50030u, 0x5003cu, 0x50040u, 0x50044u}; // CN0 QUP0 QUP1 QUP2
+// QUP0-2 stay up: the Pogo keyboard is on QUP1 and was mute after a sleep that dropped them.
+constexpr uint32_t kBootBuses[] = {0x50030u}; // CN0
 constexpr uint32_t kBusKeepalive = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
 
 // Power domains read right before the cluster goes off (GDSCR bit 31 = on, bit 1 = hardware control).
@@ -261,7 +262,7 @@ void programSleepVotes(bool on)
         // Buses: bcm-voter.c, no bandwidth, commit. The display domain stays powered, so its rail keeps the lowest level.
         put(address, ((address >> 16) & 7u) == 5u ? 1u << 30 : address == 0x30080u ? 1u : 0u, wake);
     }
-    for (unsigned i = 0; on && (gParts & kPartBootVotes) && i < 4u && n < 2u * kCommands; ++i)
+    for (unsigned i = 0; on && (gParts & kPartBootVotes) && i < sizeof kBootBuses / sizeof kBootBuses[0] && n < 2u * kCommands; ++i)
         put(kBootBuses[i], 1u << 30, kBusKeepalive);
     for (unsigned t = 0; t < 2u; ++t) {
         const unsigned count = n > t * kCommands ? (n - t * kCommands > kCommands ? kCommands : n - t * kCommands) : 0u;
