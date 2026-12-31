@@ -72,6 +72,9 @@ typedef struct {
 /* Result readiness fields are observations, never current-running assertions:
  * a later failure may already have reasserted reset. */
 ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *,const ShengGmuConfig *,ShengGmuResult *);
+/* The same after a slumber, CX and the SMMU having stayed up: the caller put the CM3 back in reset and woke the RSC.
+ * Reloads the TCMs and empties the HFI queues; the RSC setup and the firmware in memory are still there. */
+ShengGmuStatus ShengGmuRestartHfi(ShengGmuDevice *,const ShengGmuConfig *,ShengGmuResult *);
 
 typedef struct {
     unsigned polls_per_command,wait_interval_us;

@@ -49,7 +49,7 @@
 #define REG_RSCC_HIDDEN_TCS_CMD0_DATA    UINT32_C(0x000e)
 #define REG_RSCC_OVERRIDE_START_ADDR     UINT32_C(0x0100)
 #define REG_RSCC_SEQ_BUSY_DRV0           UINT32_C(0x0101)
-#define REG_RSCC_SEQ_MEM_0_DRV0          UINT32_C(0x0180)
+#define REG_RSCC_SEQ_MEM_0_DRV0          UINT32_C(0x0154) /* A740/A750; 0x0180 on the older A7xx */
 #define REG_CX_MISC_TCM_RET_CNTL         UINT32_C(0x0039)
 #define REG_GBIF_QSB_SIDE0               UINT32_C(0x3c03)
 #define REG_GBIF_HALT                    UINT32_C(0x3c45)
@@ -108,17 +108,17 @@ static const ShengGmuSetupWrite sheng_gmu_rsc_setup[SHENG_GMU_RSC_SETUP_COUNT] =
     {1, 0x0034u, 0x00000000u},
     {1, 0x0040u, 0x00000000u},
     {1, 0x003cu, 0x00000000u},
-    {1, 0x0048u, 0x80000000u},
+    {1, 0x0048u, 0x80000021u},
     {1, 0x0044u, 0x00000000u},
     {1, 0x0400u, 0x00000000u},
     {1, 0x0020u, 0x00004520u},
     {1, 0x0024u, 0x00004510u},
     {1, 0x0028u, 0x00004514u},
-    {1, 0x0600u, 0xeaaae5a0u},
-    {1, 0x0604u, 0xe1a1ebabu},
-    {1, 0x0608u, 0xa2e0a581u},
-    {1, 0x060cu, 0xecac82e2u},
-    {1, 0x0610u, 0x0020edadu},
+    {1, 0x0550u, 0xeaaae5a0u},
+    {1, 0x0554u, 0xe1a1ebabu},
+    {1, 0x0558u, 0xa2e0a581u},
+    {1, 0x055cu, 0xecac82e2u},
+    {1, 0x0560u, 0x0020edadu},
     {2, 0x4520u, 0x00000000u},
     {2, 0x4500u, 0x80000001u},
 };

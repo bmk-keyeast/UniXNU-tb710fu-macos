@@ -403,6 +403,12 @@ char gRepCp[260] = "not-run";
 char gRepZap[240] = "not-run";
 char gRepClientVm[220] = "not-run";
 char gRepGraphics[220] = "not-run";
+char gRepSleep[260] = "not-run";
+
+AdrenoHfiStartupConfig gHfiStartup{}; // what the GMU was started with, sent again after a slumber
+bool gGpuSlumber = false;             // the GPU is off, or was asked to be, until tb710fu_a750_wake()
+bool gRscAsleep = false;              // the GPU's RSC finished its sleep sequence
+bool gGpuPolled = false;              // one core, interrupts masked: nothing may sleep
 
 NativeAdrenoAbiDeviceInfo gDeviceInfo{
     0x43051401u, 3u << 20, 0x01000000ull, 0x1fffffffff000ull,
@@ -904,7 +910,7 @@ AdrenoHfiStatus hfiExchange(unsigned id, const uint32_t *data, size_t words,
     if (st != AdrenoHfiSuccess) return st;
     uint32_t reply[16];
     size_t replyWords = 0;
-    for (unsigned poll = 0; poll < 1005 && mach_absolute_time() < deadline; ++poll) {
+    for (unsigned poll = 0; poll < (gGpuPolled ? 50000u : 1005u) && mach_absolute_time() < deadline; ++poll) {
         uint32_t intr = 0;
         if (!hfiHealthy() || hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr))
             return AdrenoHfiWaitError;
@@ -921,10 +927,66 @@ AdrenoHfiStatus hfiExchange(unsigned id, const uint32_t *data, size_t words,
         }
         /* GMU HFI replies typically arrive in 10-50 us; brief micro-spin avoids
          * a 1+ ms scheduler sleep on every GPU DVFS frequency vote. */
-        if (poll < 5u) IODelay(20);
+        if (poll < 5u || gGpuPolled) IODelay(20);
         else IOSleep(1);
     }
     return AdrenoHfiTimeout;
+}
+
+ShengGmuConfig gmuConfig()
+{
+    auto memOf = [](unsigned idx) -> ShengGmuMemory {
+        return {static_cast<volatile uint32_t *>(gGmuBuffers[idx].cpu), kGmuExtents[idx].bytes, kGmuExtents[idx].iova};
+    };
+    return {
+        SHENG_GMU_CHIP_ID, gFwGmu.data, gFwGmu.bytes,
+        memOf(0), memOf(1), memOf(4), memOf(2), memOf(3),
+        SHENG_GMU_STARTUP_TIMEOUT_US / 100u,
+    };
+}
+
+AdrenoHfiStatus sendHfiStartup(unsigned &ackMask, uint32_t &hdr, uint32_t &err)
+{
+    const auto &hfiCfg = gHfiStartup;
+    uint32_t payload[160] = {};
+    size_t n = 0;
+    payload[n++] = 0u;
+    payload[n++] = 1u; // HFI_TABLE_GPU_PERF
+    payload[n++] = hfiCfg.gpu_count;
+    payload[n++] = 3u;
+    for (unsigned i = 0; i < hfiCfg.gpu_count; ++i) {
+        payload[n++] = hfiCfg.gpu[i].vote;
+        payload[n++] = UINT32_MAX;
+        payload[n++] = static_cast<uint32_t>(hfiCfg.gpu[i].hz / 1000u);
+    }
+    payload[n++] = hfiCfg.gmu_count;
+    payload[n++] = 2u;
+    for (unsigned i = 0; i < hfiCfg.gmu_count; ++i) {
+        payload[n++] = hfiCfg.gmu[i].vote;
+        payload[n++] = static_cast<uint32_t>(hfiCfg.gmu[i].hz / 1000u);
+    }
+    AdrenoHfiStatus x = hfiExchange(15u, payload, n, hdr, err);
+    if (x == AdrenoHfiSuccess) ackMask |= 1u << 1;
+    const AdrenoHfiStartupStage nextStages[] = {
+        AdrenoHfiStageBandwidth,
+        AdrenoHfiStageAcdEnable,
+        AdrenoHfiStageAcdTable,
+        AdrenoHfiStageCoreStart,
+        AdrenoHfiStageStart
+    };
+    for (const auto stage : nextStages) {
+        if (x != AdrenoHfiSuccess) break;
+        if ((stage == AdrenoHfiStageAcdEnable || stage == AdrenoHfiStageAcdTable) && !hfiCfg.acd_enable_mask) continue;
+        uint32_t msgId = 0;
+        if (AdrenoHfiStartupEncode(&hfiCfg, stage, &msgId, payload, 160, &n) != AdrenoHfiStartupSuccess) {
+            x = AdrenoHfiInvalid;
+            break;
+        }
+        x = hfiExchange(msgId, payload, n, hdr, err);
+        if (x == AdrenoHfiSuccess) ackMask |= 1u << static_cast<unsigned>(stage);
+    }
+    if (x == AdrenoHfiSuccess && !hfiHealthy()) x = AdrenoHfiWaitError;
+    return x;
 }
 
 int stageGmuFirmwareAndHfi()
@@ -954,14 +1016,7 @@ int stageGmuFirmwareAndHfi()
     };
     gGmuDevice.services.wait_us = [](void *, unsigned us) { IODelay(us); return 0; };
 
-    auto memOf = [](unsigned idx) -> ShengGmuMemory {
-        return {static_cast<volatile uint32_t *>(gGmuBuffers[idx].cpu), kGmuExtents[idx].bytes, kGmuExtents[idx].iova};
-    };
-    const ShengGmuConfig cfg{
-        SHENG_GMU_CHIP_ID, gFwGmu.data, gFwGmu.bytes,
-        memOf(0), memOf(1), memOf(4), memOf(2), memOf(3),
-        SHENG_GMU_STARTUP_TIMEOUT_US / 100u,
-    };
+    const ShengGmuConfig cfg = gmuConfig();
     if (hfiCoreWrite32(REG_GMU_CM3_SYSRESET, 1u)) return -4;
     ShengGmuResult res{};
     const ShengGmuStatus st = ShengGmuLoadAndStartHfi(&gGmuDevice, &cfg, &res);
@@ -1037,46 +1092,10 @@ int stageGmuFirmwareAndHfi()
         hfiCfg.acd_stride = 0u;
         memset(hfiCfg.acd_data, 0, sizeof(hfiCfg.acd_data));
     }
-    uint32_t payload[160] = {};
-    size_t n = 0;
-    payload[n++] = 0u;
-    payload[n++] = 1u; // HFI_TABLE_GPU_PERF
-    payload[n++] = hfiCfg.gpu_count;
-    payload[n++] = 3u;
-    for (unsigned i = 0; i < hfiCfg.gpu_count; ++i) {
-        payload[n++] = hfiCfg.gpu[i].vote;
-        payload[n++] = UINT32_MAX;
-        payload[n++] = static_cast<uint32_t>(hfiCfg.gpu[i].hz / 1000u);
-    }
-    payload[n++] = hfiCfg.gmu_count;
-    payload[n++] = 2u;
-    for (unsigned i = 0; i < hfiCfg.gmu_count; ++i) {
-        payload[n++] = hfiCfg.gmu[i].vote;
-        payload[n++] = static_cast<uint32_t>(hfiCfg.gmu[i].hz / 1000u);
-    }
+    gHfiStartup = hfiCfg;
     uint32_t hdr = 0, err = 0;
     unsigned ackMask = 0;
-    AdrenoHfiStatus x = hfiExchange(15u, payload, n, hdr, err);
-    if (x == AdrenoHfiSuccess) ackMask |= 1u << 1;
-    const AdrenoHfiStartupStage nextStages[] = {
-        AdrenoHfiStageBandwidth,
-        AdrenoHfiStageAcdEnable,
-        AdrenoHfiStageAcdTable,
-        AdrenoHfiStageCoreStart,
-        AdrenoHfiStageStart
-    };
-    for (const auto stage : nextStages) {
-        if (x != AdrenoHfiSuccess) break;
-        if ((stage == AdrenoHfiStageAcdEnable || stage == AdrenoHfiStageAcdTable) && !hfiCfg.acd_enable_mask) continue;
-        uint32_t msgId = 0;
-        if (AdrenoHfiStartupEncode(&hfiCfg, stage, &msgId, payload, 160, &n) != AdrenoHfiStartupSuccess) {
-            x = AdrenoHfiInvalid;
-            break;
-        }
-        x = hfiExchange(msgId, payload, n, hdr, err);
-        if (x == AdrenoHfiSuccess) ackMask |= 1u << static_cast<unsigned>(stage);
-    }
-    if (x == AdrenoHfiSuccess && !hfiHealthy()) x = AdrenoHfiWaitError;
+    const AdrenoHfiStatus x = sendHfiStartup(ackMask, hdr, err);
     snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u bin=%u acd=%u/%04x qmp=%d",
              x, ackMask, ver, hdr, err, hfiCfg.gpu_count, gGpuSpeedBin,
              hfiCfg.acd_count, hfiCfg.acd_enable_mask, acdQmpRc);
@@ -1095,8 +1114,9 @@ IOReturn stageGxPowerUp()
     constexpr uint32_t kGxPwrUp = 1u << 16;
     constexpr uint32_t kOobSet  = 1u << 30;
     constexpr uint32_t kOobAck  = 1u << 31;
-    IOMemoryMap *cc = mapMmio(kGpuCcBase, kGpuCcBytes);
-    if (!cc || !hfiHealthy()) { OSSafeReleaseNULL(cc); return kIOReturnNotReady; }
+    static IOMemoryMap *cc; // kept: the wake path cannot map
+    if (!cc) cc = mapMmio(kGpuCcBase, kGpuCcBytes);
+    if (!cc || !hfiHealthy()) return kIOReturnNotReady;
     const uintptr_t base = cc->getVirtualAddress();
     const uint32_t gxBefore = mmioRead32(base, kGxCfgGdsc);
     unsigned bw = 0;
@@ -1105,14 +1125,12 @@ IOReturn stageGxPowerUp()
     uint32_t hdr = 0, err = 0;
     const AdrenoHfiStatus vst = hfiExchange(30u, vote, 3u, hdr, err);
     if (vst != AdrenoHfiSuccess) {
-        cc->release();
         snprintf(gRepGx, sizeof(gRepGx), "fail vote=%u err=%08x", vst, err);
         return kIOReturnIOError;
     }
     uint32_t intr = 0;
     if (hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr) || (intr & kOobAck) ||
         hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET, kOobSet)) {
-        cc->release();
         return kIOReturnIOError;
     }
     IOReturn kr = kIOReturnTimeout;
@@ -1131,7 +1149,6 @@ IOReturn stageGxPowerUp()
         }
         IODelay(100);
     }
-    cc->release();
     (void)hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR, kOobAck);
     // Keep OOB GPU_SET held while GPU/graphics stays active.
     snprintf(gRepGx, sizeof(gRepGx), "kr=%08x before=%08x during=%08x fence=%08x intr=%08x",
@@ -1304,6 +1321,12 @@ void activateLlccSlice(GpuLlccSliceState &s, unsigned slice, bool tableWalk)
 
 void configureGpuSystemCache()
 {
+    if (gGpuPolled) { // after a slumber the LLCC still holds its slices
+        if (gLlccGfx.stage < 4u) return;
+        (void)cpWrite32(&gGmuDevice.io, TB_CP_GBIF_SCACHE_CNTL1, gLlccGfx.route[1]);
+        (void)cpWrite32(&gGmuDevice.io, TB_CP_GBIF_SCACHE_CNTL0, gLlccGfx.route[0]);
+        return;
+    }
     uint32_t enabled = 1u;
     PE_parse_boot_argn("gpu-system-cache", &enabled, sizeof(enabled));
     if (enabled != 1u) return;
@@ -2122,6 +2145,59 @@ void dcvsWorker(void *, wait_result_t)
     thread_terminate(current_thread());
 }
 
+// ---- GPU off while the system sleeps ----
+// Linux a6xx_gmu_stop()/a6xx_gmu_resume(), with the CX domain, its clocks and the SMMU left up. The GMU itself drops
+// GX, its rail and its bus votes; nothing here writes a regulator. Not IFPC: GX never goes off while the system runs.
+constexpr uint32_t kRscReq = 0x23b07u, kRscAck = 0x23b08u, kAoIrqClear = 0x23b04u, kCxBusy = 0x23b0cu, kPowerCounters = 0x1f840u;
+
+template <typename Read> bool pollUntil(Read done)
+{
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if (done()) return true;
+        IODelay(10);
+    }
+    return false;
+}
+
+bool rscRead(uint32_t reg, uint32_t &value)
+{
+    auto &io = gGmuDevice.io;
+    return !io.read32(io.cookie, ShengGmuRscc, reg * 4u, &value) && value != UINT32_MAX;
+}
+
+const char *gpuPowerUp()
+{
+    uint32_t v = 0;
+    auto &io = gGmuDevice.io;
+    if (gRscAsleep &&
+        (hfiCoreWrite32(kRscReq, 2u) ||
+         !pollUntil([&] { return !hfiCoreRead32(kRscAck, v) && v != UINT32_MAX && (v & 2u); }) ||
+         !pollUntil([&] { return rscRead(REG_RSCC_SEQ_BUSY_DRV0, v) && v == 0u; }) || hfiCoreWrite32(kRscReq, 0u)))
+        return "rsc";
+    gRscAsleep = false;
+    if (hfiCoreWrite32(kAoIrqClear, UINT32_MAX) || hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR, UINT32_MAX)) return "irq";
+    const ShengGmuConfig cfg = gmuConfig();
+    ShengGmuResult res{};
+    if (ShengGmuRestartHfi(&gGmuDevice, &cfg, &res) != ShengGmuSuccess) return "gmu";
+    unsigned ack = 0;
+    uint32_t hdr = 0, err = 0;
+    if (sendHfiStartup(ack, hdr, err) != AdrenoHfiSuccess) return "hfi";
+    const uint32_t bcl[3] = {11u, 1u, 1u};
+    if (gDcvsBcl == 1u && (hfiExchange(11u, bcl, 3u, hdr, err) != AdrenoHfiSuccess || err)) return "bcl";
+    if (stageGxPowerUp() != kIOReturnSuccess) return "gx";
+    if (initializeCp(true, gCpRing.lastSubmitted()) != kIOReturnSuccess) return "cp";
+    uint32_t mode[2] = {};
+    if (AdrenoPM4Type7(0x66u, 1u, mode) != AdrenoPM4Success || gCpRing.submitUnfenced(mode, 2u) ||
+        gCpRing.idle(&kRingClock, 20000u))
+        return "secure";
+    if (hfiCoreWrite32(kPowerCounters, 1u) || cpWrite32(&io, TB_CP_RBBM_INT_CLEAR_CMD, TB_CP_A750_GPU_IRQ_MASK) ||
+        cpWrite32(&io, TB_CP_RBBM_INT_0_MASK, TB_CP_A750_GPU_IRQ_MASK) || io.barrier(io.cookie))
+        return "unmask";
+    // The governor thread still believes in the level it voted last.
+    const uint32_t level = native_gpu_dcvs[1];
+    return level > 1u && !sendDcvsVote(level) ? "level" : nullptr;
+}
+
 // ---- Stage 13: Publish NativeAdrenoGpu + AGXAccelerator ----
 IOReturn stagePublishGraphics()
 {
@@ -2229,6 +2305,63 @@ IOReturn stagePublishGraphics()
 }
 
 } // namespace
+
+// Both run on the boot core alone with interrupts masked (Tb710fuDeepSleep.cpp): no locks, maps or printf.
+extern "C" void tb710fu_a750_sleep(void)
+{
+    uint32_t sub = 0, ret = 0, v = 0, rsc = 0;
+    unsigned bw = 0;
+    // A thread frozen inside a submission or a GMU message, or work still running: the GPU stays on this time.
+    const bool quiet = gGraphicsLive && !gGpuSlumber && !gSubmit.preemption() && !gGmuDevice.hfi.pending_header &&
+                       !gGpuResetting && hfiHealthy() && native_adreno_fences(&sub, &ret) && sub == ret &&
+                       gCpRing.idle(&kRingClock, 1000u) == kIOReturnSuccess;
+    if (!quiet) {
+        snprintf(gRepSleep, sizeof(gRepSleep), "stayed on: live=%u fences=%u:%u hfi=%08x", gGraphicsLive ? 1u : 0u, sub, ret,
+                 gGmuDevice.hfi.pending_header);
+        return;
+    }
+    auto &io = gGmuDevice.io;
+    gGpuPolled = true;
+    gGpuSlumber = true;
+    (void)armcpu_spi_mask(kGpuIrqSpi, true);
+    (void)cpWrite32(&io, TB_CP_RBBM_INT_0_MASK, 0u);
+    const IOReturn halt = gCpRing.busHalt(false, 100000u);
+    (void)hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET, 1u << 31); // gives the GPU_SET hold of stageGxPowerUp() back
+    (void)hfiCoreWrite32(kPowerCounters, 0u);
+    const uint32_t level = ShengGmuPerfVote(1u, &bw);
+    const uint32_t slumber[2] = {bw, level}; // HFI_H2F_MSG_PREPARE_SLUMBER
+    uint32_t hdr = 0, err = 0;
+    const AdrenoHfiStatus st = hfiExchange(33u, slumber, 2u, hdr, err);
+    (void)hfiCoreWrite32(REG_GMU_AO_AHB_FENCE_CTRL, 0u);
+    const bool idle = pollUntil([&] { return !hfiCoreRead32(kCxBusy, v) && !(v & (1u << 23)); });
+    (void)hfiCoreWrite32(REG_GMU_CM3_SYSRESET, 1u);
+    (void)hfiCoreWrite32(kRscReq, 1u);
+    gRscAsleep = pollUntil([&] { return rscRead(REG_GPU_RSCC_RSC_STATUS0_DRV0, rsc) && (rsc & (1u << 16)); });
+    (void)hfiCoreWrite32(kRscReq, 0u);
+    snprintf(gRepSleep, sizeof(gRepSleep), "off: halt=%x slumber=%u/%x idle=%u/%08x rsc=%u/%08x", halt, st, err,
+             idle ? 1u : 0u, v, gRscAsleep ? 1u : 0u, rsc);
+}
+
+extern "C" void tb710fu_a750_wake(void)
+{
+    if (!gGpuSlumber) return;
+    const uint64_t start = kRingClock.now_us(nullptr);
+    const char *failed = gpuPowerUp();
+    const char *first = failed;
+    if (failed) { // once more from a stopped GMU
+        (void)hfiCoreWrite32(REG_GMU_CM3_SYSRESET, 1u);
+        gGmuDevice.poisoned = 0u;
+        failed = gpuPowerUp();
+    }
+    gGpuPolled = false;
+    gGpuSlumber = false;
+    if (!failed) (void)armcpu_spi_mask(kGpuIrqSpi, false);
+    const size_t n = strlen(gRepSleep);
+    snprintf(gRepSleep + n, sizeof(gRepSleep) - n, " | on: %s first=%s us=%u", failed ? failed : "ok", first ? first : "ok",
+             static_cast<uint32_t>(kRingClock.now_us(nullptr) - start));
+}
+
+extern "C" const char *tb710fu_a750_sleep_report(void) { return gRepSleep; }
 
 extern "C" void tb710fu_a750_prepare_firmware(void)
 {

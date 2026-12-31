@@ -20,6 +20,9 @@ extern "C" volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
 extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) __attribute__((weak_import));
+extern "C" void tb710fu_a750_sleep(void);
+extern "C" void tb710fu_a750_wake(void);
+extern "C" const char *tb710fu_a750_sleep_report(void);
 extern "C" int tb710fu_smem_words(uint16_t remote, uint16_t item, uint32_t *out, unsigned words) __attribute__((weak_import));
 
 namespace {
@@ -44,7 +47,7 @@ uint32_t gPinCfg[kPins];
 bool gPinsSaved;
 
 // kern.tb710fu_sleep_parts: what else stops while the cluster is off.
-enum : int { kPartAoss = 1, kPartUsb = 2, kPartUfs = 4, kPartDisplay = 8, kPartBootVotes = 16 };
+enum : int { kPartAoss = 1, kPartUsb = 2, kPartUfs = 4, kPartDisplay = 8, kPartBootVotes = 16, kPartGpu = 32 };
 int gParts;
 int gAossRc[2] = {-1, -1};
 uintptr_t gGcc, gDispCc, gGpuCc, gMdp;
@@ -300,7 +303,7 @@ int partsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     int v = gParts;
     const int err = sysctl_handle_int(oid, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || v > 31) return EINVAL;
+    if (v < 0 || v > 63) return EINVAL;
     if (v && (!gGcc || !gDispCc || !gGpuCc || !gMdp)) return ENXIO;
     if ((v & kPartAoss) && gAossRc[1] != 0) {
         // The bootloader's own holds on the rails and the DDR; Linux gcc-sm8650.c clears the GDSC sleep votes.
@@ -331,7 +334,7 @@ int statusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         st.spurious, gLastWake, gKeyErrors, gLastProgrammed);
     add("parts=%d aoss=%d/%d clock_errors=%u at sleep:", gParts, gAossRc[0], gAossRc[1], gClockErrors);
     for (unsigned i = 0; i < kDomainCount; ++i) add(" %s=%u%s", kDomains[i].name, gDomainState[i] >> 31, gDomainState[i] & 2u ? "h" : "");
-    add("\n");
+    add("\ngpu %s\n", tb710fu_a750_sleep_report());
     if (gStats) {
         // qcom_stats.c rpmh_data: three 32-byte records at 0x48, the DDR table at 0xb8.
         for (unsigned i = 0; i < 3u; ++i) {
@@ -376,7 +379,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_state, CTLTYPE_INT | CTLFLAG_RW | CTL
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_votes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVotesMask, 0, intSysctl, "I",
             "TB710FU votes dropped while asleep (bit = index in tb710fu_sleep_status)");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_parts, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, partsSysctl, "I",
-            "TB710FU stopped while asleep: 1 AOSS holds, 2 USB clocks, 4 UFS clocks, 8 display, 16 bootloader buses");
+            "TB710FU stopped while asleep: 1 AOSS holds, 2 USB clocks, 4 UFS clocks, 8 display, 16 bootloader buses, 32 GPU");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gWakeAfter, 0, intSysctl, "I",
             "TB710FU wake the next sleep after this many seconds");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, statusSysctl, "A",
@@ -419,6 +422,7 @@ extern "C" void tb710fu_deep_prepare(bool coverClosed)
     keyIrqArm(true);
     if (gWakeAfter) frameTimer(gWakeAfter);
     if (armcpu_sleep_psci_control(0, 0) <= 0) return;
+    if (gParts & kPartGpu) tb710fu_a750_sleep();
     if (gParts & kPartDisplay) displayStop();
     if (gParts & kPartUsb) clocksStop(gGcc, gUsb);
     if (gParts & kPartUfs) clocksStop(gGcc, gUfs);
@@ -453,6 +457,7 @@ extern "C" void tb710fu_deep_restore(void)
     clocksStart(gGcc, gUfs);
     clocksStart(gGcc, gUsb);
     displayStart();
+    tb710fu_a750_wake();
     frameTimer(0);
     keyIrqArm(false);
     pinsBack();
