@@ -357,6 +357,7 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 자원 이름은 안드로이드 `/sys/kernel/debug/cmd-db`에서 읽는다.
   - deep3 단계 시험(실기): 패널 28/10/11/29 모두 rc 1. 절전 + parts 1 → 17 → 25 정상(`clock_errors=0`, aoss 0/0). + MM0·MM1·mmcx → 리셋, 안드로이드로 복귀. 이 표는 버린다.
   - deep4·deep5(실기): GPU 끄기. deep4는 GX 꺼짐, RSC 실패(`rsc=0/01000006`), 다시 켜기 실패로 WindowServer가 멈춰 재부팅. RSC 표를 리눅스 값으로 고친 deep5는 parts 32, 41에서 첫 시도에 켜짐. 부팅 직후 화면의 자홍 줄은 부팅 표시이고 로그인 화면에서 사라진다(사용자 확인).
+  - 원본 병합 merge1(실기, 2027-01-01): 충전 중 타이머 절전 4회 정상. `inl`만 늘고 `pd=0`(CPU 문맥을 잃지 않는 PSCI 반환), `apss` 21.7 s, `cxsd`·`ddr`·`aosd`는 0. USB·PCIe0·UFS·GPU CX GDSC가 켜져 있었다.
 
 ## 6. 아직 모르는 것
 
