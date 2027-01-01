@@ -218,7 +218,7 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - (정정) 백그라운드 분석 서비스는 꺼지지 않았다. SIP가 launchctl bootout을 막고(rc 150), 재부팅 뒤 모두 다시 돈다. 전에 "19개 껐다"는 기록은 스크립트가 오류를 버리고 무조건 off를 찍은 것.
   - `slot-b-6g-tp` 실기 확인: 부팅, 버튼 누른 채 끌기 정상.
   - 화면 키보드 수정(7faa1c2): CGEvent 플래그만 세우면 ⌘가 세션에 남는다 → 수정 키를 실제 키로 누르고 뗀다. 누름/뗌을 동시에 보내면 스페이스·화살표가 다음 키까지 밀린다 → 터치에 맞춰 보낸다. JXA에서 NSInteger는 문자열로 온다(=== 비교 금지). 시험은 `--detached`로 띄우고 TextEdit 글자를 AX로 읽어 확인.
-  - 원격 로그인이 재부팅마다 꺼지는 원인: BootWatchdogPolicy.c가 부팅 때마다 launchd의 disabled.plist를 비우고 새로 씀 → 저장된 항목을 병합하도록 수정(tests/test_boot_policy_merge.py), 실기 미검증.
+  - 원격 로그인이 재부팅마다 꺼지는 원인: BootWatchdogPolicy.c가 부팅 때마다 launchd의 disabled.plist를 비우고 새로 씀 → 저장된 항목을 병합하도록 수정. 2027-01-01부터는 원본의 같은 기능을 쓴다.
   - 코어별 속도(같은 작업): X4(cpu5) 26 ms, A720 35 ms. 바쁜 스레드 하나가 X4에 있는 시간은 약 14 %뿐. choose_processor가 직전 코어가 비어 있으면 선호 마스크를 보기 전에 그 코어를 돌려주기 때문 → 0023에서 나머지 P코어에 perfcontrol_cpu_migration_bitmask 설정, 실기 미검증.
   - 로그인 화면에 있는 동안 audiomxd가 audioaccessoryd(사용자 세션에서만 뜸)에 쉬지 않고 재접속해 코어 하나쯤을 쓴다(부팅당 수천~수만 회). 로그인하면 멈춘다. 미해결.
   - 화면은 실제로 144 Hz. 키 입력→글자 표시 중앙값 31 ms.
@@ -357,7 +357,7 @@ macOS 작업은 시작하기 전에 이 파일부터 읽는다. 결정이나 상
   - 자원 이름은 안드로이드 `/sys/kernel/debug/cmd-db`에서 읽는다.
   - deep3 단계 시험(실기): 패널 28/10/11/29 모두 rc 1. 절전 + parts 1 → 17 → 25 정상(`clock_errors=0`, aoss 0/0). + MM0·MM1·mmcx → 리셋, 안드로이드로 복귀. 이 표는 버린다.
   - deep4·deep5(실기): GPU 끄기. deep4는 GX 꺼짐, RSC 실패(`rsc=0/01000006`), 다시 켜기 실패로 WindowServer가 멈춰 재부팅. RSC 표를 리눅스 값으로 고친 deep5는 parts 32, 41에서 첫 시도에 켜짐. 부팅 직후 화면의 자홍 줄은 부팅 표시이고 로그인 화면에서 사라진다(사용자 확인).
-  - 원본 병합 merge1(실기, 2027-01-01): 충전 중 타이머 절전 4회 정상. `inl`만 늘고 `pd=0`(CPU 문맥을 잃지 않는 PSCI 반환), `apss` 21.7 s, `cxsd`·`ddr`·`aosd`는 0. USB·PCIe0·UFS·GPU CX GDSC가 켜져 있었다.
+  - 원본 병합 merge1(실기, 2027-01-01): 충전 중 타이머 절전 3회 정상. `inl`만 늘고 `pd=0`(CPU 문맥을 잃지 않는 PSCI 반환), `apss` 21.7 s, `cxsd`·`ddr`·`aosd`는 0. USB·PCIe0·UFS·GPU CX GDSC가 켜져 있었다.
 
 ## 6. 아직 모르는 것
 
