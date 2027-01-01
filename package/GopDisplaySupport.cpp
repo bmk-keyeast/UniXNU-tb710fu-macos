@@ -703,7 +703,7 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_ctrl,
     nullptr, 0, ubwcCtrlSysctl, "IU",
     "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value");
 
-int gPromotionMode = 0; // 0=off (owner: no refresh lowering), 1=balanced, 2=saver, 3=reading
+int gPromotionMode = 1; // 0=off, 1=balanced(default), 2=saver, 3=reading
 volatile unsigned gPromoDiv = 1u;
 volatile uint64_t gPromoSkipped = 0u;
 uint32_t gPromoLastFlips = 0u;
