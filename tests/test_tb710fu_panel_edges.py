@@ -45,6 +45,7 @@ IOLock *ensure_bl_lock() { return &lockWord; }
 void IOLockLock(IOLock *) { assert(!held); held = true; }
 bool IOLockTryLock(IOLock *) { if (held) return false; held = true; return true; }
 void IOLockUnlock(IOLock *) { assert(held); held = false; }
+void tb710fu_gop_dark(bool) { assert(held); }
 unsigned run_backlight_op(int, unsigned) { assert(held); return fail; }
 void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)

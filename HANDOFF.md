@@ -7,6 +7,10 @@ Lenovo TB710FU(Snapdragon 8 Gen 3, RAM 8 GB, 256 GB, 잠긴 부트로더)에서 
 읽는 순서: 이 절 → "지금 상태" → "할 일" → [WORK.md](WORK.md) 2·2a·3절(부팅·서명, CI, 안전 규칙). 사용자에게는 **한국어로** 답한다.
 
 - **작업 브랜치는 `locked-bl-pl367`이다.** `locked-bl`은 옛 안정판(4 KiB 커널), `locked-bl-uefi32`는 펌웨어 전용, `main`·`dev`는 원본이다.
+- **원본 병합(2027-01-01, `merge-upstream-dev` 브랜치):** `upstream/dev` `7103b17`까지 162개 커밋을 합쳤다. 실기 확인이 끝나면 `locked-bl-pl367`에 합친다.
+  - 원본 것으로 바꾼 것: 절전 본체(`package/Tb710fuSleepLpm.cpp`: PMIC 전원 버튼·RTC 깨우기, OSI, UFS Hibern8과 클록 정지, MC0/SH0/ACV 내리기), 오디오 그래프 닫기, 포고 트랙패드(가짜 마우스 대신 진짜 멀티터치), 화면 정지 확인, 배터리 드라이버, CPU/GPU 조절, launchd 설정 보존.
+  - 우리 것을 남긴 것: 잠들 때 GPU 끄기, 패널 절전, 덮개로 깨기, AOSS 놓기와 QDSS 한 번 켰다 끄기(`package/Tb710fuInput/Tb710fuDeepSleep.cpp`에는 이제 이것만 있다), 충전 제한, USB-C 화면, WriteBooster, GPU 일관성·범위 TLB, NativeMetal `19d7e705`, Apple 계정 로그인 수정.
+  - **일부러 뺀 것:** `ce8a3f4`(SIP 기본 완화, 로그인 키 저장소 교체, FairPlay 해독. 로그인 쪽은 건드리지 않는다는 사용자 결정), UFS 0019(boot_b 성공 표시), 주사율 자동 낮추기(기본 꺼짐), `kern.tb710fu_sleep_rpmh` 2·3단계(키보드 버스와 cx/mx를 내리므로 커널이 거부한다). 다음에 원본을 합칠 때도 이 넷을 확인한다.
 - **이미지는 하나만 만든다**(사용자 결정 2026-12-28): 새 UEFI + 모든 최적화 + USB-C 화면 + 충전 제한 + RAM 확장. 변형은 원인을 가를 때만 만든다.
 - **바로 이어서 할 일:** 깊은 절전을 전원 버튼·덮개·배터리로 확인하고 기본값으로 켜기("할 일" 13번). 모니터의 갑작스러운 리셋이 다시 나는지 지켜보기("할 일" 1번). 날씨 앱 패닉은 원인을 모른다("할 일" 8번).
 
@@ -185,7 +189,7 @@ JXA 함정: NSInteger는 문자열로 온다(`Number()` 필요). 구조체를 �
 10. 저장 공간 확장: `unixnu`(100 GiB)는 userdata(114.7 GiB) 바로 뒤에 있다. userdata 끝을 잘라 두 번째 파티션으로 만들고 드라이버가 추가 디스크로 보여 주는 방법이면 macOS를 유지할 수 있다(미착수).
 11. 화면 자동 회전(OPDTouchControl), 마이크 녹음, 동영상 디코드, 카메라 화면, Bluetooth 기기 연결, `slot-b-auth-scroll-gesture` 실기 확인(Apple 계정 로그인, 최저 트랙패드 스크롤, 3손가락 스와이프).
 12. 개인 백업: SMB 서버가 다시 연결되면 한다.
-13. **절전 전력 줄이기.** 얕은 절전은 잠든 동안 약 2.5 W다(94 %에서 31.6분 자고 91 %). 밤새 60 %가 0 %가 됐다. 이제 깊은 절전이 있다(`package/Tb710fuInput/Tb710fuDeepSleep.cpp`, 기본 꺼짐):
+13. **절전 전력 줄이기.** 얕은 절전은 잠든 동안 약 2.5 W다(94 %에서 31.6분 자고 91 %). 밤새 60 %가 0 %가 됐다. 이제 깊은 절전이 있고 기본으로 켜진다. 스위치는 `kern.tb710fu_sleep_depth`(0~3, 기본 3), `_sleep_rpmh`(0/1), `_sleep_ufs`(0~2), `_sleep_parts`(1+8+32), `_sleep_wake_after`(초)이고 결과는 `kern.tb710fu_lpm_stats`, `_lpm_subs`, `_sleep_status`에 나온다. **아래는 병합 전 드라이버 기록이다(`tb710fu_sleep_state`·`votes`·`after`와 parts 2·4·16은 지금 커널에 없다):**
     - `kern.tb710fu_sleep_state=1090569028`(0x4100c344, CPU 묶음 전원 끄기). 0은 예전처럼 WFI.
     - `kern.tb710fu_sleep_votes`는 잠든 동안 0으로 내릴 항목의 비트(번호는 `sysctl kern.tb710fu_sleep_status`의 `votes` 줄, 부팅마다 다를 수 있으니 주소로 찾는다). 되는 조합: `300a0`(mxc) `50004`(SH0) `50000`(MC0) `30000`(cx) `30010`(mx).
     - `kern.tb710fu_sleep_after=초`는 다음 절전을 그 시간 뒤에 한 번 깨운다. `hw.tb710fu_panel_dark=1`은 화면 엔진의 DDR 읽기를 멈춘다.

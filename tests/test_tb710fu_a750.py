@@ -184,7 +184,7 @@ void IOSleep(unsigned ms) {
     s.waits[s.step++] = ms;
     s.now += ms * 1000000ull;
 }
-""", waits, section('extern "C" bool sheng_sched_has_active_gpu_render(void)', "// ---- Stage 13:"), r"""
+""", waits, section('extern "C" bool sheng_sched_has_active_gpu_render(void)', "// ---- GPU off while the system sleeps"), r"""
 void check(Scenario test, unsigned second, int mode = TbPower::Balanced) {
     s = {}; s.test = test; s.mode = mode; s.now = 1000000000; s.issued = 20;
     const bool relight = test == Relight || test == RelightBurst;
@@ -325,6 +325,7 @@ Map map;
 Map *mapMmio(unsigned, unsigned) { return &map; }
 #define OSSafeReleaseNULL(p) ((p) = nullptr)
 char gRepGx[128];
+bool gGpuPolled;
 struct { int hfi; } gGmuDevice;
 uint32_t gSmmuGlobalFault, gSmmuGmuFault;
 constexpr uint32_t oob = 1u << 31, fatal = SHENG_GMU_CM3_FATAL_MASK;
@@ -366,7 +367,7 @@ AdrenoHfiStatus AdrenoHfiPoll(int *, uint32_t *, size_t, size_t *, uint32_t *) {
     return AdrenoHfiSuccess;
 }
 """, section("bool hfiHealthy(", "const NativeAdrenoRingClock kRingClock"),
-            section("AdrenoHfiStatus hfiExchange(", "int stageGmuFirmwareAndHfi("),
+            section("AdrenoHfiStatus hfiExchange(", "ShengGmuConfig gmuConfig()"),
             section("IOReturn stageGxPowerUp()", "// ---- Stage 8:"), r"""
 AdrenoHfiStatus send() {
     uint32_t hdr = 0, err = 0;

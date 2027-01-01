@@ -127,7 +127,7 @@ bool sleepToggleScanout(bool stop) {
         source += part("../GopDisplaySupport.cpp", "static unsigned dsiSendShortDcsRetry(",
                        'extern "C" bool tb710fu_touch_has_fw(')
         source += part("../GopDisplaySupport.cpp", 'extern "C" void tb710fu_gop_sleep_suspend(',
-                       '/* Lenovo TB710FU NT36532 HFP-DFPS')
+                       '/* Backlight off alone leaves the DPU')
         source += r"""
 int main() {
     bool ready = false;
@@ -208,6 +208,9 @@ using event_t = void *;
 void thread_wakeup(event_t e) { assert(e == &gTouchResume && scanout); ++touchWakes; }
 bool gTorchBoardRestored;
 void (*tb710fu_lpm_exit_masked)();
+void tb710fu_deep_will_sleep() {}
+void tb710fu_deep_restore() {}
+void tb710fu_gop_dark(bool) { assert(locked); }
 void *gKeysDevice;
 bool standbyCoverClosed() { return closed; }
 void (*tb710fu_gop_sleep_suspend)() = [] { scanout = false; };

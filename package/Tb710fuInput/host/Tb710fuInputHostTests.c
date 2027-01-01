@@ -2784,7 +2784,6 @@ static void test_pogo_gestures(void)
     CHECK(!STEP(2).zoom);
     (void)STEP(0);
     (void)STEP(2);
-    (void)STEP(2); // one stable follow-up frame; the next one may start a pinch
     x[0] -= 55; x[1] += 55;
     d = STEP(2);
     CHECK(d.zoom == 1 && d.claimed && !d.wheel && !d.pan);
@@ -2833,10 +2832,6 @@ static void test_pogo_scroll_speed(void)
     const int8_t id[] = {1, 2, 3};
     int32_t x[] = {1000, 1200, 1400}, y[] = {1000, 1000, 1000};
     struct tb710fu_pogo_delta d;
-    CHECK_EQ(pogo_pack_options(0, 0, 22) >> 24, 28u);
-    CHECK_EQ(pogo_pack_options(0, 0, 32) >> 24, 41u);
-    CHECK_EQ(pogo_pack_options(0, 0, 128) >> 24, 163u);
-    CHECK_EQ(pogo_pack_options(0, 0, 200) >> 24, 163u);
     (void)pogo_motion_step(&pad, 2, id, x, y, 0, 0);
     y[0] -= 28; y[1] -= 28;
     CHECK(pogo_motion_step(&pad, 2, id, x, y, 0, 0).wheel == 1);
