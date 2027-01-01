@@ -233,8 +233,8 @@ extern "C" void tb710fu_deep_start(void)
 }
 
 // In the blocking sleep notice, where a message to the AOSS can still wait for its answer.
-// Off by default: with the graph closed the ADSP slept 202 times in 20 s and then never answered again, so the battery
-// readings stopped until the next start (2027-01-01, merge1, AOSS holds released). Open, it stays awake.
+// Off by default because every sleep measured so far had the graph open. It is not why the battery readings stopped in
+// merge1: merge2 kept it open and lost them too (2027-01-01, cause unknown).
 extern "C" bool tb710fu_deep_sound_off(void)
 {
     return gReady && (gParts & kPartSound);
