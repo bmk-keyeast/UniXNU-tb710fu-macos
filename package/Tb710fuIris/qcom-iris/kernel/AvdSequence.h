@@ -89,7 +89,23 @@ struct Sequence {
             const auto chroma = r.ue();
             if (!r.ok()) return SequenceStatus::Invalid;
             if (chroma) return SequenceStatus::Unsupported;
-            if (r.read(1) || r.read(1)) return SequenceStatus::Unsupported;
+            if (r.read(1)) return SequenceStatus::Unsupported; // qpprime_y_zero_transform_bypass_flag
+            if (r.read(1)) { // seq_scaling_matrix_present_flag: skip standard 4:2:0 scaling lists (H.264 7.3.2.1.1.1)
+                for (unsigned i = 0; i < 8; ++i) {
+                    if (!r.read(1)) continue;
+                    const unsigned listSize = i < 6 ? 16u : 64u;
+                    int lastScale = 8, nextScale = 8;
+                    for (unsigned j = 0; j < listSize; ++j) {
+                        if (nextScale != 0) {
+                            const uint32_t code = r.ue();
+                            if (!r.ok()) return SequenceStatus::Invalid;
+                            const int delta = (code & 1u) ? int((code + 1u) >> 1) : -int(code >> 1);
+                            nextScale = (lastScale + delta + 256) & 255;
+                        }
+                        lastScale = nextScale == 0 ? lastScale : nextScale;
+                    }
+                }
+            }
             if (!r.ok()) return SequenceStatus::Invalid;
         } else if (profile != 66 && profile != 77) return SequenceStatus::Unsupported;
         const auto frameNumBits = r.ue();

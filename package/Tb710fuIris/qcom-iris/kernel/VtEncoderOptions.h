@@ -7,18 +7,34 @@ namespace vtenc {
 using namespace vtwire;
 struct Field { const char *name, *type; };
 enum Key { Rate, Limits, Period, Seconds, Fps, Temporal, Reorder, OpenGop, RealTime, Delay,
-           Quality, Profile, Entropy, BaseRate, Efficiency, Priority, Primaries, Transfer, Matrix, Clean, Aspect, Count };
+           Quality, Profile, Entropy, BaseRate, Efficiency, Priority, FieldCount, BitDepth,
+           Primaries, Transfer, Matrix, Clean, Aspect, Count };
 constexpr Field fields[] = {
     {"AverageBitRate","Number"}, {"DataRateLimits","Array"}, {"MaxKeyFrameInterval","Number"},
     {"MaxKeyFrameIntervalDuration","Number"}, {"ExpectedFrameRate","Number"},
     {"AllowTemporalCompression","Boolean"}, {"AllowFrameReordering","Boolean"}, {"AllowOpenGOP","Boolean"},
     {"RealTime","Boolean"}, {"MaxFrameDelayCount","Number"}, {"Quality","Number"},
     {"ProfileLevel","String"}, {"H264EntropyMode","String"}, {"BaseLayerFrameRate","Number"},
-    {"MaximizePowerEfficiency","Boolean"}, {"Priority","Number"}, {"ColorPrimaries","String"},
+    {"MaximizePowerEfficiency","Boolean"}, {"Priority","Number"}, {"FieldCount","Number"},
+    {"OutputBitDepth","Number"}, {"ColorPrimaries","String"},
     {"TransferFunction","String"}, {"YCbCrMatrix","String"}, {"CleanAperture","Dictionary"},
     {"PixelAspectRatio","Dictionary"}
 };
-static_assert(sizeof(fields) / sizeof(*fields) == Count);
+static_assert(sizeof(fields) / sizeof(*fields) == Count && Count <= 32); // emul's duplicate mask
+static_assert(Count - Primaries == 5); // Efds extension keys
+// Keep encs, esup, eset/emul and ecop on one codec-specific profile list.
+struct ProfileValue { const char *name; uint32_t code; };
+constexpr ProfileValue avcProfiles[] = {
+    {"H264_Baseline_AutoLevel", 0}, {"H264_Main_AutoLevel", 2}, {"H264_High_AutoLevel", 4}
+};
+constexpr ProfileValue hevcProfile = {"HEVC_Main_AutoLevel", 0};
+inline int profiles(Plist &p, bool hevc) {
+    int items[sizeof(avcProfiles) / sizeof(*avcProfiles)];
+    unsigned n = 0;
+    if (hevc) items[n++] = p.string(hevcProfile.name);
+    else for (const auto &profile : avcProfiles) items[n++] = p.string(profile.name);
+    return p.array(items,n);
+}
 constexpr const char *cleanKeys[] = {"Width", "Height", "HorizontalOffset", "VerticalOffset"};
 constexpr const char *aspectKeys[] = {"HorizontalSpacing", "VerticalSpacing"};
 inline Key lookup(const char *name, bool hevc) {
@@ -90,14 +106,17 @@ inline bool put(IrisEncodeOptions &o, Key key, const Property &v, bool hevc) {
         else o.allowReorder = v.count != 0;
         return true;
     case Delay: return integer(v,o.delay) && o.delay <= INT32_MAX;
+    // This encoder accepts progressive NV12 and produces 8-bit AVC / HEVC Main only.
+    case FieldCount: case BitDepth: {
+        uint32_t fixed;
+        return integer(v,fixed) && fixed == (key == FieldCount ? 1u : 8u);
+    }
     case Profile:
         if (!v.text(text,sizeof text)) return false;
-        if (hevc) return !strcmp(text,"HEVC_Main_AutoLevel");
-        if (!strcmp(text,"H264_High_AutoLevel")) o.profile = 4;
-        else if (!strcmp(text,"H264_Main_AutoLevel")) o.profile = 2;
-        else if (!strcmp(text,"H264_Baseline_AutoLevel")) o.profile = 0;
-        else return false;
-        return true;
+        if (hevc) return !strcmp(text,hevcProfile.name);
+        for (const auto &profile : avcProfiles)
+            if (!strcmp(text,profile.name)) { o.profile = profile.code; return true; }
+        return false;
     case Entropy:
         if (!v.text(text,sizeof text)) return false;
         if (!strcmp(text,"CABAC")) o.entropy = 1;
@@ -144,8 +163,12 @@ inline int get(Plist &p, const IrisEncodeOptions &o, Key k, bool hevc) {
     case Reorder: return p.boolean(o.allowReorder);
     case OpenGop: return p.boolean(o.allowOpenGop);
     case Delay: return p.integer(o.delay);
-    case Profile: return p.string(hevc ? "HEVC_Main_AutoLevel" : o.profile == 4 ? "H264_High_AutoLevel" :
-                                  o.profile == 2 ? "H264_Main_AutoLevel" : "H264_Baseline_AutoLevel");
+    case FieldCount: return p.integer(1);
+    case BitDepth: return p.integer(8);
+    case Profile:
+        if (hevc) return p.string(hevcProfile.name);
+        for (const auto &profile : avcProfiles) if (profile.code == o.profile) return p.string(profile.name);
+        return -1;
     case Entropy: return p.string(o.entropy && o.profile ? "CABAC" : "CAVLC");
     case Primaries: case Transfer: case Matrix:
         return o.color[k-Primaries] ? p.string(o.colorName[k-Primaries]) : -1;
@@ -162,6 +185,43 @@ inline int get(Plist &p, const IrisEncodeOptions &o, Key k, bool hevc) {
     }
     default: return -1;
     }
+}
+
+// esav: the four rate / key-frame properties use the same values as ecop,
+// including a DataRateLimits ceiling and fractional frame rates and durations.
+inline int available(Plist &p, const IrisEncodeOptions &o, bool hevc) {
+    constexpr Key keys[] = {Rate, Fps, Period, Seconds};
+    constexpr unsigned n = sizeof(keys) / sizeof(*keys);
+    int names[n], values[n];
+    for (unsigned i = 0; i < n; ++i) {
+        names[i] = p.string(fields[keys[i]].name);
+        values[i] = get(p,o,keys[i],hevc);
+    }
+    return p.dict(names,values,n);
+}
+
+inline int supported(Plist &p, bool enc, bool hevc) {
+    const int attrs[] = {p.string("PropertyType"), p.string("ReadWriteStatus"), enc ? p.string("SupportedValueList") : -1};
+    const int hw[] = {p.string("Boolean"), p.string("ReadOnly")};
+    int names[Count + 1], values[Count + 1];
+    names[0] = p.string(enc ? "UsingHardwareAcceleratedVideoEncoder" : "UsingHardwareAcceleratedVideoDecoder");
+    values[0] = p.dict(attrs,hw,2);
+    unsigned count = 1;
+    if (enc) {
+        const int rw = p.string("ReadWrite");
+        for (unsigned i = 0; i < Count; ++i) {
+            if (i == Entropy && hevc) continue;
+            int details[] = {p.string(fields[i].type), rw, -1};
+            if (i == Profile) details[2] = profiles(p,hevc);
+            else if (i == FieldCount || i == BitDepth) {
+                const int item = p.integer(i == FieldCount ? 1 : 8);
+                details[2] = p.array(&item,1);
+            }
+            names[count] = p.string(fields[i].name);
+            values[count++] = p.dict(attrs,details,details[2] < 0 ? 2 : 3);
+        }
+    }
+    return p.dict(names,values,count);
 }
 
 // The caller holds the client lock. Publish a batch only after validating every value.

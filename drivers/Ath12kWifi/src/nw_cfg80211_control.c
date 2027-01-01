@@ -20,6 +20,34 @@ static uint64_t owner, generation = 1;
 static struct work_struct ready_work;
 static bool sa_query_registered;
 static bool radio_enabled = true;
+static u32 resume_mhz;
+static unsigned long resume_started;
+
+/* This worker owns the scan and the physical suspend/resume calls. Remember
+ * no AP identity or credentials, and never revive a BSS from before sleep. */
+void nw_wifi_prefer_resume_channel(uint32_t mhz) {
+  resume_mhz = mhz >= 5000 && mhz < 5925 ? mhz : 0;
+  resume_started = jiffies;
+}
+
+static void order_resume_scan(struct cfg80211_scan_request *req) {
+  if (!resume_mhz) return;
+  /* Don't influence an unrelated later menu scan if auto-join did not run. */
+  if (jiffies - resume_started >= msecs_to_jiffies(12000)) {
+    resume_mhz = 0;
+    return;
+  }
+  for (unsigned i = 0; i < req->n_channels; ++i) {
+    struct ieee80211_channel *c = req->channels[i];
+    if (c->center_freq != resume_mhz || c->band != NL80211_BAND_5GHZ) continue;
+    if (nw_scan_passive_only(c) || !nw_scan_channel_usable(c)) return;
+    /* Stable move within the actual permitted set. The flags, rates, SSIDs
+     * and the relative order of all other channels stay unchanged. */
+    for (; i; --i) req->channels[i] = req->channels[i - 1];
+    req->channels[0] = c;
+    return;
+  }
+}
 struct bss_snapshot { struct bss_snapshot *next; size_t length; u8 bytes[]; };
 static struct bss_snapshot *snapshot;
 
@@ -119,22 +147,29 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   for (unsigned i = 0; i < request->req.n_channels; i++)
     if (!nw_scan_passive_only(request->req.channels[i])) { passive = false; break; }
   if (passive) request->req.n_ssids = 0;
+  /* Linux rdev_scan rejects a non-NULL SSID list on passive scans.
+   * Keep the inline allocation for IE offsets, but expose no list. */
+  if (!request->req.n_ssids) request->req.ssids = NULL;
   if (reg_sync_hook) {
     int sync = reg_sync_hook(wiphy);
     if (sync) { kfree(request); return sync; }
   }
+  if (!freq_bytes) order_resume_scan(&request->req);
   request->req.ie = (u8 *)request + ie_offset; request->req.ie_len = ie_bytes;
   if (ie_bytes) memcpy((u8 *)request->req.ie, ies, ie_bytes);
   eth_broadcast_addr(request->req.bssid);
   request->req.wdev = primary->ieee80211_ptr; request->req.wiphy = wiphy;
   request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;
   const unsigned one_mhz = request->req.n_channels == 1 ? request->req.channels[0]->center_freq : 0;
+  const unsigned first_mhz = request->req.channels[0]->center_freq;
   const unsigned total = request->req.n_channels, probes = request->req.n_ssids;
   rdev->scan_req = request;
   int result = cfg80211_scan(rdev);
-  lx_log(6, "wifi: scan start gen=%llu channels=%u one_mhz=%u probes=%u rc=%d",
-         (unsigned long long)generation, total, one_mhz, probes, result);
+  lx_log(6, "wifi: scan start gen=%llu channels=%u one_mhz=%u probes=%u rc=%d first_mhz=%u wake_mhz=%u explicit=%u",
+         (unsigned long long)generation, total, one_mhz, probes, result, first_mhz,
+         resume_mhz, !!freq_bytes);
   if (result) { rdev->scan_req = NULL; kfree(request); return result; }
+  if (!freq_bytes) resume_mhz = 0;
   dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
   return 0;
 }
@@ -388,6 +423,7 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
   case NW_CONTROL_GET_BSS: return get_bss(rdev, request, reply);
   case NW_CONTROL_AUTHENTICATE: {
     int result = authenticate(rdev, request);
+    if (!result) resume_mhz = 0;
     lx_log(6, "wifi: auth request gen=%llu rc=%d", (unsigned long long)generation, result);
     if (!result && observer.event) observer.event(NW_CONTROL_AUTHENTICATE, 0, request);
     return common_error(result);
@@ -523,6 +559,7 @@ int nw_cfg80211_begin_attempt(void) {
   return result;
 }
 int nw_cfg80211_set_power(int enabled) {
+  if (!enabled) resume_mhz = 0;
   if (!primary) return -ENODEV;
   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
   rtnl_lock();
@@ -545,6 +582,7 @@ static void ready(struct work_struct *work) {
   if (primary && observer.ready) observer.ready(primary);
 }
 int nl80211_init(void) {
+  resume_mhz = 0;
   radio_enabled = true; sa_query_registered = false;
   INIT_WORK(&ready_work, ready);
   const struct nw_control_dispatch dispatch = { .opened = opened, .closed = closed, .request = native_request };
@@ -562,6 +600,7 @@ void nl80211_notify_iface(struct cfg80211_registered_device *rdev, struct wirele
   if (command == NL80211_CMD_NEW_INTERFACE && !primary && wdev->iftype == NL80211_IFTYPE_STATION && wdev->netdev) {
     primary = wdev->netdev; dev_hold(primary); queue_work(system_wq, &ready_work);
   } else if (command == NL80211_CMD_DEL_INTERFACE && primary == wdev->netdev) {
+    resume_mhz = 0;
     if (reg_reset_hook) reg_reset_hook();
     cancel_work_sync(&ready_work); dev_put(primary); primary = NULL; sa_query_registered = false; snapshot_free();
   }

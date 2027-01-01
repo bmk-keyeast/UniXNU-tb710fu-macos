@@ -423,7 +423,8 @@ static int install_profile(struct wpa_supplicant *supplicant, const u8 *ssid, si
     }
     os_snprintf(text, sizeof(text), "SET_NETWORK %d proto RSN WPA", id);
     if (command(supplicant, text, 0)) goto fail;
-    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP GCMP-256 GCMP CCMP-256 TKIP", id);
+    /* sheng_set_key supports TKIP only as a group cipher. */
+    os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP GCMP-256 GCMP CCMP-256", id);
     if (command(supplicant, text, 0)) goto fail;
     if (password_length != 64) {
       os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_pwe 2", id);
@@ -519,9 +520,14 @@ int nw_supplicant_autoselect(void *context)
   size_t ssid_length = 0, passphrase_length = 0;
   int sec_status = 0, result = -1;
   if (!supplicant || !supplicant->conf) return -1;
-  /* Only the idle boot state qualifies.  A live or in-progress connection is
-   * never touched. */
-  if (supplicant->wpa_state != WPA_INACTIVE && supplicant->wpa_state != WPA_DISCONNECTED) {
+  /* An aborted menu scan can leave WPA_SCANNING set even after all
+   * scan work has been released. Do not use its partial results.
+   * Only an empty profile list may start selection in this state. */
+  if (supplicant->wpa_state == WPA_SCANNING) {
+    if (has_enabled_network(supplicant)) return 0;
+    if (supplicant->scanning || supplicant->own_scan_running || supplicant->scan_work)
+      return NW_POLICY_PENDING;
+  } else if (supplicant->wpa_state != WPA_INACTIVE && supplicant->wpa_state != WPA_DISCONNECTED) {
     wpa_printf(MSG_WARNING, "sheng-wifi: autoselect skip state=%d", supplicant->wpa_state);
     return 0;
   }
@@ -563,6 +569,33 @@ int nw_supplicant_autoselect(void *context)
   return result;
 }
 
+/* Keep the names in one upstream SCAN request. Each binary SSID is hex,
+ * including a possible zero-length wildcard. One request owns one survey
+ * and one completion, with the original channel selection. */
+static int menu_scan(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
+{
+  size_t length, bytes;
+  const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
+  const u8 *list = nw_control_get(event, NW_CONTROL_ATTR_SCAN_SSIDS, &bytes);
+  if (!list && !ssid) return fixed_command(supplicant, "SCAN");
+  if (list && (ssid || !bytes || bytes % 33 || bytes / 33 > NW_WIFI_SCAN_NAMES_MAX ||
+               supplicant->max_scan_ssids <= 0 || bytes / 33 > (size_t)supplicant->max_scan_ssids))
+    return -1;
+  if (ssid && (!length || length > 32)) return -1;
+  char text[sizeof("SCAN") + NW_WIFI_SCAN_NAMES_MAX * (6 + 64)] = "SCAN";
+  size_t used = 4;
+  for (size_t i = 0; i < (list ? bytes / 33 : 1); ++i) {
+    const u8 *name = list ? list + i * 33 + 1 : ssid;
+    size_t len = list ? list[i * 33] : length;
+    if (len > 32) return -1;
+    os_memcpy(text + used, " ssid ", 6);
+    used += 6;
+    wpa_snprintf_hex(text + used, sizeof(text) - used, name, len);
+    used += 2 * len;
+  }
+  return command(supplicant, text, 0);
+}
+
 int nw_supplicant_request(void *context, const struct nw_control_view *event)
 {
   struct wpa_supplicant *supplicant = context;
@@ -575,11 +608,7 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
     result = fixed_command(supplicant, "DISCONNECT");
     break;
   case NW_CONTROL_SCAN_REQUEST: {
-    size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
-    if (ssid && length && length <= 32) {
-      char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
-      os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
-    } else result = fixed_command(supplicant, "SCAN");
+    result = menu_scan(supplicant, event);
     /* SCAN freq= consults a channel table this backend does not expose.
      * The manual scan runs on the event loop after this callback returns. */
     size_t bytes;
@@ -604,19 +633,21 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
       /* Off really means off: drop the association and stop the SME. */
       result = fixed_command(supplicant, "DISCONNECT");
     } else if (supplicant->wpa_state == WPA_DISCONNECTED ||
-               supplicant->wpa_state == WPA_INACTIVE) {
-      /* Enabling the radio must not tear down a live connection.  An idle
-       * supplicant that still holds a profile is nudged back into service; one
-       * that holds nothing asks the system which network the user preferred. */
-      if (supplicant->current_ssid) {
+               supplicant->wpa_state == WPA_INACTIVE ||
+               (supplicant->wpa_state == WPA_SCANNING && supplicant->disconnected)) {
+      /* A manual scan can leave the disconnected flag set. Only an
+       * explicit ON resumes the enabled profile after DISCONNECT,
+       * even when upstream cleared current_ssid. */
+      if ((supplicant->current_ssid && !supplicant->current_ssid->disabled) ||
+          (supplicant->conf && only_enabled_profile(supplicant))) {
         result = fixed_command(supplicant, "REASSOCIATE");
       } else {
-        nw_supplicant_autoselect(supplicant);
-        result = 0;
+        result = nw_supplicant_autoselect(supplicant);
       }
     } else {
-      /* Already scanning, associating or connected: nothing to do. */
-      result = 0;
+      /* A power event can arrive during the desktop's first scan. */
+      result = supplicant->wpa_state == WPA_SCANNING ?
+               nw_supplicant_autoselect(supplicant) : 0;
     }
     break;
   }

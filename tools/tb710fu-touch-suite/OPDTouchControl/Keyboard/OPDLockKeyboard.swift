@@ -41,6 +41,7 @@ private struct SystemKeyboard {
 @MainActor
 final class OPDLockKeyboard: NSObject {
     private let bridge: OPDTouchBridge
+    private let allowed: () -> Bool
     private lazy var keyboard = SystemKeyboard()
     private var running = false
     private var sleeping = false
@@ -53,8 +54,9 @@ final class OPDLockKeyboard: NSObject {
     private var activation: Activation = .idle
     private var terminating = false
 
-    init(bridge: OPDTouchBridge) {
+    init(bridge: OPDTouchBridge, allowed: @escaping () -> Bool) {
         self.bridge = bridge
+        self.allowed = allowed
     }
 
     func start() {
@@ -133,6 +135,7 @@ final class OPDLockKeyboard: NSObject {
     func reconcile() {
         guard !terminating else { return }
         guard running, !sleeping, !screensAsleep, !inactive,
+              allowed(),
               let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
               session[kCGSessionLoginDoneKey as String] as? Bool == true,

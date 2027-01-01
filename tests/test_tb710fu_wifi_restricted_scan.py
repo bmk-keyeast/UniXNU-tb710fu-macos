@@ -93,10 +93,19 @@ static int reject, read_error, notifications, seen, start_next;
 #define sheng_begin(...) 0
 #define nw_control_put(...) 0
 #define sheng_invalid(...) (-1)
-#define sheng_rpc(...) reject
+enum { NW_CONTROL_INVALID=1, NW_CONTROL_STALE=10 };
+static int refused, reported, old_reply;
+static int sheng_exchange(void *ctx, struct nw_control_builder *b, struct nw_control_view *r);
+static void nw_sheng_report_request_failure(void *ctx, unsigned op, int status) {
+  assert(ctx && op == NW_CONTROL_SCAN_REQUEST && status == NW_CONTROL_INVALID);
+  reported++;
+}
+#define eloop_cancel_timeout(...) ((void)0)
 #define nw_control_client_generation(...) ((void)0)
 #define sheng_value(...) 0
 #define nw_supplicant_request(...) reject
+#define NW_POLICY_PENDING (-2)
+#define sheng_policy_wait(driver, pending) ((driver)->wait_for_scan = (pending))
 #define nw_control_get(...) NULL
 #define sheng_span(...) NULL
 #define nw_sheng_wireless_event(...) ((void)0)
@@ -153,6 +162,11 @@ static void wpa_supplicant_event(void *ctx, int type, union wpa_event_data *even
 static void emit(struct sheng_driver *d, unsigned operation, int status) {
   struct nw_control_view view = {{operation,status,d->generation}};
   sheng_event(d,&view);
+}
+static int sheng_exchange(void *ctx, struct nw_control_builder *b, struct nw_control_view *r) {
+  struct sheng_driver *d=ctx;
+  r->header.generation=d->generation - old_reply;
+  return refused ? refused : reject;
 }
 static void start(struct sheng_driver *d, int *freqs) {
   struct wpa_supplicant *w=d->context;
@@ -234,6 +248,31 @@ int main(void) {
     assert(attempts==1);
   }
   puts("Partial results still published, selection preserved for recovery and subsequent full scans");
+  /* A rejected desktop scan gets one reply. An internal manual scan or
+   * a late rejection after a transition must not consume it. */
+  struct wpa_driver_scan_params rejected={0};
+  refused=NW_CONTROL_INVALID;
+  w.scan_req=w.last_scan_req=MANUAL_SCAN_REQ;
+  assert(!d.menu_scan && sheng_scan(&d,&rejected)==-1 && !reported);
+  emit(&d,NW_CONTROL_SCAN_REQUEST,0);
+  assert(d.menu_scan && sheng_scan(&d,&rejected)==-1 && reported==1);
+  assert(!d.menu_scan && sheng_scan(&d,&rejected)==-1 && reported==1);
+  emit(&d,NW_CONTROL_SCAN_REQUEST,0); old_reply=1;
+  assert(sheng_scan(&d,&rejected)==-1 && reported==1); old_reply=0;
+  emit(&d,NW_CONTROL_SCAN_REQUEST,0); refused=NW_CONTROL_STALE;
+  assert(sheng_scan(&d,&rejected)==-1 && reported==1); refused=NW_CONTROL_INVALID;
+  emit(&d,NW_CONTROL_SCAN_REQUEST,0); w.last_scan_req=NORMAL_SCAN_REQ;
+  assert(sheng_scan(&d,&rejected)==-1 && reported==1); w.last_scan_req=MANUAL_SCAN_REQ;
+  const unsigned cancel[]={NW_CONTROL_JOIN_REQUEST,NW_CONTROL_DISCONNECT_REQUEST,NW_CONTROL_POWER_REQUEST};
+  for(unsigned i=0;i<sizeof(cancel)/sizeof(*cancel);i++){
+    emit(&d,NW_CONTROL_SCAN_REQUEST,0); emit(&d,cancel[i],0);
+    assert(!d.menu_scan && sheng_scan(&d,&rejected)==-1 && reported==1);
+  }
+  emit(&d,NW_CONTROL_SCAN_REQUEST,0);
+  struct nw_control_view next={{NW_CONTROL_SCAN_REQUEST,0,d.generation+1}};
+  reject=-1; sheng_event(&d,&next); reject=0;
+  assert(!d.menu_scan && sheng_scan(&d,&rejected)==-1 && reported==1);
+  refused=0;
   /* The initial choice uses the same ordering hook as the board. */
   struct wpa_bss low={.bssid={2,3},.freq=2412,.ssid="test",.ssid_len=4};
   memcpy(b.ssid,"test",4); b.ssid_len=4; rows[0]=&low; rows[1]=&b;

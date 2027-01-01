@@ -16,7 +16,8 @@ REPLIES = r"""
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
-using user_addr_t = uint8_t *;
+#define user_addr_t tb_test_user_addr_t
+using tb_test_user_addr_t = uint8_t *;
 static int copyout(const void *src, user_addr_t dst, size_t n) {
     memcpy(dst, src, n);
     return 0;
@@ -313,6 +314,33 @@ class WifiScan(unittest.TestCase):
         self.compile_and_run(REPLIES.replace("/* request and answer helpers */", helpers)
                              .replace("/* user client reply */", reply))
 
+    def test_card_caps(self):
+        board = (ROOT / "package/Tb710fuWifi/Tb710fuWifiApple80211.cpp").read_text()
+        caps = board[board.index("case kCardCaps:"):board.index("case kPhyMode:", board.index("case kCardCaps:"))]
+        self.compile_and_run(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+static int answer_bytes(uint8_t *to, uint8_t *data, unsigned size) {
+    assert(size == 12);
+    memcpy(to, data, size);
+    return 0;
+}
+static int reply(uint8_t *rq) {
+    struct { uint8_t raw[12]; } out{};
+    enum { kCardCaps = 12 };
+    switch (kCardCaps) {
+""" + caps + r"""
+    }
+    return -1;
+}
+int main() {
+    uint8_t caps[12], expected[12] = {0x4e, 0x46, 0x4a, 0, 0, 0x40};
+    assert(reply(caps) == 0);
+    assert(!memcmp(caps, expected, sizeof(caps)));
+}
+""")
+
     def test_bridge_exports(self):
         tree = ast.parse((ROOT / "scripts/build-tb710fu-wifi.py").read_text())
         build = next(fn for fn in tree.body if isinstance(fn, ast.FunctionDef)
@@ -320,13 +348,58 @@ class WifiScan(unittest.TestCase):
         keep = next(ast.literal_eval(node.value) for node in build.body
                     if isinstance(node, ast.Assign) and any(
                         isinstance(t, ast.Name) and t.id == "keep" for t in node.targets))
-        self.assertTrue({"_nw_wifi_bss_clear", "_nw_wifi_bss_rewind", "_nw_wifi_bss_next",
+        self.assertIn("_nw_wifi_menu_scan_names", keep)
+        self.assertTrue({"_nw_wifi_bss_cache_fresh", "_nw_wifi_bss_clear", "_nw_wifi_bss_rewind", "_nw_wifi_bss_next",
                          "_nw_wifi_bss_current", "_nw_wifi_bss_reserve", "_nw_wifi_bss_retry"} <= keep)
         board = (ROOT / "package/Tb710fuWifi/Tb710fuWifiApple80211.cpp").read_text()
+        self.assertIn("scanType == kScanTypeCached && nw_wifi_bss_cache_fresh()", board)
         clear = board.split("case kScanCacheClear:", 1)[1].split("case kLocale:", 1)[0]
         self.assertIn("nw_wifi_bss_clear();", clear)
         self.assertNotIn("publish_scan_done", clear)
         self.assertNotIn("cancel_scan_locked", clear)
+
+    def test_named_scan(self):
+        self.compile_and_run(r"""
+#include <cassert>
+#include "Tb710fuWifiScan.h"
+static void put(uint8_t *p, uint32_t value) { memcpy(p, &value, sizeof(value)); }
+int main() {
+    uint8_t storage[0x14e8 + 1] = {}, *req = storage + 1;
+    nw_wifi_scan_names names;
+    assert(tb710fu_wifi_scan_names(nullptr, 0, &names));
+    assert(tb710fu_wifi_scan_names(req, 0x203, &names));
+    assert(!tb710fu_wifi_scan_names(req, 0x204, &names) && !names.count);
+    put(req + 8, 1);
+    assert(!tb710fu_wifi_scan_names(req, 0x204, &names) && !names.count);
+    // Wildcard plus distinct binary names, including an embedded NUL.
+    put(req + 8, 4);
+    auto entry = [&](int n) { return req + 12 + 40*n; };
+    put(entry(1) + 4, 3); memcpy(entry(1) + 8, "a\0b", 3);
+    memset(entry(1) + 11, 0xee, 29);
+    memcpy(entry(2), entry(1), 40);
+    put(entry(3) + 4, 32); memset(entry(3) + 8, 0x91, 32);
+    put(req + 0x210, 1); put(req + 0x218, 149); put(req + 0x21c, 0x10);
+    uint32_t freqs[64] = {};
+    assert(!tb710fu_wifi_scan_names(req, 0x14e8, &names));
+    assert(names.count == 3 && names.records[0][0] == 0);
+    assert(names.records[1][0] == 3 && !memcmp(names.records[1] + 1, "a\0b", 3));
+    for (unsigned i = 4; i < 33; ++i) assert(!names.records[1][i]);
+    assert(names.records[2][0] == 32 && names.records[2][32] == 0x91);
+    assert(tb710fu_wifi_scan_channels(req, 0x14e8, 1, freqs) == 1 && freqs[0] == 5745);
+    put(req + 8, 10);
+    for (int i = 0; i < 9; ++i) {
+        put(entry(i) + 4, 1); entry(i)[8] = i;
+    }
+    assert(!tb710fu_wifi_scan_names(req, 0x204, &names));
+    assert(names.count == 10 && !names.records[9][0]);
+    put(entry(9) + 4, 33);
+    assert(tb710fu_wifi_scan_names(req, 0x204, &names) && !names.count);
+    put(req + 8, 11);
+    assert(tb710fu_wifi_scan_names(req, 0x204, &names));
+    put(req + 8, 0xffffffffu);
+    assert(tb710fu_wifi_scan_names(req, 0x204, &names));
+}
+""")
 
     def test_scan_records(self):
         driver = (DRIVER / "src/nw_mainline.c").read_text()
@@ -358,7 +431,8 @@ class WifiScan(unittest.TestCase):
             binary = source.with_suffix(".exe")
             subprocess.run([*shlex.split(os.environ.get("CXX", "c++")),
                             *shlex.split(os.environ.get("CXXFLAGS", "")), "-std=c++17",
-                            "-I", str(DRIVER / "include"), str(source), "-o", str(binary)], check=True)
+                            "-I", str(DRIVER / "include"), "-I", str(ROOT / "package/Tb710fuWifi"),
+                            str(source), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
 

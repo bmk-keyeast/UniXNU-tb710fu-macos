@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "Tb710fuWifiAttach.h"
 #include "Tb710fuWifiBoard.h"
 #include "Tb710fuWifiManifest.h"
 #include "Tb710fuWifiMhi.h"
@@ -23,6 +24,50 @@ static unsigned gChecks, gFailures;
             printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, (what));              \
         }                                                                        \
     } while (0)
+
+static unsigned enCalls;
+static bool enReady;
+static const uint8_t testMac[6] = { 2, 0, 0, 0, 0, 1 };
+
+static bool attachEn(const uint8_t mac[6])
+{
+    ++enCalls;
+    return enReady && !memcmp(mac, testMac, sizeof testMac);
+}
+
+static void testLateAttach(void)
+{
+    Tb710fuWifiAttach plan = {0};
+    const uint64_t start = 0xfffffff0ull; /* cross a 32-bit millisecond boundary */
+    CHECK(!tb710fu_wifi_attach_due(&plan, start), "no attach before READY");
+    tb710fu_wifi_attach_begin(&plan, start);
+    CHECK(tb710fu_wifi_attach_wait_ms(&plan, start, 100) == 20 &&
+          tb710fu_wifi_attach_wait_ms(&plan, start, 5) == 5, "fast boot poll respects shorter deadlines");
+
+    unsigned enWarnings = 0;
+    /* Model both busy spins and idle wakes. An en0 that appears after 30 s
+     * gets another chance without restarting the controller or the radio. */
+    for (unsigned ms = 0; ms <= 36000; ++ms) {
+        enReady = ms > 34000;
+        if (tb710fu_wifi_attach_step(&plan, start + ms, true, testMac, attachEn)) ++enWarnings;
+        if (ms == 30000)
+            CHECK(tb710fu_wifi_attach_wait_ms(&plan, start + ms, 100) == 100,
+                  "late registration does not shorten screen-off idle waits");
+    }
+    CHECK(enCalls == 1501 + 3 && enWarnings == 1 && !plan.pending,
+          "en0 retries at 32/34/36 s and attaches once");
+    (void)tb710fu_wifi_attach_step(&plan, start + 90000, true, testMac, attachEn);
+    CHECK(enCalls == 1504, "wake cannot register a completed interface twice");
+
+    enCalls = 0;
+    tb710fu_wifi_attach_begin(&plan, 0);
+    for (unsigned ms = 0; ms <= 40000; ++ms)
+        CHECK(!tb710fu_wifi_attach_step(&plan, ms, false, testMac, attachEn), "parked");
+    CHECK(!enCalls && plan.pending && tb710fu_wifi_attach_wait_ms(&plan, 40000, 100) == 100,
+          "off or sleeping suppresses retries");
+    (void)tb710fu_wifi_attach_step(&plan, 42000, true, testMac, attachEn);
+    CHECK(enCalls == 1 && !plan.pending, "resume does not replay missed polls");
+}
 
 static void testBoard(void)
 {
@@ -420,6 +465,7 @@ static void testProto(void)
 
 int main(void)
 {
+    testLateAttach();
     testBoard();
     testManifest();
     testMhiBuilders();

@@ -1,0 +1,329 @@
+Subject: [PATCH] tb710fu: close MW006 JIT/W^X/APRR and sysctl.proc_translated gaps
+
+1. Expose sysctl.proc_translated (returning 0) on arm64 when !CONFIG_ROSETTA.
+2. Enforce MAP_JIT entitlement policy in mmap() when !CODE_SIGNING_MONITOR.
+3. Emulate Apple APRR S3_4_C15_C2_7 MSR/MRS traps and commpage slots with
+   per-thread hardware PTE W^X enforcement on MAP_JIT regions.
+
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..d0065f1 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -94,6 +94,8 @@
+ #include <sys/stat.h>
+ #include <sys/ubc.h>
+ #include <sys/ubc_internal.h>
++#include <sys/codesign.h>
++#include <libkern/amfi/amfi.h>
+ #include <sys/sysproto.h>
+ 
+ #include <sys/syscall.h>
+@@ -136,6 +138,88 @@
+ #endif
+ #include <os/overflow.h>
+ 
++static bool
++tb710fu_xml_entitlement_true(const char *xml, size_t xml_len, const char *key)
++{
++	if (xml == NULL || xml_len < 16 || key == NULL) {
++		return false;
++	}
++	size_t klen = strlen(key);
++	const char *end = xml + xml_len;
++	for (const char *p = xml; p + klen + 12 < end; p++) {
++		if (p[0] != '<' || p[1] != 'k' || p[2] != 'e' || p[3] != 'y' || p[4] != '>') {
++			continue;
++		}
++		const char *ks = p + 5;
++		if ((size_t)(end - ks) < klen + 6) {
++			break;
++		}
++		if (memcmp(ks, key, klen) != 0 || memcmp(ks + klen, "</key>", 6) != 0) {
++			continue;
++		}
++		const char *v = ks + klen + 6;
++		while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) {
++			v++;
++		}
++		if ((size_t)(end - v) >= 7 && memcmp(v, "<true/>", 7) == 0) {
++			return true;
++		}
++		return false;
++	}
++	return false;
++}
++
++static bool
++tb710fu_xml_has_jit_entitlement(const char *xml, size_t xml_len)
++{
++	return tb710fu_xml_entitlement_true(xml, xml_len, "com.apple.security.cs.allow-jit") ||
++	    tb710fu_xml_entitlement_true(xml, xml_len, "dynamic-codesigning") ||
++	    tb710fu_xml_entitlement_true(xml, xml_len, "com.apple.security.cs.allow-unsigned-executable-memory") ||
++	    tb710fu_xml_entitlement_true(xml, xml_len, "com.apple.private.security.allow-jit");
++}
++
++static bool
++tb710fu_proc_allow_jit(proc_t p)
++{
++	if (p == PROC_NULL) {
++		return false;
++	}
++	uint32_t csflags = proc_getcsflags(p);
++	if ((csflags & (CS_PLATFORM_BINARY | CS_DEBUGGED)) != 0) {
++		return true;
++	}
++	struct cs_blob *blob = csproc_get_blob(p);
++	if (blob == NULL) {
++		return false;
++	}
++	void *osent = csblob_os_entitlements_get(blob);
++	if (osent != NULL && amfi != NULL) {
++		CS_GenericBlob *xmlblob = NULL;
++		if (amfi->OSEntitlements_get_xml(osent, &xmlblob) && xmlblob != NULL) {
++			size_t length = (size_t)ntohl(xmlblob->length);
++			bool allowed = false;
++			if (length > sizeof(CS_GenericBlob)) {
++				allowed = tb710fu_xml_has_jit_entitlement(
++				    (const char *)xmlblob + sizeof(CS_GenericBlob),
++				    length - sizeof(CS_GenericBlob));
++			}
++			kfree_data(xmlblob, length);
++			if (allowed) {
++				return true;
++			}
++		}
++	}
++	void *start = NULL;
++	size_t length = 0;
++	if (csblob_get_entitlements(blob, &start, &length) == 0 &&
++	    start != NULL && length > sizeof(CS_GenericBlob)) {
++		return tb710fu_xml_has_jit_entitlement(
++		    (const char *)start + sizeof(CS_GenericBlob),
++		    length - sizeof(CS_GenericBlob));
++	}
++	return false;
++}
++
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+  * from dyld_priv.h. Basically, we attempt to draw the line of: "was this code
+@@ -476,7 +560,8 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 	}
+ 
+ 	/* Entitlement check against code signing monitor */
+-	if ((flags & MAP_JIT) && (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS)) {
++	if ((flags & MAP_JIT) &&
++		    (vm_map_csm_allow_jit(user_map) != KERN_SUCCESS || !tb710fu_proc_allow_jit(p))) {
+ 		printf("[%d] code signing monitor denies JIT mapping\n", proc_pid(p));
+ 		return EPERM;
+ 	}
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 94a949b..6788bde 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -4340,6 +4340,15 @@ sysctl_sysctl_translated(
+ 	return SYSCTL_OUT(req, &res, sizeof(res));
+ }
+ SYSCTL_PROC(_sysctl, OID_AUTO, proc_translated, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sysctl_translated, "I", "proc_translated");
++#elif defined(__arm64__)
++STATIC int
++sysctl_sysctl_translated(
++	__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int res = 0;
++	return SYSCTL_OUT(req, &res, sizeof(res));
++}
++SYSCTL_PROC(_sysctl, OID_AUTO, proc_translated, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_sysctl_translated, "I", "proc_translated");
+ #endif /* CONFIG_ROSETTA */
+ 
+ STATIC int
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 2984663..77d4498 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -919,6 +919,11 @@ commpage_init_cpu_capabilities( void )
+ 
+ 	*((uint32_t *)(_COMM_PAGE_CPU_CAPABILITIES + _COMM_PAGE_RW_OFFSET)) = (uint32_t)_cpu_capabilities;
+ 	*((uint64_t *)(_COMM_PAGE_CPU_CAPABILITIES64 + _COMM_PAGE_RW_OFFSET)) = _cpu_capabilities;
++#if defined(__arm64__)
++	*((volatile uint8_t *)(_COMM_PAGE_APRR_SUPPORT + _COMM_PAGE_RW_OFFSET)) = 1;
++	*((volatile uint64_t *)(_COMM_PAGE_APRR_WRITE_ENABLE + _COMM_PAGE_RW_OFFSET)) = 1ULL;
++	*((volatile uint64_t *)(_COMM_PAGE_APRR_WRITE_DISABLE + _COMM_PAGE_RW_OFFSET)) = 2ULL;
++#endif
+ 
+ }
+ 
+diff --git a/osfmk/arm/cpu_capabilities.h b/osfmk/arm/cpu_capabilities.h
+index 32e20da..9d6eb14 100644
+--- a/osfmk/arm/cpu_capabilities.h
++++ b/osfmk/arm/cpu_capabilities.h
+@@ -361,6 +361,9 @@ _Static_assert((_COMM_PAGE64_BASE_ADDRESS >= _COMM_PAGE64_NESTING_START) &&
+ #define _COMM_PAGE_KDEBUG_ENABLE                (_COMM_PAGE_START_ADDRESS+0x100)        // uint32_t export kdebug status bits to userspace
+ #define _COMM_PAGE_ATM_DIAGNOSTIC_CONFIG        (_COMM_PAGE_START_ADDRESS+0x104)        // uint32_t export "atm_diagnostic_config" to userspace
+ #define _COMM_PAGE_MULTIUSER_CONFIG             (_COMM_PAGE_START_ADDRESS+0x108)        // uint32_t export "multiuser_config" to userspace
++#define _COMM_PAGE_APRR_SUPPORT                 (_COMM_PAGE_START_ADDRESS+0x10C)        // uint8_t software-emulated APRR support
++#define _COMM_PAGE_APRR_WRITE_ENABLE            (_COMM_PAGE_START_ADDRESS+0x110)        // uint64_t APRR write-enable token
++#define _COMM_PAGE_APRR_WRITE_DISABLE           (_COMM_PAGE_START_ADDRESS+0x118)        // uint64_t APRR write-disable token
+ 
+ 
+ #define _COMM_PAGE_NEWTIMEOFDAY_DATA            (_COMM_PAGE_START_ADDRESS+0x120)        // used by gettimeofday(). Currently, sizeof(new_commpage_timeofday_data_t) = 40.
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0554aa8..cf762e6 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -168,6 +168,36 @@ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
+ static void handle_uncategorized(arm_saved_state_t *);
++extern void vm_map_tb710fu_update_jit_prot(vm_map_t map);
++
++static bool
++tb710fu_handle_aprr_insn(arm_saved_state_t *state, uint32_t instr)
++{
++	if (!is_saved_state64(state) || !PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		return false;
++	}
++	arm_saved_state64_t *ss64 = saved_state64(state);
++	if ((instr & 0xffffffe0U) == 0xd51cf2e0U) {
++		/* msr S3_4_C15_C2_7, Xt */
++		unsigned int rt = instr & 0x1fU;
++		uint64_t val = (rt == 31U) ? 0ULL : ss64->x[rt];
++		current_thread()->machine.reserved4 = val;
++		vm_map_tb710fu_update_jit_prot(current_map());
++		set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++		return true;
++	}
++	if ((instr & 0xffffffe0U) == 0xd53cf2e0U) {
++		/* mrs Xt, S3_4_C15_C2_7 */
++		unsigned int rt = instr & 0x1fU;
++		if (rt != 31U) {
++			uint64_t val = current_thread()->machine.reserved4;
++			ss64->x[rt] = (val != 0ULL) ? val : 2ULL;
++		}
++		set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++		return true;
++	}
++	return false;
++}
+ 
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+ 
+@@ -1190,6 +1220,9 @@ handle_uncategorized(arm_saved_state_t *state)
+ 	uint32_t                   instr     = 0;
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++	if (tb710fu_handle_aprr_insn(state, instr)) {
++		return;
++	}
+ 
+ #if CONFIG_DTRACE
+ 
+@@ -2801,7 +2834,6 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
+-__attribute__((noreturn))
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+@@ -2819,6 +2851,9 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 	}
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++	if (tb710fu_handle_aprr_insn(state, instr)) {
++		return;
++	}
+ 	codes[1] = instr;
+ 
+ 	exception_triage(exception, codes, numcodes);
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 79f983b..cd8841c 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4654,6 +4654,15 @@ vm_map_lookup_object_and_lock_entry(
+ 		prot |= VM_PROT_WRITE;
+ 	}
+ #endif /* __arm64e__ */
++#if defined(__arm64__)
++	if ((*entry)->used_for_jit && original_map == current_map()) {
++		if (current_thread()->machine.reserved4 == 1ULL) {
++			prot &= ~VM_PROT_EXECUTE;
++		} else {
++			prot &= ~VM_PROT_WRITE;
++		}
++	}
++#endif /* __arm64__ */
+ 	if (mask_protections) {
+ 		fault_type &= prot;
+ 		if (fault_type == VM_PROT_NONE) {
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..6b0d131 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -19897,6 +19897,53 @@ vm_map_csm_allow_jit(
+ #endif
+ }
+ 
++void
++vm_map_tb710fu_update_jit_prot(vm_map_t map)
++{
++	if (map == VM_MAP_NULL || !map->jit_entry_exists) {
++		return;
++	}
++	vm_map_offset_t cursor = 0;
++	for (;;) {
++		struct {
++			vm_map_offset_t start;
++			vm_map_offset_t end;
++			vm_prot_t prot;
++		} ranges[16];
++		unsigned int count = 0;
++		bool more = false;
++
++		vm_map_ilk_lock(map);
++		for (vm_map_entry_t entry = vm_map_first_entry(map);
++		    entry != vm_map_to_entry(map);
++		    entry = entry->vme_next) {
++			if (entry->vme_end <= cursor) {
++				continue;
++			}
++			if (entry->used_for_jit && !entry->is_sub_map) {
++				if (count < 16) {
++					ranges[count].start = entry->vme_start;
++					ranges[count].end = entry->vme_end;
++					ranges[count].prot = entry->protection & VM_PROT_READ;
++					count++;
++					cursor = entry->vme_end;
++				} else {
++					more = true;
++					break;
++				}
++			}
++		}
++		vm_map_ilk_unlock(map);
++
++		for (unsigned int i = 0; i < count; i++) {
++			pmap_protect(map->pmap, ranges[i].start, ranges[i].end, ranges[i].prot);
++		}
++		if (!more) {
++			break;
++		}
++	}
++}
++
+ void
+ vm_map_cs_debugged_set(
+ 	vm_map_t map,
+diff --git a/osfmk/vm/vm_map_xnu.h b/osfmk/vm/vm_map_xnu.h
+index 9d9e4a4..99e4f93 100644
+--- a/osfmk/vm/vm_map_xnu.h
++++ b/osfmk/vm/vm_map_xnu.h
+@@ -1436,6 +1436,8 @@ bool vm_map_is_map_size_valid(vm_map_t target_map, vm_size_t size, bool no_soft_
+ /* Returns the map's ID or VM_MAP_SERIAL_NONE if the input map is NULL */
+ vm_map_serial_t vm_map_maybe_serial_id(vm_map_t maybe_vm_map);
+ 
++extern void vm_map_tb710fu_update_jit_prot(vm_map_t map);
++
+ __END_DECLS
+ 
+ #endif /* XNU_KERNEL_PRIVATE */

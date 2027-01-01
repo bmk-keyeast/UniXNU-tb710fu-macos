@@ -22,6 +22,14 @@
  *
  * Key layout (1 byte): Power, Volume Increment, Volume
  * Decrement as three absolute bits plus five constant bits.
+ *
+ * Pogo keyboard layout (9-byte input, 1-byte LED output): an 8-byte standard
+ * USB boot keyboard report followed by one byte of Consumer-page media bits
+ * (Mute, Volume Up/Down, Display Brightness Up/Down).  IOHIDEventDriver stores
+ * Consumer-page elements in its keyboard element list and routes them to
+ * IOHIDConsumer, which provides native volume/brightness OSD and auto-repeat.
+ * The LED output element stays a separate 1-byte report so macOS Caps Lock
+ * feedback reaches the Pogo firmware unchanged.
  */
 #ifndef TB710FU_HID_H
 #define TB710FU_HID_H
@@ -42,17 +50,71 @@
 #define TB710FU_HID_POINTER_MAX       32767u
 #define TB710FU_HID_PEN_REPORT_ID     4u
 #define TB710FU_HID_PEN_BYTES         10u
+
+#define TB710FU_HID_KEYBOARD_BYTES        9u
+#define TB710FU_HID_KEYBOARD_LED_BYTES    1u
+#define TB710FU_HID_KEYBOARD_LED_CAPS     (1u << 1)   /* LED usage 0x02 */
+
+/* Byte 8 of the Pogo keyboard input report: Consumer page 0x0C usages. */
+#define TB710FU_HID_KB_CSMR_MUTE          (1u << 0)   /* 0x00E2 Mute */
+#define TB710FU_HID_KB_CSMR_VOL_UP        (1u << 1)   /* 0x00E9 Volume Increment */
+#define TB710FU_HID_KB_CSMR_VOL_DOWN      (1u << 2)   /* 0x00EA Volume Decrement */
+#define TB710FU_HID_KB_CSMR_BRIGHT_UP     (1u << 3)   /* 0x006F Brightness Increment */
+#define TB710FU_HID_KB_CSMR_BRIGHT_DOWN   (1u << 4)   /* 0x0070 Brightness Decrement */
+
+/* Flags returned by tb710fu_pogo_key_on_mmkey(). */
+#define TB710FU_POGO_KEY_FLAG_FN_TOGGLED  1u
+#define TB710FU_POGO_KEY_FLAG_TP_TOGGLED  2u
+
+/* Held Pogo key state across 0x11 (keyboard) and 0x12 (consumer) frames.
+ * fn_mode is the driver-side star-key lock and survives release_all/detach. */
+struct tb710fu_pogo_key_state {
+    uint8_t kb_modifiers;
+    uint8_t kb_keys[6];
+    uint16_t mm_usage[2];
+    int fn_mode;
+};
+
+/* Resolution the Pogo wheel/Z elements make macOS derive.
+ *
+ * IOHIDEventService::determineResolution() divides before shifting and
+ * truncates, so the declared ranges give (65534 / 660) = 99, i.e. 99 << 16.
+ * That clears the 18 << 16 pixel-precise threshold and stays just under the
+ * real scroll-consume threshold: IOHIPointing's SCROLL_CONSUME_RESOLUTION is
+ * 100 << 16 (fixed 100.0), and consumeClearThreshold is zero until the axis
+ * resolution reaches that value.  At 99 << 16 one integer count is only about
+ * 3.1 points (versus 10 at 31 << 16), which is what keeps both finger-follow
+ * and the post-lift momentum tail from looking like coarse stairs.
+ * Tb710fuInputHostTests.c recomputes this from the descriptor bytes. */
+#define TB710FU_HID_POGO_SCROLL_LOGICAL_MIN  (-32767)
+#define TB710FU_HID_POGO_SCROLL_LOGICAL_MAX  32767
+#define TB710FU_HID_POGO_SCROLL_PHYSICAL_MIN (-330)
+#define TB710FU_HID_POGO_SCROLL_PHYSICAL_MAX 330
+#define TB710FU_HID_POGO_SCROLL_RESOLUTION   99
 #define TB710FU_HID_POGO_MOUSE_BYTES  5u
 
 #define TB710FU_HID_KEY_POWER         (1u << 0)
 #define TB710FU_HID_KEY_VOLUME_UP     (1u << 1)
 #define TB710FU_HID_KEY_VOLUME_DOWN   (1u << 2)
 
+#define TB710FU_TOUCH_CANCELLED (-1)
 struct tb710fu_hid_contact {
     uint8_t id;
-    int active;         /* 1 = tip down + touch valid (0x03), 0 = tip up + touch valid (0x02) */
+    int active;         /* 1 down, 0 up, -1 cancelled */
     uint16_t x;         /* normalized 0..32767 */
     uint16_t y;         /* normalized 0..32767 */
+};
+
+/* One relative scroll axis as macOS reads it back out of a descriptor. */
+struct tb710fu_hid_scroll_axis {
+    int valid;          /* 1 = a Generic Desktop Wheel/Z relative field was found */
+    unsigned usage;     /* 0x38 = Wheel (vertical), 0x32 = Z (horizontal) */
+    unsigned report_size;
+    int32_t logical_min;
+    int32_t logical_max;
+    int32_t physical_min;
+    int32_t physical_max;
+    unsigned unit_exponent;
 };
 
 extern const uint8_t tb710fu_hid_touch_descriptor[];
@@ -63,6 +125,8 @@ extern const uint8_t tb710fu_hid_pointer_descriptor[];
 extern const unsigned tb710fu_hid_pointer_descriptor_bytes;
 extern const uint8_t tb710fu_hid_pen_descriptor[];
 extern const unsigned tb710fu_hid_pen_descriptor_bytes;
+extern const uint8_t tb710fu_hid_keyboard_descriptor[];
+extern const unsigned tb710fu_hid_keyboard_descriptor_bytes;
 extern const uint8_t tb710fu_hid_pogo_mouse_descriptor[];
 extern const unsigned tb710fu_hid_pogo_mouse_descriptor_bytes;
 
@@ -85,6 +149,52 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
                                 int8_t tilt_x, int8_t tilt_y,
                                 uint8_t *report, size_t bytes);
 
+/* A rejected release must precede a later press of the same pen switch.
+ * The writer returns nonzero only for accepted HID reports. */
+struct tb710fu_pen_delivery {
+    uint8_t last[TB710FU_HID_PEN_BYTES];
+    uint8_t pending_up;
+};
+typedef int (*tb710fu_pen_writer)(void *ctx, const uint8_t *report, int synthetic);
+/* Commit this state and the returned diagnosis only after a successful write.
+ * No timer injects a click. Ink mode latches at down and passes every point. */
+enum tb710fu_pen_motion_result {
+    TB_PEN_NONE, TB_PEN_ALIGNED, TB_PEN_MOVED, TB_PEN_LONG, TB_PEN_HOVER,
+    TB_PEN_FAR, TB_PEN_EXPIRED, TB_PEN_INTERRUPTED, TB_PEN_RESULT_COUNT
+};
+struct tb710fu_pen_motion {
+    uint64_t pressed_ns;
+    uint16_t start_x, start_y, last_x, last_y;
+    int16_t offset_x, offset_y;
+    uint8_t held, repeat, ink;
+};
+enum tb710fu_pen_motion_result
+tb710fu_hid_pen_position(struct tb710fu_pen_motion *motion, uint8_t *report,
+                          uint64_t now_ns, int interrupted, int ink);
+/* Suppress only redundant desktop reports after the published contact
+ * threshold has been reached. Never consume edges or advance delivery.last. */
+int tb710fu_hid_pen_quiet(const struct tb710fu_pen_motion *motion,
+                         const struct tb710fu_pen_delivery *state,
+                         const uint8_t *raw, uint64_t now_ns, int published);
+int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
+                            int synthetic, tb710fu_pen_writer write_pen, void *ctx);
+/* An NT36532 switch-only update cannot enter range or move the pointer. */
+int tb710fu_hid_pen_switches(struct tb710fu_pen_delivery *state, int barrel1, int barrel2,
+                             tb710fu_pen_writer write_pen, void *ctx);
+
+/* Pack the one-byte keyboard LED output report (Num Lock, Caps Lock, Scroll
+ * Lock, Compose, Kana in bits 0..4).  Returns TB710FU_HID_KEYBOARD_LED_BYTES
+ * or 0. */
+unsigned tb710fu_hid_keyboard_led_report(unsigned leds, uint8_t *report, size_t bytes);
+
+void tb710fu_pogo_key_init(struct tb710fu_pogo_key_state *state);
+void tb710fu_pogo_key_release_all(struct tb710fu_pogo_key_state *state);
+void tb710fu_pogo_key_on_keypress(struct tb710fu_pogo_key_state *state,
+                                  const uint8_t *payload, size_t bytes);
+unsigned tb710fu_pogo_key_on_mmkey(struct tb710fu_pogo_key_state *state,
+                                   const uint8_t *payload, size_t bytes);
+unsigned tb710fu_pogo_key_build_report(const struct tb710fu_pogo_key_state *state,
+                                         uint8_t *report, size_t bytes);
 /* Pack one relative touchpad mouse report (buttons, dx, dy, wheel, pan). */
 unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel,
                                        int8_t pan, uint8_t *report, size_t bytes);
@@ -93,5 +203,15 @@ unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, in
  * number of Input-report bits the descriptor declares for `report_id`, or 0
  * when the descriptor is inconsistent. */
 unsigned tb710fu_hid_report_bits(const uint8_t *descriptor, size_t bytes, unsigned report_id);
+
+/* Same interpreter for Output (host-to-device) report bits, e.g. the keyboard
+ * LED byte. */
+unsigned tb710fu_hid_report_output_bits(const uint8_t *descriptor, size_t bytes, unsigned report_id);
+
+/* Report the first relative Generic Desktop Wheel/Z field in the descriptor so
+ * the tests can re-derive the scroll resolution macOS will compute. Returns 1
+ * when such a field was found and `out` was filled in. */
+int tb710fu_hid_scroll_axis(const uint8_t *descriptor, size_t bytes, unsigned report_id,
+                            struct tb710fu_hid_scroll_axis *out);
 
 #endif /* TB710FU_HID_H */

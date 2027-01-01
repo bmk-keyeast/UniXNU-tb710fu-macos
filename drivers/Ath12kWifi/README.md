@@ -26,12 +26,52 @@ for a network selection from wifid. Owner teardown releases its interface.
 
 The desktop station scans the 2.4 and 5 GHz channels that the current wiphy
 permits for 20 MHz operation. Directed scans of passive-only channels listen
-for beacons. Firmware frequency limits, per-channel flags and 11d remain
+for beacons. An all-passive request passes a null SSID list and a count of
+zero to rdev_scan. Mixed lists keep their SSIDs and individual channel flags.
+Firmware frequency limits, per-channel flags and 11d remain
 under ath12k control. The UI uses the worker's frequency snapshot and reports
 an unknown country when the wiphy has no applied two-letter country code.
 The first scan after opening the interface submits each radio's native channel
 list. A failed submission returns an error to the caller. The next scan retries
 the failed radio, and closing the interface clears all submission state.
+A saved peer can outlive the 30 s scan snapshot. Apple80211 reuses a cached
+list only while at least one result is still fresh. A cache miss follows
+normal scan admission, including the post-association and TX holdoffs.
+
+On TB710FU, a change in the applied country, radar mask or passive mask
+invalidates scan coverage, including an in-flight sweep. The wireless
+worker samples the applied wiphy rules after channel-table submissions.
+Temporary station interfaces skip duplicate 11d starts for up to 60 seconds
+only when a recent firmware detection matches the current applied country.
+Firmware notifications continue to run through the native handler.
+
+The optional WiFiRegion utility reads `kern.tb710fu_wifi_region_status`.
+The root-only `kern.tb710fu_wifi_region` control requests a bounded native
+11d recheck in the world domain. A nonzero value identifies the expected
+location for comparison only. Zero cancels that comparison.
+
+The independent, privileged v2 preference selects automatic discovery or
+an assigned ISO country. Automatic mode first uses 11d. While the applied
+domain stays at 00, the worker also considers a matching connected peer's
+Country IE or consistent observations from multiple BSSIDs on distinct
+frequencies. Unassociated evidence expires after 15 seconds. A conflicting
+country suppresses this fallback. No beacon power data is imported.
+
+Enable manual hints only in a suitable, validated regulatory test profile
+with `TB710FU_WIFI_USER_COUNTRY=1` at build time. This opts in to Linux
+`CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS` and its prerequisites. By default
+manual hints are disabled. An offline driver reports the build permission
+for queuing a preference. A disabled build ignores old manual startup
+settings and continues automatic discovery. Only a single self-managed radio with current
+country support is eligible. Requests use ath12k's notifier for user hints
+and its native firmware command for automatic observations. Firmware
+decides which rules to return. The driver never grants channels, clears
+DFS/NO_IR flags or invents transmit limits. Read the applied wiphy and
+actual channel flags to verify a change.
+
+The macOS supplicant reads one root-owned preference at startup. It does
+not launch the UI. See [WiFiRegion](../../tools/tb710fu-wifi-region/) for
+the file format and interface.
 
 `userspace/driver_sheng.c` connects the original supplicant SME/WPA state
 machine to this endpoint. Settings supplies profiles through ADD/SET/
@@ -41,6 +81,13 @@ profiles offer open and OWE, passphrases allow PSK and SAE including FT,
 and raw PSKs omit SAE. The SME selects a suite from the AP advertisement.
 Host tests cover the profile and control mappings. Confirm negotiation and
 FT transitions on compatible APs with the matching daemon and kernel.
+
+After a radio transition, an idle station with a single enabled profile can
+resume even if DISCONNECT cleared its current selection. When no profile
+is loaded and the OS policy or keychain is unavailable, the daemon retries
+up to four times after 1, 2, 4 and 8 seconds. A completed scan can advance
+the next lookup. Explicit joins, disconnects and radio-off cancel pending
+lookups. These retries read local policy without requesting extra scans.
 
 Each accepted join has a 30-second deadline. Cancellation completes a
 pending request once; success follows port authorization. Association RSSI
@@ -114,6 +161,9 @@ and packages it. The consuming kernel build compiles the production manifest.
 | Original SME/WPA handshake and rekey | `python3 tools/test-supplicant.py` |
 | Native cfg80211 mapping, simulated 5785 MHz and full scans, retry and power cycles | `python3 tools/test-cfg80211-control.py` |
 | Host-only channel policy and multi-radio retries | `clang -std=c11 -Wall -Wextra -Werror tests/scan_policy_test.c -o out/scan-policy && out/scan-policy` |
+| 11d refresh and channel reporting | `clang -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc tests/region_test.c -o out/region && out/region` |
+| Country IEs, automatic and manual requests | `clang -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc tests/region_hint_test.c -o out/hint && out/hint` |
+| macOS startup preferences | `clang -std=c11 -Wall -Wextra -Werror -Iuserspace tests/region_pref_test.c -o out/pref && out/pref` |
 | Buffers, scheduling and locks | `python3 tools/test-buffers.py`, `python3 tools/test-runtime.py`, `python3 tools/test-locks.py` |
 | Crypto and notification encoding | `python3 tools/test-crypto.py --kernel`, `python3 tools/test-wireless-events.py` |
 | Exact production objects and XNU imports | `python3 tools/check-mainline-link.py --build-report FILE --kernel FILE` |

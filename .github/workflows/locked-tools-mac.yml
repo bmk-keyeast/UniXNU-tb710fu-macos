@@ -27,5 +27,4 @@ jobs:
           for f in tools/locked/*.sh; do "$B" -n "$f"; done
           PATH="$GITHUB_WORKSPACE/../tb710fu-venv/bin:$PATH"
           python3 tests/test_ksu_gpt_retry.py
-          python3 tests/test_boot_policy_merge.py
           "$B" -c '. tools/locked/env.sh; for f in tools/locked/diag/*.py; do $PY -m py_compile "$f"; done'

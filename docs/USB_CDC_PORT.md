@@ -15,10 +15,35 @@
 
 Common built-in commands: `help`, `disp`, `gpu`, `cpu`, `power`, `bl`, `input`, `wifi`, `bt`, `iris`, `cam`, `audio`, `frame`, `type <text>`, `ps`, `ioreg`, `ls`, `cat`, `stat`, `edl`, `reboot`.
 
+## Collecting startup events
+
+Match the USB identity above before opening a port. The firmware menu and
+kernel enumerate separately. Port numbers are assigned by the host. Arm a
+reader before the kernel appears, set DTR and feed the kernel byte stream to
+`python3 -u tools/tb710fu_boot_events.py` on stdin. The parser is passive.
+It reports fixed JSON labels and selected numeric error codes. It drops
+paths, addresses and the source text. Each label appears at most once per
+invocation. Use one stream per boot and retain only the event stream. The
+parser keeps at most 2048 bytes of a partial line between reads, so a missing
+label is inconclusive.
+
+- `mountroot_called` records entry. `apfs_boot_shim` is much later, after
+  Data and firmlinks. A reference to the APFS tools alone is not a mount error.
+- `init_exec_begin` is an attempt. Check `signature_page_rejected`,
+  `init_load_error` and `init_exec_panic` separately. Do not infer a PID 1
+  errno from the code-signature validator's return value.
+- The normal panic handling in core patch 0014 can drain CDC for 6 seconds
+  before `panic_loop`. The message marks a terminal state. It does not
+  identify the faulting function. Host receive timestamps include buffering.
+- `root_notification_observed` comes from the lower-priority display thread
+  after a 250 ms settle. A panic immediately after notification can hide it.
+  Firmware radio readiness does not demonstrate association or SSH.
+
 ## Host Verification & Limits
 
 ```sh
 python3 scripts/check_usb_cdc_protocol.py
+python3 tools/test_tb710fu_boot_events.py
 ```
 
 Compiles the CDC-ACM protocol, ring buffer, and `CdcTransportGuard` test suite with `-Wall -Wextra -Werror` and ASan/UBSan. Because the USB drain runs on a scheduled kernel worker, final panic lines after the scheduler halts may not flush over USB.

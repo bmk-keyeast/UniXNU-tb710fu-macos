@@ -1,0 +1,22 @@
+Subject: [TB710FU] Remove the obsolete scheduled-present wrapper
+Origin-Commit: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+Upstream-Ref: UniXNU/NativeMetal@7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+
+Both submission and the host entry point already pass a device to
+nm_v2_scheduled_present_enabled_for_device. Drop the unused null-device
+wrapper so the ObjC++ harness builds under -Werror without disabling
+unused-function warnings.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1217,8 +1217,5 @@
+     }
+     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+ }
+-static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
+-    return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
+-}
+-
++
+ // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):

@@ -23,6 +23,7 @@
 
 #include "CdcBoardPower.h"
 #include "CdcDwc3.h"
+#include "CdcUsbPower.h"
 #include "CdcHardware.h"
 #include "CdcKernelTap.h"
 #include "CdcQcomRpmh.h"
@@ -114,6 +115,8 @@ extern volatile uint32_t native_ufs_dpu_smmu[24]
 extern volatile uint32_t native_ufs_dpu_state
     __attribute__((weak_import));
 extern bool tb710fu_backlight_power(bool on)
+    __attribute__((weak_import));
+extern bool tb710fu_backlight_is_off(void)
     __attribute__((weak_import));
 extern int tb710fu_backlight_set_level(uint32_t level)
     __attribute__((weak_import));
@@ -1784,11 +1787,144 @@ static int cdc_queue_display_thread(const char *reason)
  * board.toml) without blocking 8+ s waiting for a host DTR open.
  */
 
-static volatile uint32_t gCdcHostYield = 0;
-static volatile uint32_t gCdcHostPaused = 0;
-static volatile uint32_t gCdcSleepPause = 0;
-static volatile uint32_t gCdcSleepPaused = 0;
+// A successful yield covers both requesters. Test for no owners and
+// revoke the acknowledgement in ONE operation before touching DWC3 again.
+// A host arriving during reclaim cannot accept a stale acknowledgement.
+enum { kCdcHost = 1u, kCdcSleep = 2u, kCdcParked = 4u };
+static uint32_t gCdcPark;
+static uint32_t gCdcNeedsPark;
+static unsigned gCdcPollChannel;
 static volatile uint32_t gCdcWorkerStopped = 0;
+static uint32_t gUsbSession;
+static uint32_t gCdcCableEpoch; // odd only while the battery driver confirms detach
+static uint32_t gCdcDarkWaits;
+static uint32_t gCdcPollPhase;
+
+static void cdc_poll_phase(uint32_t phase)
+{
+    if (__atomic_load_n(&gCdcPollPhase, __ATOMIC_RELAXED) != phase)
+        __atomic_store_n(&gCdcPollPhase, phase, __ATOMIC_RELEASE);
+}
+
+uint32_t tb710fu_cdc_dark_waits(void)
+{
+    return __atomic_load_n(&gCdcDarkWaits, __ATOMIC_RELAXED);
+}
+
+void tb710fu_cdc_detached_hint(int detached)
+{
+    uint32_t old = __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE);
+    while ((old & 1u) != (uint32_t)(detached != 0)) {
+        if (__atomic_compare_exchange_n(&gCdcCableEpoch, &old, old + 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (!detached) thread_wakeup((event_t)&gCdcPollChannel);
+            return;
+        }
+    }
+}
+
+static uint32_t cdc_park_state(void)
+{
+    return __atomic_load_n(&gCdcPark, __ATOMIC_ACQUIRE);
+}
+
+uint32_t tb710fu_cdc_poll_status(void)
+{
+    if (__atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return kCdcPollStopped;
+    const uint32_t parked = cdc_park_state();
+    if (parked & kCdcHost) return kCdcPollHost;
+    if (parked & (kCdcSleep | kCdcParked)) return kCdcPollSleep;
+    return __atomic_load_n(&gCdcPollPhase, __ATOMIC_ACQUIRE);
+}
+
+static void cdc_wait_for_reclaim(void)
+{
+    __atomic_fetch_or(&gCdcPark, kCdcParked, __ATOMIC_ACQ_REL);
+    thread_wakeup((event_t)&gCdcPark);
+    for (;;) {
+        uint32_t expected = kCdcParked;
+        if (__atomic_compare_exchange_n(&gCdcPark, &expected, 0u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+        if (assert_wait((event_t)&gCdcPark, THREAD_UNINT) != THREAD_WAITING) continue;
+        if (cdc_park_state() == kCdcParked)
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else
+            (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+static int cdc_park_status(uint32_t owner)
+{
+    const uint32_t state = cdc_park_state();
+    if (!(state & owner) || __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return -1;
+    return (state & kCdcParked) != 0;
+}
+
+static int cdc_request_park(uint32_t owner, unsigned timeout_ms)
+{
+    __atomic_fetch_or(&gCdcPark, owner, __ATOMIC_ACQ_REL);
+    if (!__atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE)) return 1;
+    // Wake a normal poll without shortening an SMMU or reset settle delay.
+    thread_wakeup((event_t)&gCdcPollChannel);
+    uint64_t deadline;
+    clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+    for (;;) {
+        const int status = cdc_park_status(owner);
+        if (status) return status > 0;
+        if (mach_absolute_time() >= deadline) return 0;
+        if (assert_wait_deadline((event_t)&gCdcPark, THREAD_UNINT, deadline) != THREAD_WAITING)
+            continue;
+        if (cdc_park_status(owner))
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else
+            (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+static void cdc_release_park(uint32_t owner)
+{
+    if (__atomic_fetch_and(&gCdcPark, ~owner, __ATOMIC_ACQ_REL) & owner)
+        thread_wakeup((event_t)&gCdcPark);
+}
+
+static void cdc_wait_poll(unsigned ms, uint32_t cable)
+{
+    uint64_t deadline;
+    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+    if (assert_wait_deadline((event_t)&gCdcPollChannel, THREAD_UNINT, deadline) != THREAD_WAITING) return;
+    // Close the notification-before-wait race, including a rapid
+    // plug/unplug that returns to the same logical cable state.
+    if ((cdc_park_state() & (kCdcHost | kCdcSleep)) ||
+        (ms > 20u && cable != __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE)))
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else {
+        if (ms > 20u) __atomic_add_fetch(&gCdcDarkWaits, 1u, __ATOMIC_RELAXED);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+// Only the CDC worker touches DWC3. A battery refresh spanning a reset,
+// suspend or OTG handoff must not reuse the previous host's power budget.
+uint32_t tb710fu_cdc_usb_session(void)
+{
+    if (cdc_park_state()) return 0;
+    return __atomic_load_n(&gUsbSession, __ATOMIC_ACQUIRE);
+}
+
+static int cdc_prepare_worker(void)
+{
+    // Cover a sleep request arriving while the first dwc3_start is still
+    // running. Later restarts temporarily clear the controller DMA field.
+    __atomic_store_n(&gCdcNeedsPark, 1u, __ATOMIC_RELEASE);
+    const int ready = cdc_prepare(&gCdc);
+    __atomic_store_n(&gCdcNeedsPark, gCdc.controller.dma != NULL, __ATOMIC_RELEASE);
+    if (!ready) {
+        __atomic_store_n(&gCdcWorkerStopped, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gCdcPark);
+    }
+    __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
+    return ready;
+}
 
 static void cdc_worker(void *argument, wait_result_t wait_result)
 {
@@ -1812,8 +1948,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
         thread_block(THREAD_CONTINUE_NULL);
     }
     cdc_log("TB710FU CDC: image %s\n", TB710FU_CDC_IMAGE);
-    const int ready = cdc_prepare(&gCdc);
-    __atomic_store_n(&gSmmuSettled, 1u, __ATOMIC_RELEASE);
+    const int ready = cdc_prepare_worker();
     cdc_log("TB710FU CDC: stage=%s failure=%s\n", gStage,
            gReport.failure ? gReport.failure : "-");
     cdc_log("TB710FU CDC: gcc bcr=%08x gdscr=%08x sts=%08x m=%08x s=%08x "
@@ -1922,41 +2057,25 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
         unsigned previous = 0;
         int bus_seen = 0, setup_seen = 0, yield_marked = 0;
         unsigned rounds = 0, beats = 0, recovery_attempts = 0;
+        struct tb710fu_cdc_poll_state cadence = {0};
         // Mask only link state (21:18) and speed (2:0), NOT SOFFN (16:3),
         // which ticks every 125 us and previously flooded the 64 KiB log ring.
         uint32_t last_dsts_link = cdc_read(gCdc.dwc, 0xc70c) & ((0xfu << 18) | 7u);
         uint64_t last_events = 0;
+        uint32_t session = 0;
         while (gCdc.controller.running && !gCdc.controller.failed) {
-            if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
-                const int for_sleep = !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE);
+            const uint32_t owners = cdc_park_state();
+            if (owners & (kCdcHost | kCdcSleep)) {
+                cdc_poll_phase(kCdcPollStarting);
+                __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
+                const int for_sleep = !(owners & kCdcHost);
                 struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
                 IOLog("TB710FU CDC: %s dctl=%08x dsts=%08x count=%08x last=%08x\n",
                       for_sleep ? "sleep-pause" : "yielding",
                       cdc_read(gCdc.dwc, 0xc704), cdc_read(gCdc.dwc, 0xc70c),
                       cdc_read(gCdc.dwc, 0xc40c), gCdc.controller.last_event);
                 if (!tb710fu_dwc3_yield(&gCdc.controller)) break;
-                if (!for_sleep) {
-                    __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
-                    thread_wakeup((event_t)&gCdcHostPaused);
-                } else {
-                    __atomic_store_n(&gCdcSleepPaused, 1u, __ATOMIC_RELEASE);
-                    thread_wakeup((event_t)&gCdcSleepPaused);
-                }
-                while (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
-                       __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
-                    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) &&
-                        !__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE)) {
-                        __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
-                        thread_wakeup((event_t)&gCdcHostPaused);
-                    }
-                    uint64_t dl;
-                    clock_interval_to_deadline(50u, NSEC_PER_MSEC, &dl);
-                    (void)assert_wait_deadline((event_t)&gCdcHostYield, THREAD_UNINT, dl);
-                    thread_block(THREAD_CONTINUE_NULL);
-                }
-                __atomic_store_n(&gCdcHostPaused, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&gCdcSleepPaused, 0u, __ATOMIC_RELEASE);
+                cdc_wait_for_reclaim();
                 cdc_write(gCdc.qscratch, 0x10,
                           cdc_read(gCdc.qscratch, 0x10) | (1u << 20) | (1u << 28));
                 if (!tb710fu_dwc3_start(&gCdc.controller, &saved_ops, (uint8_t *)gCdc.dma,
@@ -1976,14 +2095,26 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 bus_seen = setup_seen = 0;
                 last_events = 0;
                 recovery_attempts = 0;
+                cadence.idle_ticks = 0;
+                // A disconnected worker can now block between checks. Bound
+                // the recovered fast window by time as well as poll count.
+                clock_interval_to_deadline(3u, NSEC_PER_SEC, &cadence.reclaim_deadline);
                 IOLog("TB710FU CDC: reclaimed (%s) reset=%u dsts=%08x\n",
                       for_sleep ? "wake" : "host",
                       (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
                 continue;
             }
+            const uint64_t resets = gCdc.controller.resets;
+            const uint64_t events_before = gCdc.controller.events;
             tb710fu_dwc3_poll(&gCdc.controller);
+            if (!tb710fu_dwc3_usb_active(&gCdc.controller)) {
+                __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
+            } else if (!__atomic_load_n(&gUsbSession, __ATOMIC_RELAXED) || resets != gCdc.controller.resets) {
+                if (++session == 0u) ++session;
+                __atomic_store_n(&gUsbSession, session, __ATOMIC_RELEASE);
+            }
             if (gCdc.controller.failed && recovery_attempts < 8u &&
-                !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+                !(cdc_park_state() & kCdcHost)) {
                 ++recovery_attempts;
                 struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
                 IOLog("TB710FU CDC: recovering from failure '%s' (attempt %u/8, last=%08x)\n",
@@ -2003,6 +2134,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                     previous = rounds = beats = 0;
                     bus_seen = setup_seen = 0;
                     last_events = 0;
+                    cadence = (struct tb710fu_cdc_poll_state){0};
                     IOLog("TB710FU CDC: recovered reset=%u dsts=%08x\n",
                           (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
                     continue;
@@ -2012,15 +2144,14 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
             if (gCdc.controller.configured) recovery_attempts = 0;
             if (gPendingCmd) cdc_exec_pending_cmd();
             ++rounds;
-            if (!gCdc.controller.configured && beats < 6u) {
+            if (!gCdc.controller.configured && beats < 6u && (rounds % 500u) == 0u) {
                 const uint32_t dsts_now = cdc_read(gCdc.dwc, 0xc70c);
                 const uint32_t dsts_link = dsts_now & ((0xfu << 18) | 7u);
                 const int early_beat = (rounds == 1000u || rounds == 3000u || rounds == 6000u);
                 const int periodic_beat = ((rounds % 10000u) == 0u);
                 const int state_changed = (dsts_link != last_dsts_link ||
                                            gCdc.controller.events != last_events);
-                if (early_beat || periodic_beat ||
-                    (state_changed && (rounds % 500u) == 0u)) {
+                if (early_beat || periodic_beat || state_changed) {
                     last_dsts_link = dsts_link;
                     last_events = gCdc.controller.events;
                     ++beats;
@@ -2069,26 +2200,26 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 previous = state;
             }
             if (!gCdc.controller.running) break;
-            if (!gCdc.controller.configured && rounds < 30000u) {
+            const uint32_t poll_ms = tb710fu_cdc_poll_ms(&gCdc.controller, &cadence, rounds,
+                events_before, cadence.reclaim_deadline ? mach_absolute_time() : 0, gPendingCmd != 0, yield_marked);
+            if (!poll_ms) {
+                cdc_poll_phase(kCdcPollFast);
                 cdc_delay(NULL, 100u);
                 continue;
             }
             if (!yield_marked) cdc_lane_op(NULL, "cdcblk");
-            static uint64_t idle_ev = 0;
-            static unsigned idle_ticks = 0;
-            /* An unplugged port idles like a quiet console; CONNECT_DONE is an event, so it returns to 2 ms. */
-            if ((!gCdc.controller.connected || gCdc.controller.configured) && !gPendingCmd &&
-                gCdc.controller.events == idle_ev) {
-                if (idle_ticks < 25u) ++idle_ticks;
-            } else {
-                idle_ev = gCdc.controller.events;
-                idle_ticks = 0u;
-            }
-            const uint32_t poll_ms = (yield_marked && idle_ticks >= 25u) ? 20u : 2u;
-            uint64_t deadline;
-            clock_interval_to_deadline(poll_ms, NSEC_PER_MSEC, &deadline);
-            (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, deadline);
-            thread_block(THREAD_CONTINUE_NULL);
+            const uint32_t cable = __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE);
+            const int dark = poll_ms == 20u && (cable & 1u) &&
+                tb710fu_backlight_is_off && tb710fu_backlight_is_off();
+            const int pending = gPendingCmd != 0u;
+            const unsigned wait_ms = tb710fu_cdc_detached_ms(&gCdc.controller, poll_ms,
+                events_before, cable & 1u, dark, pending);
+            cdc_poll_phase(poll_ms != 20u ? kCdcPollFast :
+                !tb710fu_cdc_idle_ready(&gCdc.controller, events_before, pending) ? kCdcPollEndpoint :
+                !tb710fu_backlight_is_off ? kCdcPollNoPanel :
+                !(cable & 1u) ? kCdcPollNeedProof :
+                wait_ms == 40u ? kCdcPollDark : kCdcPollLit);
+            cdc_wait_poll(wait_ms, cable);
             if (!yield_marked) {
                 yield_marked = 1;
                 cdc_lane_op(NULL, "cdcwake");
@@ -2097,14 +2228,15 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 cdc_checkpoint("cdcwake");
             }
         }
+        __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
         cdc_checkpoint("cdcstop");
         IOLog("TB710FU CDC: worker stopped: %s yield=%u dctl=%08x dsts=%08x count=%08x last=%08x\n",
               gCdc.controller.failure ? gCdc.controller.failure : "stopped",
-              __atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE),
+              cdc_park_state() & kCdcHost,
               cdc_read(gCdc.dwc, 0xc704), cdc_read(gCdc.dwc, 0xc70c),
               cdc_read(gCdc.dwc, 0xc40c), gCdc.controller.last_event);
         __atomic_store_n(&gCdcWorkerStopped, 1u, __ATOMIC_RELEASE);
-        thread_wakeup((event_t)&gCdcHostPaused);
+        thread_wakeup((event_t)&gCdcPark);
         cdc_log("TB710FU CDC: transport stopped: %s (ev=%llu last=%08x req=%llu)\n",
                gCdc.controller.failure ? gCdc.controller.failure : "stopped",
                (unsigned long long)gCdc.controller.events,
@@ -2205,25 +2337,13 @@ int tb710fu_cdc_smmu_info(uint32_t *slot, uint32_t *bank)
 
 int tb710fu_cdc_yield_to_host(void)
 {
-    __atomic_store_n(&gCdcHostYield, 1u, __ATOMIC_RELEASE);
-    if (!gCdc.controller.dma) return 1;
-    for (unsigned i = 0; i < 100u; ++i) {
-        if (__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE)) return 1;
-        if (__atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) {
-            IOLog("TB710FU CDC: host request rejected, worker stopped\n");
-            return 0;
-        }
-        uint64_t dl;
-        clock_interval_to_deadline(10u, NSEC_PER_MSEC, &dl);
-        (void)assert_wait_deadline((event_t)&gCdcHostPaused, THREAD_UNINT, dl);
-        thread_block(THREAD_CONTINUE_NULL);
-    }
-    return __atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE) != 0;
+    if (!__atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE) && tb710fu_cdc_owns_display()) return 0;
+    return cdc_request_park(kCdcHost, 1000u);
 }
 
 int tb710fu_cdc_usb3_supply(int enable)
 {
-    if (!__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE) || !gCdc.rsc ||
+    if (cdc_park_status(kCdcHost) != 1 || !gCdc.rsc ||
         !gUsb3LdoAddress || !tb710fu_rpmh_irq_update) return 0;
     const struct tb710fu_cdc_rsc_layout layout =
         tb710fu_cdc_rsc_layout(cdc_read(gCdc.rsc, 0));
@@ -2249,31 +2369,19 @@ int tb710fu_cdc_usb3_supply(int enable)
 
 void tb710fu_cdc_reclaim_from_host(void)
 {
-    __atomic_store_n(&gCdcHostYield, 0u, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gCdcHostYield);
+    cdc_release_park(kCdcHost);
 }
 
 void tb710fu_cdc_sleep_suspend(void)
 {
-    if (!gCdc.controller.dma || __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return;
-    __atomic_store_n(&gCdcSleepPause, 1u, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gSleepChannel);
-    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) return;
-    for (unsigned i = 0; i < 20u; ++i) {
-        if (__atomic_load_n(&gCdcSleepPaused, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE))
-            return;
-        uint64_t dl;
-        clock_interval_to_deadline(10u, NSEC_PER_MSEC, &dl);
-        (void)assert_wait_deadline((event_t)&gCdcSleepPaused, THREAD_UNINT, dl);
-        thread_block(THREAD_CONTINUE_NULL);
-    }
+    if (!__atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return;
+    (void)cdc_request_park(kCdcSleep, 200u);
 }
 
 void tb710fu_cdc_sleep_resume(void)
 {
-    if (!__atomic_exchange_n(&gCdcSleepPause, 0u, __ATOMIC_ACQ_REL)) return;
-    thread_wakeup((event_t)&gCdcHostYield);
+    cdc_release_park(kCdcSleep);
 }
 
 int tb710fu_cdc_smmu_settled(void)
@@ -2294,7 +2402,7 @@ int tb710fu_cdc_smmu_settled(void)
  */
 static int cdc_panic_channel_live(void)
 {
-    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) return 0;
+    if (cdc_park_state() & kCdcHost) return 0;
     return gCdc.controller.dma != NULL && gCdc.controller.adopted &&
            gCdc.controller.ops.read32 != NULL && gCdc.controller.ops.write32 != NULL;
 }

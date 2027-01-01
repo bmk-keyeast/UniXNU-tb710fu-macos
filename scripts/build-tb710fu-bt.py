@@ -69,6 +69,9 @@ HEADERS = [
     PACKAGE / 'Tb710fuBluetoothGeni.h',
     PACKAGE / 'Tb710fuBluetoothClock.h',
     PACKAGE / 'Tb710fuBluetoothHci.h',
+    PACKAGE / 'Tb710fuBluetoothHciShim.h',
+    PACKAGE / 'Tb710fuBluetoothExtended.h',
+    PACKAGE / 'qbt_transport.h',
     PACKAGE / 'Tb710fuBluetoothQca.h',
     PACKAGE / 'Tb710fuBluetoothPower.h',
     PACKAGE / 'Tb710fuBluetoothFirmware.h',
@@ -191,17 +194,19 @@ def invalidate_link(digest):
 
 def plan():
     """Print the archive contents and the record/toolchain the real build will use (no tree needed)."""
-    missing = [str(path) for path in C_SOURCES + CPP_SOURCES + HEADERS if not path.is_file()]
+    missing = [str(path) for path in C_SOURCES + BSD_SOURCES + CPP_SOURCES + HEADERS if not path.is_file()]
     if missing:
         raise SystemExit('missing sources:\n  ' + '\n  '.join(missing))
     print(json.dumps({
         'archive': str(OUT / ARCHIVE_NAME),
         'c_sources': [reported(path) for path in C_SOURCES],
+        'bsd_sources': [reported(path) for path in BSD_SOURCES],
         'cpp_sources': [reported(path) for path in CPP_SOURCES],
         'headers': [reported(path) for path in HEADERS],
-        'records': {'c': str(RECORD_C), 'cpp': str(RECORD_CPP)},
+        'records': {'c': str(RECORD_C), 'bsd': str(RECORD_BSD), 'cpp': str(RECORD_CPP)},
         'target': TARGET,
         'c_records_present': RECORD_C.is_file(),
+        'bsd_records_present': RECORD_BSD.is_file(),
         'cpp_records_present': RECORD_CPP.is_file(),
         'deferred_constructor': '__GLOBAL__sub_I_Tb710fuBluetooth.cpp',
         'boot_args': {'bt': '0..4 staged bring-up', 'tb710fu-bt-speed': 'override max-speed',
@@ -286,7 +291,7 @@ def main():
         'archive_sha256': digest,
         'framework_revision': revision,
         'objects': {obj.name: sha(obj) for obj in objects},
-        'sources': {reported(path): sha(path) for path in C_SOURCES + CPP_SOURCES + HEADERS},
+        'sources': {reported(path): sha(path) for path in C_SOURCES + BSD_SOURCES + CPP_SOURCES + HEADERS},
         'compile_commands_sha256': {name: hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
                                     for name, cmd in commands.items()},
         'host_checks': 'scripts/check-tb710fu-bt-host.py',

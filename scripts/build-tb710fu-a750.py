@@ -51,6 +51,7 @@ REQUIRED_SYMBOLS = (
     '_tb710fu_a750_prepare_firmware',
     '_tb710fu_a750_start',
     '_tb710fu_a750_report',
+    '_tb710fu_a750_job_submitted',
     '_native_gop_handoff_call',
     '_native_gop_handoff_memory',
 )
@@ -431,7 +432,8 @@ def main() -> None:
         '    if(status)return poison();\n',
         '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n':
             '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n'
-            '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n',
+            '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n'
+            '    tb710fu_a750_job_submitted();\n',
     }
     # The current Adreno740 source already carries the single-ring fence
     # numbering fix in its upstream implementation. Do not require the old
@@ -442,6 +444,7 @@ def main() -> None:
         submit_replacements.pop(submit_anchor, None)
     gen_submit = make_compile_view(
         out, submit_source, submit_replacements,
+        'extern "C" void tb710fu_a750_job_submitted(void);\n'
         'extern "C" void tb710fu_dpu_ubwc_note_gpu_write(unsigned long long compFirstPa, unsigned int fence, unsigned int ring);\n')
 
     gen_user_client = make_compile_view(out, adreno / 'NativeAdrenoUserClient.cpp', {

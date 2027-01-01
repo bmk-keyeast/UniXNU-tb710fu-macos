@@ -165,7 +165,7 @@ struct view {
 };
 static void view(struct view *v, const struct qcom_iris_buffer_query *q)
 {
-    static const u32 codecs[] = {V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9};
+    static const u32 codecs[] = {V4L2_PIX_FMT_H264, V4L2_PIX_FMT_HEVC, V4L2_PIX_FMT_VP9, V4L2_PIX_FMT_AV1};
     __builtin_memset(v, 0, sizeof *v);
     v->caps.max_mbpf = q->max_mbpf;
     v->caps.max_frame_width = 8192;   /* platform_inst_cap_sm8550 */

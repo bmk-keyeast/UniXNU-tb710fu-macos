@@ -67,8 +67,8 @@ PeerInfo inspectPeer(int fd) {
         p.isSecurityAgentHelper = true;
     }
     if (p.isRoot || p.isSecurityAgentHelper ||
-        p.path.find("/OPDTouchControl.app/") != std::string::npos ||
-        p.path.find("/opd-unlock-ctl") != std::string::npos) {
+        p.path == "/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" ||
+        p.path == "/usr/local/bin/opd-unlock-ctl") {
         p.isTrustedUi = true;
     }
     return p;
@@ -76,7 +76,9 @@ PeerInfo inspectPeer(int fd) {
 
 std::string jsonBool(bool b) { return b ? "true" : "false"; }
 
-std::string buildStatusJson(bool includeSystemSettings = true) {
+// Read the three related records under gStateMutex. The returned fields are
+// the only snapshot used for this reply. Never cache a lockout across requests.
+std::string storedStatusFields() {
     VaultEnvelope env;
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
     bool vaultOk = vaultExists && loadVault(env);
@@ -86,17 +88,11 @@ std::string buildStatusJson(bool includeSystemSettings = true) {
     DisplayAlignState dst;
     bool dstPresent = loadDisplayState(dst);
 
-    std::string resp = "{";
-    resp += "\"ok\":true";
-    if (includeSystemSettings) {
-        resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
-        resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
-        resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
-        resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
-    }
+    std::string resp;
     resp += ",\"vaultPresent\":" + jsonBool(vaultOk);
     resp += ",\"vaultCorrupt\":" + jsonBool(vaultCorrupt);
-    resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : "") + "\"";
+    std::string effectiveUser = vaultOk ? env.username : resolveFallbackUsername();
+    resp += ",\"username\":\"" + json_detail::escape(effectiveUser) + "\"";
     resp += ",\"pinEnabled\":" + jsonBool(vaultOk && env.pinSlot.enabled);
     resp += ",\"pinLength\":" + std::to_string(vaultOk && env.pinSlot.enabled ? env.pinSlot.pinLength : 4u);
     resp += ",\"patternEnabled\":" + jsonBool(vaultOk && env.patternSlot.enabled);
@@ -113,6 +109,18 @@ std::string buildStatusJson(bool includeSystemSettings = true) {
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
     resp += ",\"dynamicVolumeKeys\":" + jsonBool(dstPresent ? dst.dynamicVolumeKeys : true);
+    return resp;
+}
+
+std::string buildStatusJson(const std::string &stored = storedStatusFields(), bool includeSystemSettings = true) {
+    std::string resp = "{\"ok\":true";
+    if (includeSystemSettings) {
+        resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
+        resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
+        resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
+        resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
+    }
+    resp += stored;
     resp += "}";
     return resp;
 }
@@ -145,13 +153,24 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return errJson("bad_request", "missing cmd");
     }
 
+    if (cmd == "status") {
+        // Keep desktop status polls serialized, but never hold gStateMutex
+        // while waiting for their security(1) subprocess. The plugin only reads
+        // local state and must not queue behind that subprocess at lock time.
+        static std::mutex desktopPollMutex;
+        std::unique_lock<std::mutex> poll(desktopPollMutex, std::defer_lock);
+        if (!peer.isSecurityAgentHelper) poll.lock();
+        std::string stored;
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            stored = storedStatusFields();
+        }
+        return buildStatusJson(stored, !peer.isSecurityAgentHelper);
+    }
+
+    // Keep the complete read-modify-write sequence serialized for every change.
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
-
-    if (cmd == "status") {
-        // The unlock view needs the vault, lockout and display, never a security(1) subprocess.
-        return buildStatusJson(!peer.isSecurityAgentHelper);
-    }
 
     if (cmd == "get_display_state") {
         return buildDisplayStateJson();
@@ -257,8 +276,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         LockoutState lst = loadLockout();
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
-        os_log(OS_LOG_DEFAULT, "[opd-unlockd] try_boot_autologin OK for user=%{public}s (autologin=1 cold boot)",
-               user.c_str());
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] try_boot_autologin OK");
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(user) +
                            "\",\"password\":\"" + json_detail::escape(plainPass) + "\"}";
@@ -341,8 +359,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!decOk) {
             LockoutDecision after = recordFailedAttempt(lst, now);
             saveLockout(lst);
-            os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s failed (failCount=%u cooldown=%us forceNative=%d)",
-                   cmd.c_str(), after.failCount, after.cooldownRemaining, (int)after.forceNativePassword);
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s failed", cmd.c_str());
             std::string r = "{\"ok\":false,\"error\":\"wrong_secret\"";
             r += ",\"failCount\":" + std::to_string(after.failCount);
             r += ",\"cooldownRemaining\":" + std::to_string(after.cooldownRemaining);
@@ -360,8 +377,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
-        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s OK for user=%{public}s (peer=%{public}s)",
-               cmd.c_str(), env.username.c_str(), peer.isSecurityAgentHelper ? "SecurityAgentHelper" : (peer.isRoot ? "root" : "user"));
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s OK", cmd.c_str());
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
         // ONLY release decrypted password to verified SecurityAgentHelper-arm64 (never to normal userland apps!)
@@ -374,6 +390,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "verify_native") {
+        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
+            return errJson("unauthorized");
+        }
         std::string user, pass;
         if (!json_detail::findJsonString(req, "username", user) ||
             !json_detail::findJsonString(req, "password", pass)) {
@@ -386,7 +405,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             LockoutState lst = loadLockout();
             recordSuccessfulAuth(lst, now);
             saveLockout(lst);
-            os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_native OK for user=%{public}s; lockout cleared", user.c_str());
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_native OK");
             return "{\"ok\":true}";
         }
         return errJson("wrong_password");
@@ -394,6 +413,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
     // ---- Admin / Configuration Mutations ----
     if (cmd == "setup_pin" || cmd == "setup_pattern") {
+        if (!peer.isTrustedUi) {
+            return errJson("unauthorized");
+        }
         std::string user, pass, secret;
         if (!json_detail::findJsonString(req, "username", user) ||
             !json_detail::findJsonString(req, "password", pass) ||
@@ -462,11 +484,14 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         LockoutState lst = loadLockout();
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
-        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s saved for user=%{public}s", cmd.c_str(), user.c_str());
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s saved", cmd.c_str());
         return buildStatusJson();
     }
 
     if (cmd == "set_prefs") {
+        if (!peer.isTrustedUi) {
+            return errJson("unauthorized");
+        }
         VaultEnvelope env;
         if (!loadVault(env)) {
             return errJson("vault_missing");
@@ -487,10 +512,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             env.hidePattern = hp;
         }
         if (!saveVault(env)) return errJson("vault_save_failed");
-        return buildStatusJson();
+        return buildStatusJson(storedStatusFields(), !peer.isSecurityAgentHelper);
     }
 
     if (cmd == "enable_authdb") {
+        if (!peer.isTrustedUi) {
+            return errJson("unauthorized");
+        }
         if (!peer.isRoot) {
             std::string user, pass;
             if (!json_detail::findJsonString(req, "username", user) ||
@@ -520,6 +548,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "reset_lockout") {
+        if (!peer.isTrustedUi) {
+            return errJson("unauthorized");
+        }
         if (!peer.isRoot) {
             std::string user, pass;
             if (!json_detail::findJsonString(req, "username", user) ||

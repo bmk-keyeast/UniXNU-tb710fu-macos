@@ -103,7 +103,7 @@ struct qcom_iris_cap_value {
 };
 struct qcom_iris_subscription {
     uint32_t bitstream_resolution, crop_offsets[2], bit_depth, coded_frames, fw_min_count, pic_order_cnt, color_info, profile, level,
-        tier;
+        tier, film_grain, super_block;
 };
 enum {QcomIrisInternalMax = 64};
 struct qcom_iris_internal {

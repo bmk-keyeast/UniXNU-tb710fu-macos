@@ -42,7 +42,7 @@ def check_generated_display():
         'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
         'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
         'if(pending){latchTimer->setTimeoutUS(late?8000:150);return;}',
-        'if(!retireSwap(request,true,latchNow))return;',
+        '(void)retireSwap(request,true,latchNow);',
         'mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]',
         'tbEnsureDirectCoherent(slot,planeOffset,planeBytes);',
         'native_legacy_pages_uncached(directPages,count)',
@@ -50,8 +50,15 @@ def check_generated_display():
         '"Presentation_time","Presentation_delta","Requested_presentation"',
         'native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs)',
         'tb710fu_period_observe(&periodEst,latchNow,lastConfirmedLatchAbs,vsyncInterval)',
-        'native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi)',
+        'qFirst=slot->physical,qMid=slot->midPhysical,qLast=slot->lastPhysical',
+        'tb710fu_dpu_ubwc_get_slot_any(unsigned(sIdx)',
+        'qFirst=cFirst;qMid=cMid;qLast=cLast;',
+        'native_adreno_surface_fence(qFirst,qMid,qLast,&sfi)',
         'native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf)',
+        'tb710fu_gop_desktop_inset(width,height,srect,drectN,optN)',
+        'tb710fu_gop_desktop_inset(width,height,srect,drect,optW)',
+        'tb710fu_panel_fit_inset(drectN[0],drectN[1])',
+        'tb710fu_panel_fit_inset(drect[0],drect[1])',
         'if(gopDirectPipeline)tryStageNext();',
         'if(stagedReady)flipStagedNow();',
         't[6]=(uint8_t)((preferred?0x80u:0u)|aspect);',
@@ -60,7 +67,7 @@ def check_generated_display():
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
-        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])',
+        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)',
         'sourceOffset+uint64_t(y)*shownStride',
     )
     missing = [marker for marker in required if marker not in transformed]
@@ -89,13 +96,34 @@ def check_generated_display():
     if index == -1:
         raise SystemExit('pixel observation must surround the CPU copy and finish before the swap retires')
 
+    # Full-frame composition and the absence of an inline rotator must
+    # be visible when the panel is announced, not after its first swap.
+    start_hardware = transformed.index('bool startHardware() override')
+    hotplug = transformed.index('native_legacy_hotplug_notify(this,1);', start_hardware)
+    for prop in ('publishOneLayer();', '"IOMFBSupportsRotation",kOSBooleanFalse',
+                 '"SupportsRotation",kOSBooleanFalse', '"IOMFBDisableFlip",kOSBooleanTrue'):
+        if prop not in transformed[start_hardware:hotplug]:
+            raise SystemExit(f'late or missing panel property: {prop}')
+    if 'layers->setObject("FullFrameRequired",count)' not in transformed:
+        raise SystemExit('compositor may submit a partial layer')
+    # The staged path must release the buffer matching the confirmed
+    # latch before moving the pending frame into the active pipe.
+    start = transformed.index('shownSlot=pendingSlot;pendingSlot=-1;')
+    end = transformed.index('if(stagedReady)flipStagedNow();', start)
+    if 'retireSwap(request,true,latchNow)' not in transformed[start:end]:
+        raise SystemExit('staged flip precedes the retirement of the latched surface')
+    scaled_slot = 'const int slot=directSlot(surface,memory,!isScaled);'
+    if (transformed.count(scaled_slot) != 2 or
+            'if(!allowUbwc)tb710fu_dpu_ubwc_note_slot(k,0);' not in transformed or
+            'tb710fu_dpu_ubwc_note_slot(pick,allowUbwc?firstPa:0);' not in transformed):
+        raise SystemExit('scaled scanout must avoid UBWC registration on both new and reused slots')
     direct_order = (
         'const bool directScanout=',
         '!directScanout && !native_legacy_prepare_scanout()',
         'if(directScanout) {',
-        'const int slot=directSlot(surface,memory);',
+        scaled_slot,
         'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
-        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])',
+        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)',
     )
     index = 0
     for marker in direct_order:
@@ -104,10 +132,32 @@ def check_generated_display():
             raise SystemExit('direct scanout must check the fence before flipping')
         index = position + len(marker)
     direct_start = transformed.find('if(directScanout) {')
-    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])', direct_start)
+    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)', direct_start)
     if 'native_legacy_prepare_scanout()' in transformed[direct_start:flip_pos]:
         raise SystemExit('direct scanout must not busy-spin in native_legacy_prepare_scanout before flip')
-    return len(required) + 2
+    # The CPU fallback must keep the last scanout until a complete copy is ready.
+    copies = ('convertHalfRows', 'native_legacy_copy_dstrect_scanout',
+              'native_legacy_copy_rotated_scanout', 'native_legacy_copy_scaled_scanout',
+              'native_legacy_copy_scanout')
+    last_copy = transformed.index('if(!native_legacy_copy_scanout(', direct_start)
+    present = transformed[direct_start:transformed.index('finishTransfer(', last_copy)]
+    flip = 'tbFlipToBootScanout();'
+    if ('directToBoot();' in present or 'flip(tbDirectBootIova,' in present or
+            present.count(flip) != len(copies)):
+        raise SystemExit('premature or missing CPU fallback scanout switch')
+    for op in copies:
+        pos = present.index('if(!' + op + '(')
+        copy = present[pos:].split('finishTransfer(', 1)[0]
+        if copy.count(flip) != 1 or 'return;' not in copy.split(flip, 1)[0]:
+            raise SystemExit('scanout must follow successful copy before retirement: ' + op)
+    for kind, op in enumerate(('rotated', 'dstrect', 'scaled')):
+        start = present.index('if(!native_legacy_copy_' + op + '_scanout(')
+        copy = present[start:].split('finishTransfer(', 1)[0]
+        hook = f'tbCountTransform({kind}u,handoff,rotFlags,srect,drect);'
+        if (copy.count(hook) != 1 or 'dsb sy' not in copy.split(flip, 1)[0] or
+                copy.index(hook) < copy.index(flip)):
+            raise SystemExit('transform must be counted after the completed copy and flip: ' + op)
+    return len(required) + 16
 
 
 def main():

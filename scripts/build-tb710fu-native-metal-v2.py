@@ -42,10 +42,12 @@ DEVICE_NATIVE_METAL_PATCHES = (
     # 0001-0058 (without the ones the driver has superseded) merged onto the pin above in one
     # change.  They stay in the directory as the record of each fix and as upstream writes them.
     "patches/native-metal/0100-tb710fu-on-19d7e705.patch",
+    "patches/native-metal/0060-clone-cached-binning-shader.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
     "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
+    "patches/mesa/tb710fu-isaspec-field-order.patch",
 )
 
 # Strictly compiler-only Mesa static archives (zero Vulkan ICD / zero Turnip).
@@ -61,6 +63,33 @@ MESA_COMPILER_ARCHIVES = (
     "src/c11/impl/libmesa_util_c11.a",
     "src/util/libmesa_util_simd.a",
     "src/util/blake3/libblake3.a",
+)
+
+MESA_COMPILER_OPTIONS = (
+    "-Dgallium-drivers=",
+    "-Dvulkan-drivers=",
+    "-Dplatforms=",
+    "-Dglx=disabled",
+    "-Degl=disabled",
+    "-Dgbm=disabled",
+    "-Dopengl=false",
+    "-Dgles1=disabled",
+    "-Dgles2=disabled",
+    "-Dllvm=disabled",
+    "-Dshared-glapi=disabled",
+    "-Dxmlconfig=disabled",
+    "-Dshader-cache=disabled",
+    "-Dtools=freedreno",
+    "-Dbuild-tests=false",
+    "-Dvideo-codecs=",
+    "-Dlibunwind=disabled",
+    "-Dlmsensors=disabled",
+    "-Dvalgrind=disabled",
+    "-Dexpat=disabled",
+    "-Dzstd=disabled",
+    "-Dzlib=disabled",
+    "-Dbuildtype=release",
+    "-Db_ndebug=true",
 )
 
 PAC_RENAMES = {
@@ -176,6 +205,34 @@ def resolve_macos_tools(framework: Path) -> dict[str, str]:
     }
 
 
+def mesa_patch_files(framework: Path) -> dict[str, Path]:
+    root = Path(__file__).resolve().parents[1]
+    return {
+        **{f"framework/{rel}": framework / rel for rel in MESA_COMPILER_PATCHES},
+        **{f"device/{rel}": root / rel for rel in DEVICE_MESA_COMPILER_PATCHES},
+    }
+
+
+def mesa_cache_key(patches: dict[str, str], compiler: str, sdk: str) -> str:
+    """Don't reuse archives just because the unpatched Mesa commit matches."""
+    inputs = [EXPECTED_MESA_COMMIT, TRIPLE, compiler, sdk, list(patches.items()),
+              MESA_COMPILER_OPTIONS, sha256_file(Path(__file__))]
+    return "ir3-" + hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
+
+
+def map_rust_source_paths(env: dict[str, str]) -> None:
+    """Keep build-std panic locations useful without embedding the build account."""
+    key = "CARGO_ENCODED_RUSTFLAGS"
+    flags = env[key].split("\x1f") if env.get(key) else []
+    if key not in env:
+        flags = env.get("RUSTFLAGS", "").split()
+    for variable, default, label in (("RUSTUP_HOME", ".rustup", "rustup"),
+                                     ("CARGO_HOME", ".cargo", "cargo")):
+        root = Path(env.get(variable) or Path.home() / default).expanduser().resolve()
+        flags.append(f"--remap-path-prefix={root}={label}")
+    env[key] = "\x1f".join(flags)
+
+
 def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: Path, tools: dict[str, str]) -> None:
     """Sparse-checkout pinned Mesa 85fda3b36405 and build the 11 compiler-only arm64e static archives."""
     pins_path = framework / "scripts/data/adreno-compiler-inputs.json"
@@ -185,12 +242,20 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
     commit = mesa_pin["commit"]
     require(commit == EXPECTED_MESA_COMMIT, f"Unexpected Mesa pin {commit} != {EXPECTED_MESA_COMMIT}")
 
-    # Check if all 11 arm64e archives + mesa_src are already cached and valid.
+    patch_paths = list(mesa_patch_files(framework).values())
+
+    def applied(patch: Path) -> bool:
+        return subprocess.run(["git", "-C", mesa_src, "apply", "--reverse", "--check", patch],
+                              capture_output=True).returncode == 0
+
+    # Host AIR tests use the patched source alongside these archives.
     archives_ready = mesa_src.is_dir() and all((mesa_build / rel).is_file() for rel in MESA_COMPILER_ARCHIVES)
     if archives_ready:
         try:
             head = capture(["git", "-C", mesa_src, "rev-parse", "HEAD"])
-            if head == commit and all("arm64e" in capture([tools["lipo"], "-info", mesa_build / rel]) for rel in MESA_COMPILER_ARCHIVES):
+            if (head == commit and all(applied(patch) for patch in patch_paths) and
+                    all("arm64e" in capture([tools["lipo"], "-info", mesa_build / rel])
+                        for rel in MESA_COMPILER_ARCHIVES)):
                 print(f"[mesa] Reusing cached arm64e Mesa compiler archives ({commit[:12]})", flush=True)
                 return
         except Exception:
@@ -247,25 +312,20 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
         run(["git", "-C", mesa_src, "read-tree", "-mu", "HEAD"])
         run(["git", "-C", mesa_src, "reset", "--quiet", "--hard", commit])
 
-    # Apply ONLY the 4 official pure-compiler patches plus the A7xx IR3 silicon errata patch
-    # (zero Turnip/Vulkan patches).
-    device_root = Path(__file__).resolve().parents[1]
-    patch_paths = [framework / rel for rel in MESA_COMPILER_PATCHES] + [
-        device_root / rel for rel in DEVICE_MESA_COMPILER_PATCHES
-    ]
+    # Compiler-only patches, including deterministic IR3 field order.
     for patch_path in patch_paths:
         require(patch_path.is_file(), f"Missing Mesa compiler patch: {patch_path}")
-        already = subprocess.run(
-            ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(patch_path)],
-            capture_output=True,
-        )
-        if already.returncode != 0:
+        if not applied(patch_path):
             run(["git", "-C", mesa_src, "apply", "--whitespace=nowarn", patch_path])
 
     # Prepare cross-file for arm64e-apple-macos27.0
     mesa_build.mkdir(parents=True, exist_ok=True)
     flags = ["-target", TRIPLE, "-isysroot", tools["sdk"], "-fstack-protector-strong"]
-    cross_file = mesa_build.parent / "mesa-compiler-macos27.cross"
+    # Meson emits source paths relative to the build dir. Keep __FILE__
+    # stable even if the output directory has a different nesting depth.
+    flags += [f"-ffile-prefix-map={os.path.relpath(mesa_src, mesa_build)}=mesa",
+              f"-ffile-prefix-map={mesa_src}=mesa"]
+    cross_file = mesa_build.with_suffix(".cross")
     cross_file.write_text(
         "[binaries]\n"
         f"c = {tools['clang']!r}\n"
@@ -296,36 +356,10 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
     ninja = find_tool("ninja")
     require(bool(meson) and bool(ninja), f"meson ({meson}) and ninja ({ninja}) are required")
 
-    options = [
-        "-Dgallium-drivers=",
-        "-Dvulkan-drivers=",
-        "-Dplatforms=",
-        "-Dglx=disabled",
-        "-Degl=disabled",
-        "-Dgbm=disabled",
-        "-Dopengl=false",
-        "-Dgles1=disabled",
-        "-Dgles2=disabled",
-        "-Dllvm=disabled",
-        "-Dshared-glapi=disabled",
-        "-Dxmlconfig=disabled",
-        "-Dshader-cache=disabled",
-        "-Dtools=freedreno",
-        "-Dbuild-tests=false",
-        "-Dvideo-codecs=",
-        "-Dlibunwind=disabled",
-        "-Dlmsensors=disabled",
-        "-Dvalgrind=disabled",
-        "-Dexpat=disabled",
-        "-Dzstd=disabled",
-        "-Dzlib=disabled",
-        "-Dbuildtype=release",
-        "-Db_ndebug=true",
-    ]
     if not (mesa_build / "build.ninja").exists():
-        run([meson, "setup", mesa_build, mesa_src, "--cross-file", cross_file, "--wrap-mode=nodownload", *options], env=env)
+        run([meson, "setup", mesa_build, mesa_src, "--cross-file", cross_file, "--wrap-mode=nodownload", *MESA_COMPILER_OPTIONS], env=env)
     else:
-        run([meson, "configure", mesa_build, *options], env=env)
+        run([meson, "configure", mesa_build, *MESA_COMPILER_OPTIONS], env=env)
 
     jobs = str(min(6, os.cpu_count() or 4))
     run([ninja, "-C", mesa_build, f"-j{jobs}", *MESA_COMPILER_ARCHIVES], env=env)
@@ -401,6 +435,9 @@ def build_native_metal_v2(
     require(not dirty, f"NativeMetal checkout has local changes:\n{dirty}")
 
     tools = resolve_macos_tools(framework)
+    mesa_hashes = {key: sha256_file(patch) for key, patch in mesa_patch_files(framework).items()}
+    compiler = capture([tools["clang"], "--version"]).splitlines()[0]
+    mesa_build = mesa_build / mesa_cache_key(mesa_hashes, compiler, Path(tools["sdk"]).name)
     prepare_mesa_compiler_archives(framework, mesa_src, mesa_build, tools)
 
     work.mkdir(parents=True, exist_ok=True)
@@ -446,6 +483,7 @@ def build_native_metal_v2(
 
     # 1. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin
     cargo_env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
+    map_rust_source_paths(cargo_env)
     cargo_target = work / "cargo-target"
     run(
         [
@@ -474,6 +512,7 @@ def build_native_metal_v2(
 
     # 3. Compile RustPacBoundary.c, cpp/pm4-a740, cpp/air-to-nir, and NativeAdrenoMetalV2.mm
     common_flags = ["-target", TRIPLE, "-isysroot", tools["sdk"], "-O3", "-g", "-DNDEBUG=1", "-fstack-protector-strong"]
+    common_flags += [f"-ffile-prefix-map={source}=NativeMetal", f"-ffile-prefix-map={mesa_src}=mesa"]
     pac_obj = obj_dir / "RustPacBoundary.o"
     jobs: list[tuple[list[str | Path], Path]] = [
         ([tools["clang"], *common_flags, "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", pac_c, "-o", pac_obj], pac_obj)
@@ -588,7 +627,9 @@ def build_native_metal_v2(
             tools["clang++"], *common_flags, "-std=c++20", "-bundle",
             objc_obj, pac_obj, rust_lib_pac, pm4_lib, air_lib,
             *[mesa_build / rel for rel in MESA_COMPILER_ARCHIVES],
-            "-Wl,-dead_strip", f"-Wl,-map,{link_map}",
+            # Debug-map OSO paths and mtimes would change LC_UUID before strip -x.
+            # Keep DWARF on the objects and retain the link map for PAC rewriting.
+            "-Wl,-S", "-Wl,-dead_strip", f"-Wl,-map,{link_map}",
             "-lobjc", "-lc++", "-lz", "-lm",
             "-framework", "Foundation", "-framework", "CoreFoundation",
             "-framework", "Metal", "-framework", "IOSurface", "-framework", "IOKit",
@@ -635,6 +676,7 @@ def build_native_metal_v2(
         "driver_patch_sha256": sha256_file(patches[0]),
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
+        "mesa_compiler_patches": mesa_hashes,
         "m2v_runtime": False,
         "turnip_runtime": False,
         "unsigned_executable_sha256": sha256_file(exe),
@@ -697,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--source", type=Path, default=Path("external/NativeMetal"), help="Clean checkout of the pinned UniXNU/NativeMetal commit")
     ap.add_argument("--framework", type=Path, default=Path(".work/UniXNU"), help="Pinned UniXNU framework checkout")
     ap.add_argument("--mesa-src", type=Path, default=Path(".work/mesa-src"), help="Mesa 85fda3b36405 sparse checkout")
-    ap.add_argument("--mesa-build", type=Path, default=Path(".work/mesa-compiler-macos27"), help="Mesa compiler-only arm64e build dir")
+    ap.add_argument("--mesa-build", type=Path, default=Path(".work/mesa-compiler-macos27"), help="Root for input-specific Mesa arm64e build directories")
     ap.add_argument("--out", type=Path, default=Path("build/tb710fu-native-metal-v2"), help="Output directory")
     ap.add_argument("--work", type=Path, default=Path(".work/native-metal-v2-work"), help="Intermediate build dir")
     ap.add_argument("--publish", action="store_true", help="Include GPUBundles/NativeAdrenoMetal.publish marker")

@@ -85,6 +85,7 @@ typedef struct {
     uint32_t waiting;         /* a command is in flight */
     uint32_t token;           /* the token of that command */
     uint64_t deadline_us;
+    uint64_t mic_clock_deadline_us; /* PRM replies can still be pending between APM commands */
     uint64_t buffer_address;
     uint32_t buffer_bytes;
     uint32_t handle;
@@ -109,6 +110,14 @@ typedef struct {
     uint32_t write_done, write_started, read_done, read_started;
 } Tb710fuAudioGraph;
 
+/* A failed graph is terminal. Its stale commands can no longer complete.
+ * A stopped stream, however, may still own DMA slots until READ/WRITE_DONE. */
+static inline int tb710fu_graph_idle(const Tb710fuAudioGraph *g, uint32_t streams)
+{
+    if (g->step == Tb710fuGraphFailed) return 1;
+    return g->step == Tb710fuGraphRunning && !streams && !g->waiting && !g->data_count;
+}
+
 /* Starts (or restarts) the sequence at the SPF probe. */
 void tb710fu_graph_init(Tb710fuAudioGraph *graph, const Tb710fuAudioPort *port, const Tb710fuGraphConfig *config);
 
@@ -122,6 +131,11 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
 /* When a setup deadline expires, retry up to twice. Streaming deadlines fail immediately because the
  * DSP may still own the buffer. Return 1 when the graph has failed. */
 int tb710fu_graph_timeout(Tb710fuAudioGraph *graph, uint64_t now_us);
+
+/* At MicPrepare only, admit the hardware init after all three PRM replies.
+ * Return zero while waiting or after a terminal failure. Never resend a vote. */
+int tb710fu_graph_mic_clocks_ready(Tb710fuAudioGraph *graph, uint64_t now_us,
+                                   int queued, uint32_t ready_mask, uint32_t refusal);
 
 /* Next slot submit_data() will reserve, or TB710FU_GRAPH_DATA_DEPTH if full. */
 unsigned tb710fu_graph_free_slot(const Tb710fuAudioGraph *graph);

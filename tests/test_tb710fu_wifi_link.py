@@ -12,25 +12,38 @@ MODULE = ROOT / "drivers/Ath12kWifi"
 
 IDLE_HARNESS = r"""
 #include <cassert>
+#include <cstdio>
 #include <cstdint>
+#include <initializer_list>
+#include "nw_abi.h"
+#include "Tb710fuPowerPolicy.h"
 using event_t = void *;
 using wait_result_t = int;
 enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
        kMillisecondScale };
 uint64_t gWifiIdleEvent;
-uint32_t gSleepGeneration;
-unsigned blocked, cleared;
-bool wakeDuringRegistration;
+unsigned blocked, cleared, resumes, phase, parks;
+bool wakeDuringRegistration, scanning, failWait;
+uint32_t gWifiBurstWaits, gWifiQuietWaits, gWifiDarkWaits;
+int nw_wifi_scan_pending() { return scanning; }
 void wifiIdleWake();
-void thread_wakeup(event_t e) { assert(e == &gWifiIdleEvent); }
+void thread_wakeup(event_t e);
 int current_thread() { return 1; }
 int assert_wait_timeout(event_t e, int, unsigned ms, int) {
-  assert(e == &gWifiIdleEvent && (ms == 5 || ms == 100));
+  assert(e == &gWifiIdleEvent && (ms == 2 || ms == 5 || ms == 8 || ms == 40 || ms == 100));
   if (wakeDuringRegistration) wifiIdleWake();
-  return THREAD_WAITING;
+  return failWait ? THREAD_AWAKENED : THREAD_WAITING;
 }
 void clear_wait(int, int) { ++cleared; }
-void thread_block(int) { ++blocked; }
+void thread_block(int);
+int assert_wait(event_t, int);
+using IOReturn = int;
+using natural_t = unsigned;
+using vm_size_t = unsigned long;
+struct IOService {};
+enum { kIOReturnSuccess, kIOMessageSystemWillSleep, kIOMessageSystemWillPowerOn,
+       kIOMessageSystemHasPoweredOn, kIOMessageSystemWillNotSleep };
+void IOSleep(unsigned) { assert(false); }
 """
 
 
@@ -42,6 +55,7 @@ class WifiLink(unittest.TestCase):
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 using IOOptionBits = unsigned;
 using IOReturn = int;
 using ifnet_t = void *;
@@ -87,11 +101,18 @@ int ifnet_link_quality(ifnet_t) { assert(held); return quality; }
 int ifnet_set_link_quality(ifnet_t p, int q) { assert(p == &iface); quality = q; return 0; }
 template<class F> F familyFunc(int) { return [](void *, uint32_t) { return true; }; }
 template<class F> F ifaceSlot(int s) {
-    switch (s) {
-    case kIfaceSlotAttachDLL: return reinterpret_cast<F>(+[](void *, unsigned, void *) { return status; });
-    case kIfaceSlotGetNamePrefix: return reinterpret_cast<F>(+[](const void *) { return "en"; });
-    case kIfaceSlotGetUnitNumber: return reinterpret_cast<F>(+[](const void *) { return unit; });
-    default: assert(s == kIfaceSlotGetIfnet); return reinterpret_cast<F>(+[](const void *) -> void * { return &iface; });
+    if constexpr (std::is_same_v<F, IOReturn (*)(void *, IOOptionBits, void *)>) {
+        assert(s == kIfaceSlotAttachDLL);
+        return [](void *, IOOptionBits, void *) { return status; };
+    } else if constexpr (std::is_same_v<F, const char *(*)(const void *)>) {
+        assert(s == kIfaceSlotGetNamePrefix);
+        return [](const void *) { return "en"; };
+    } else if constexpr (std::is_same_v<F, uint16_t (*)(const void *)>) {
+        assert(s == kIfaceSlotGetUnitNumber);
+        return [](const void *) { return unit; };
+    } else {
+        assert(s == kIfaceSlotGetIfnet);
+        return [](const void *) -> ifnet_t { return &iface; };
     }
 }
 """, net[net.index("static void syncBsdLink("):net.index("void *wifi_createInterface(")],
@@ -251,23 +272,88 @@ int main() {
         # idle result. Inject TX before and during XNU wait registration.
         start = worker.index("for (;;) {") + len("for (;;) {")
         wait = worker.index("wifiIdleWait(waitMs")
-        park = worker.index("for (;;) {", worker.index("__atomic_store_n(&gSleepAck"))
-        parked_wait = worker.index("wifiIdleWait(100", park)
+        parking = board[board.index("static uint32_t gSleepGeneration;"):
+                        board.index("int stageAth12k(")]
         self.run_cpp([
-            IDLE_HARNESS, helpers,
+            IDLE_HARNESS, helpers, parking,
             "void iteration(bool tx) {",
             worker[start:worker.index("if (request & 1u)")],
             "assert(!(request & 1u)); unsigned waitMs = 5; if (tx) wifiIdleWake();",
+            "struct { unsigned state; } idle{NW_STA_UP}; bool dark = false; unsigned stage = 4;",
             worker[wait:worker.index(";", wait) + 1],
             "}",
-            # Resume after the standby generation check, just before waiting.
-            "void resume() { const uint32_t request = 1; gSleepGeneration = request;",
-            worker[park:parked_wait],
-            "++gSleepGeneration; wifiIdleWake();",
-            worker[parked_wait:worker.index("}", parked_wait) + 1],
-            "}",
             r"""
+void notice(unsigned message) {
+  assert(wifiSleepNotice(nullptr, nullptr, message, nullptr, nullptr, 0) == kIOReturnSuccess);
+}
+void thread_wakeup(event_t e) {
+  if (e == &gSleepGeneration) ++resumes;
+  else assert(e == &gWifiIdleEvent);
+}
+int assert_wait(event_t e, int how) {
+  ++parks;
+  assert(e == &gSleepGeneration && how == THREAD_UNINT && parks <= 2);
+  const unsigned before = resumes;
+  wifiIdleWake(); // Late TX/control activity cannot wake a parked worker.
+  assert(resumes == before);
+  if (phase == 1) notice(kIOMessageSystemWillNotSleep);
+  if (phase == 2) {
+    notice(kIOMessageSystemWillPowerOn);
+    gSleepAck = gSleepGeneration + 1;
+    notice(kIOMessageSystemWillSleep); // New sleep before the old wait returns.
+  }
+  return THREAD_WAITING;
+}
+void thread_block(int) {
+  ++blocked;
+  if (!phase) return;
+  assert(phase >= 3 && blocked <= 2);
+  if (phase == 4 && blocked == 1) return; // Spurious wake.
+  notice(kIOMessageSystemHasPoweredOn);
+}
 int main() {
+  WifiTraffic rx{};
+  for (unsigned s = NW_STA_OFF; s <= NW_STA_UP; ++s) {
+    for (bool dark : {false, true}) {
+      assert(wifiPollMs(3, s, dark) == 1);
+      assert(wifiPollMs(4, s, dark) == (s == NW_STA_OFF ? 100u :
+             s >= NW_STA_AUTH ? (dark ? 40u : 5u) : (dark ? 100u : 10u)));
+      assert(rx.poll(3, s, dark, 0, 0, 20, 1) == 1);
+      assert(rx.poll(4, s, dark, 0, 0, 20, 1) == wifiPollMs(4, s, dark));
+    }
+  }
+  for (int mode : {TbPower::Balanced, TbPower::Performance, TbPower::Saver}) {
+    rx = {};
+    auto wait = [&](uint64_t now, uint32_t frames, uint64_t ticket = 1) {
+        return rx.poll(4, NW_STA_UP, false, mode, now, frames, ticket);
+    };
+    const unsigned quiet = mode == TbPower::Performance ? 5 : 8;
+    const unsigned burst = mode == TbPower::Saver ? 5 : 2;
+    assert(wait(0, 10) == 5 && wait(999, 10) == 5 && wait(1000, 10) == quiet);
+    assert(wait(1100, 10, 2) == 5); // TX/control alone cannot start burst polling.
+    assert(wait(2100, 10, 2) == quiet && wait(2105, 11, 2) == 5);
+    assert(wait(2130, 12, 2) == 5 && wait(2154, 13, 2) == burst);
+    assert(wait(2185, 13, 2) == burst && wait(2186, 13, 2) == 5);
+    assert(wait(2300, 16) == burst && wait(10, 16) == 5); // Clock reset.
+    assert(wait(1100, 16) == quiet);
+    scanning = true;
+    assert(wait(1200, 16) == 5 && wait(1300, 20) == 5);
+    scanning = false;
+    assert(rx.poll(4, NW_STA_UP, true, mode, 2200, 100, 2) == 40);
+    assert(wait(2300, UINT32_MAX) == 5 && wait(2310, 0) == 5);
+    assert(wait(2320, 1) == burst);
+    assert(rx.poll(4, NW_STA_AUTH, false, mode, 2330, 5, 2) == 5);
+    assert(wait(2600, 6) == 5 && wait(3600, 6) == quiet);
+  }
+  wakeDuringRegistration = true;
+  for (unsigned delay : {2u, 8u}) wifiIdleWait(delay, wifiIdleTicket(), true, false);
+  assert(!blocked && cleared == 2);
+  wakeDuringRegistration = false;
+  failWait = true;
+  for (unsigned delay : {2u, 8u}) wifiIdleWait(delay, wifiIdleTicket(), true, false);
+  wifiIdleWait(40, wifiIdleTicket(), true, true);
+  assert(!blocked && !gWifiBurstWaits && !gWifiQuietWaits && !gWifiDarkWaits);
+  failWait = false;
   iteration(true);
   assert(!blocked);
   wakeDuringRegistration = true;
@@ -275,10 +361,27 @@ int main() {
   iteration(false);
   assert(!blocked && cleared == before + 1);
   wakeDuringRegistration = false;
-  resume();
-  assert(gSleepGeneration == 2 && !blocked);
   iteration(false);
   assert(blocked == 1);
+  for (bool linked : {false, true})
+    for (unsigned delay : {2u, 8u}) wifiIdleWait(delay, wifiIdleTicket(), linked, false);
+  assert(blocked == 5 && gWifiBurstWaits == 1 && gWifiQuietWaits == 1);
+  for (bool linked : {false, true}) for (bool dark : {false, true})
+    wifiIdleWait(40, wifiIdleTicket(), linked, dark);
+  assert(blocked == 9 && gWifiDarkWaits == 1);
+  for (phase = 1; phase <= 4; ++phase) {
+    resumes = parks = cleared = blocked = 0;
+    gSleepGeneration = UINT32_MAX - 1;
+    gSleepAck = UINT32_MAX;
+    notice(kIOMessageSystemWillSleep);
+    assert(gSleepGeneration == UINT32_MAX);
+    wifiParkUntilResume(UINT32_MAX);
+    assert(gSleepGeneration == (phase == 2 ? 1u : 0u));
+    assert(resumes == 1 && parks == (phase == 4 ? 2u : 1u));
+    assert(cleared == (phase <= 2) && blocked == (phase <= 2 ? 0u : parks));
+    wifiParkUntilResume(UINT32_MAX); // Wake before registration.
+    assert(parks == (phase == 4 ? 2u : 1u));
+  }
 }
 """,
         ])
@@ -290,8 +393,9 @@ int main() {
             binary = source.with_suffix(".exe")
             language = ["-x", "c", "-std=c11"] if as_c else ["-std=c++17"]
             subprocess.run([*shlex.split(os.environ.get("CXX", "c++")),
-                            *shlex.split(os.environ.get("CXXFLAGS", "")), *language,
-                            "-I", str(MODULE / "include"), str(source), "-o", str(binary)], check=True)
+                            *shlex.split(os.environ.get("CXXFLAGS", "")), "-UNDEBUG", *language,
+                            "-I", str(MODULE / "include"), "-I", str(ROOT / "package"),
+                            str(source), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
 

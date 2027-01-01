@@ -1,5 +1,108 @@
 # TB710FU Iris video decoding
 
+## NV12 and P010 row alignment
+
+The wide conversion loops require naturally aligned reads and writes on
+device mappings. A pitch of 866 samples gives successive rows different
+byte offsets. On sufficiently long rows the conversion handles up to three
+NV12 or seven P010 input samples using individual bytes when that brings
+both addresses into alignment. Mixed pitches such as 866 to 896 samples
+can leave the NV12 row aligned to two bytes and the P010 row to four.
+For at least 64 samples in this case, expansion reads a halfword and
+writes a word per pair. Other incompatible offsets keep the byte loop.
+Reduction retains the original byte loop for incompatible offsets.
+The code never reads before the row or uses padding as scratch storage.
+
+Run the correctness tests and benchmark from the repository root on an Arm64 Mac.
+
+```sh
+python3 scripts/run-host-tests.py
+out=$(mktemp -d)
+xcrun clang++ -std=c++17 -O2 -mgeneral-regs-only \
+  -Ipackage/Tb710fuIris/qcom-iris/kernel \
+  scripts/tests/tb710fu_iris_picture_bench.cpp -o "$out/iris-bench"
+"$out/iris-bench"
+```
+
+The benchmark exercises both directions, odd widths, mixed pitches
+and aligned controls. The correctness test checks each offset pair against
+scalar results with guard bytes. These are copy microbenchmarks.
+Playback throughput also depends on decode,
+synchronization, display and the memory attributes of the real surface.
+
+### Mixed-pitch trade-off
+
+The following user-space results compare the mixed-pitch change alone
+with its parent on a 12 GiB TB710FU running macOS 27.3. For NV12 to P010,
+each entry is the median of three paired time savings. Pitches are in
+samples. Negative values mean the candidate took longer.
+
+| Frame | Input to output pitch | Time saved |
+| --- | --- | ---: |
+| 854 × 512 | 866 → 896 | 28.00% |
+| 854 × 512 | 896 → 866 | 27.21% |
+| 513 × 511 | 514 → 544 | 32.08% |
+| 886 × 664 | 890 → 896 | 21.60% |
+| 1918 × 1080 | 1920 → 1918 | 23.60% |
+| 1920 × 1080 | 1920 → 1920 | −2.39% |
+
+A separate order check rotated AA, BB, AB and BA, using eight conversions
+per segment. A is the parent and B the candidate. The tight 1080p result
+was +4.39% in AB and −10.00% in BA, normalized to the same direction.
+Pooling the 32 pairs gave **−2.85%**, with B faster in 13 pairs. The
+854 × 512 case (896 → 866) saved 22.76% over the same order check.
+The order sensitivity leaves a regression risk for tight 1080p.
+The included benchmark is a smoke test. To compare two revisions, build
+the same benchmark source against each header separately, compare all
+checksums and alternate the execution order on the target tablet.
+
+### Follow-up for tight NV12 expansion
+
+The aligned four-sample path now positions the low 16-bit half at bit 8
+and the high half at bit 40. The second mask keeps bytes 1, 3, 5 and 7.
+The shifts use unsigned 64-bit operands. Each 16-bit output component
+has a zero low byte and the original sample in its high byte. The two-sample path, byte tail,
+load/store widths and alignment checks are unchanged.
+
+We ran three rounds per comparison, during one 4 KiB boot of the tablet.
+The table shows the median of **paired** time savings in each round.
+Each round interleaves 16 AA, 16 BB and 32 cross-version pairs.
+
+| Baseline on the left, new shifts on the right | Round 1 | Round 2 | Round 3 | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| `c51ffca`, tight 1920 × 1080 | 4.00% | 4.99% | 5.47% | 88/96 |
+| `4bab50a`, tight 1920 × 1080 | 4.87% | 5.34% | 4.13% | 84/96 |
+| `4bab50a`, 854 × 512, 896 → 866 | 30.84% | 30.56% | 29.79% | 90/96 |
+
+A second, shorter sweep exercised 21 layouts and directions with 16 cross-version
+pairs per round. Against `4bab50a`, the five mixed pitches above saved 29.32%,
+29.29%, 30.18%, 29.16% and 25.66% respectively, taking the median across three
+rounds. Equal pitches of 866 samples took 0.78% longer. Against `c51ffca`, the
+tight 1080p sweep showed +3.85%, −7.81% and +1.92%. Keep the outlier in mind
+when applying these synthetic results to real workloads. The tests ran in
+user space on synthetic pixels. No playback or battery improvement was measured.
+
+To reproduce the order check with either baseline, run the following from
+the updated branch. Keep assertions enabled. Use the same arm64 binary
+for all three rounds on the tablet.
+
+```sh
+out=$(mktemp -d)
+iris=package/Tb710fuIris/qcom-iris/kernel
+base=c51ffca  # or 4bab50a
+git show "$base:$iris/IrisPicture.h" > "$out/IrisBaseline.h"
+xcrun clang++ -std=c++17 -O2 -arch arm64 -mmacosx-version-min=26.0 \
+  -mgeneral-regs-only -I"$out" -I"$iris" scripts/tests/tb710fu_iris_order_bench.cpp \
+  -o "$out/iris-order"
+"$out/iris-order"
+```
+
+Each line gives the case, round, version pair, execution order, four wall
+times and four thread CPU times in ns per conversion. Average the two X
+times and the two Y times. For BA, X denotes the candidate. For AB, Y
+denotes the candidate. Compute `100 * (1 - candidate / baseline)` for
+each pair before taking the median. AA and BB check same-code variation.
+
 ## Runtime on macOS 27.3
 
 Iris33 opens `/private/var/firmware/qcom/sm8650/xiaoxin/gt/vpu33_4v.mbn`

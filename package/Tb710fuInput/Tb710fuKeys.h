@@ -23,6 +23,7 @@
 #define TB710FU_KEY_SAMPLE_VOLUME_DOWN (1u << 1)
 #define TB710FU_KEY_SAMPLE_VOLUME_UP   (1u << 2)
 #define TB710FU_KEY_SAMPLE_COUNT       3u
+#define TB710FU_KEY_VOLUP_UNAVAILABLE  (1u << TB710FU_KEY_SAMPLE_COUNT)
 
 struct tb710fu_keys {
     int pon_apid;

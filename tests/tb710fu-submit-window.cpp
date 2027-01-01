@@ -7,6 +7,20 @@
 
 int main() {
     constexpr uint64_t ms = 1000000;
+    // CPU and DCVS can poll on opposite sides of either counter wrapping.
+    TbPower::LitSubmissions jobs{UINT64_MAX - 1u};
+    uint64_t cpu = jobs.snapshot(), gpu = cpu;
+    bool reset;
+    jobs.record(true);
+    assert(jobs.consume(cpu, reset) == 1 && !reset);
+    jobs.record(true);
+    assert(jobs.consume(gpu, reset) == 2 && !reset);
+    jobs.record(false);
+    assert(jobs.consume(cpu, reset) == 0 && reset);
+    jobs.record(true);
+    assert(jobs.consume(gpu, reset) == 1 && reset);
+    assert(jobs.consume(cpu, reset) == 1 && !reset);
+
     TbPower::SubmitWindow w = {};
     for (int offset = -1; offset <= 1; ++offset) {
         w.reset();

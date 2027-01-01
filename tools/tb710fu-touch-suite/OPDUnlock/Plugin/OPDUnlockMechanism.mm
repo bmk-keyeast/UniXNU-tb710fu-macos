@@ -21,6 +21,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
+#include <memory>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -28,6 +30,8 @@
 
 #include "OPDUnlockCore.h"
 #include "OPDLoginRpc.h"
+#include "OPDUnlockPresentation.h"
+#include "../../TB710FUDisplay.h"
 #include <sys/sysctl.h>
 #include "OPDUnlockBridge.h"
 
@@ -56,6 +60,34 @@ bool devAutoLoginRequested() {
     size_t len = sizeof(args) - 1;
     if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
     return bootArgsHasFlag(args, "autologin", "1");
+}
+
+std::string resolveFallbackUsername() {
+    @autoreleasepool {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/com.apple.loginwindow.plist"];
+        for (NSString *key in @[@"lastUserName", @"autoLoginUser"]) {
+            NSString *u = d[key];
+            if ([u isKindOfClass:[NSString class]] && u.length > 0) {
+                const char *cs = [u UTF8String];
+                if (cs && *cs && cs[0] != '_' && strcmp(cs, "root") != 0 && strcmp(cs, "Guest") != 0) {
+                    return std::string(cs);
+                }
+            }
+        }
+    }
+    setpwent();
+    std::string found;
+    while (struct passwd *pw = getpwent()) {
+        if (!pw->pw_name || !pw->pw_dir) continue;
+        if (pw->pw_uid < 501u || pw->pw_uid >= 65534u) continue;
+        if (pw->pw_name[0] == '_') continue;
+        if (strcmp(pw->pw_name, "Guest") == 0 || strcmp(pw->pw_name, "nobody") == 0) continue;
+        if (strncmp(pw->pw_dir, "/Users/", 7) != 0) continue;
+        found = pw->pw_name;
+        break;
+    }
+    endpwent();
+    return found;
 }
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
@@ -131,14 +163,17 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
     CFRelease(modes);
 }
 
-NSRect currentMainDisplayFrame(void) {
-    CGDirectDisplayID d = CGMainDisplayID();
-    CGRect b = CGDisplayBounds(d);
-    if (b.size.width > 1.0 && b.size.height > 1.0) {
-        return NSMakeRect(b.origin.x, b.origin.y, b.size.width, b.size.height);
+NSScreen *loginScreen(CGDirectDisplayID panel) {
+    // NSWindow uses global AppKit coordinates. CGDisplayBounds uses a
+    // top-left origin and can point off-screen with vertically stacked panels.
+    const CGDirectDisplayID mirror = panel ? CGDisplayMirrorsDisplay(panel) : kCGNullDirectDisplay;
+    for (NSScreen *screen in [NSScreen screens]) {
+        uint32_t sid = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (sid && (sid == panel || sid == mirror)) return screen;
     }
-    NSScreen *scr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
-    return scr ? scr.frame : NSMakeRect(0, 0, 672, 1008);
+    // Keep the login UI accessible during hot-plug without reconfiguring an
+    // unidentified external display.
+    return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
 }
 
 } // namespace
@@ -167,52 +202,47 @@ struct OPDUnlockMechCtx {
     AuthorizationEngineRef engine;
     char mechId[64];
     OPDUnlockWindow * __strong window;
+    NSView * __strong preparedHost;
     id __strong screenObserver;
+    UnlockPresentation presentation;
+    long long prepareMs = 0;
     bool completed;
-    bool touchAcquired;
     DisplayAlignState targetDisplayState;
     uint32_t realignRetries;
     std::vector<id<OPDUnlockProvider>> extraProviders;
 };
 
-static void releaseTouchAsync(OPDUnlockMechCtx *m) {
-    if (!m || !m->touchAcquired) return;
-    m->touchAcquired = false;
+using OPDMechanism = std::shared_ptr<OPDUnlockMechCtx>;
+
+static long long elapsedMs(RpcClock::time_point begin, RpcClock::time_point end) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count();
+}
+
+static void releaseTouchAsync(const OPDMechanism &m) {
+    if (!m->presentation.takeTouchRelease()) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         std::string resp;
         daemonRpc("{\"cmd\":\"touch_release\"}", resp);
     });
 }
 
-static void teardownUnlockWindow(OPDUnlockMechCtx *m) {
-    if (!m) return;
+static void teardownUnlockWindow(const OPDMechanism &m) {
+    // Always on the main thread, even if authd destroys us from another queue.
     OPDUnlockWindow *win = m->window;
     id obs = m->screenObserver;
+    m->preparedHost = nil;
     m->window = nil;
     m->screenObserver = nil;
-    if (!win && !obs) return;
-
-    void (^closeBlock)(void) = ^{
-        if (obs) {
-            [[NSNotificationCenter defaultCenter] removeObserver:obs];
-        }
-        if (win) {
-            [win orderOut:nil];
-            [win close];
-        }
-    };
-    if ([NSThread isMainThread]) {
-        closeBlock();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), closeBlock);
-    }
+    if (obs) [[NSNotificationCenter defaultCenter] removeObserver:obs];
+    [win orderOut:nil];
+    [win close];
 }
 
-static void completeUnlock(OPDUnlockMechCtx *m,
+static void completeUnlock(const OPDMechanism &m,
                            const std::string &username,
                            std::string &password,
                            const char *providerTag) {
-    if (!m || m->completed) {
+    if (!m || !m->presentation.active() || m->completed) {
         secureZeroString(password);
         return;
     }
@@ -239,14 +269,18 @@ static void completeUnlock(OPDUnlockMechCtx *m,
     // Immediately erase decrypted password from heap before returning to authd
     secureZeroString(password);
 
-    pluginLog("Unlock completed via provider=%s user=%s setUserRc=%d setPassRc=%d",
-              providerTag, username.c_str(), (int)rcU, (int)rcP);
+    pluginLog("Unlock completed via provider=%s setUserRc=%d setPassRc=%d",
+              providerTag, (int)rcU, (int)rcP);
     m->plugin->callbacks->SetResult(m->engine, kAuthorizationResultAllow);
 }
 
+static void prepareUnlockUI(OPDMechanism m, RpcClock::time_point invoked,
+                            RpcClock::time_point deadline, bool devBoot);
+
 static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
-    OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
-    pluginLog("INVOKE mech=%s pid=%d uid=%u", m->mechId, getpid(), getuid());
+    const auto invoked = RpcClock::now();
+    OPDMechanism m = *static_cast<OPDMechanism *>(inMechanism);
+    pluginLog("INVOKE mech=%s", m->mechId);
 
     // 0. Dev cold-boot auto-login fast path: active ONLY when boot-arg autologin=1 AND
     //    macOS native autoLoginUser + /etc/kcpassword are enabled, and strictly once per cold boot.
@@ -274,29 +308,64 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
         }
     }
 
+    // Warm only an empty, unattached host while the daemon prepares the current
+    // session. Never reuse a previous status or offer a speculative input page.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!m->presentation.active()) return;
+        const auto start = RpcClock::now();
+        NSView *host = OPDPrepareUnlockHost();
+        if (!m->presentation.active()) return;
+        m->preparedHost = host;
+        m->prepareMs = elapsedMs(start, RpcClock::now());
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool { prepareUnlockUI(m, invoked, deadline, devBoot); }
+    });
+    return errAuthorizationSuccess;
+}
+
+static void prepareUnlockUI(OPDMechanism m, RpcClock::time_point invoked,
+                            RpcClock::time_point deadline, bool devBoot) {
+    if (!m->presentation.active()) return;
+    const auto started = RpcClock::now();
     // 1. Acquire direct touch mode (switches trackpad -> touch inside root opd-unlockd)
     std::string acqResp;
     if (loginRpc(kDaemonSockPath, "{\"cmd\":\"touch_acquire\"}", acqResp, deadline, !devBoot)) {
-        m->touchAcquired = true;
-        pluginLog("touch_acquire OK: %s", acqResp.c_str());
+        m->presentation.acquiredTouch();
+        pluginLog("touch_acquire reply");
     } else {
         pluginLog("touch_acquire skipped (daemon unreachable)");
     }
 
+    if (!m->presentation.active()) {
+        releaseTouchAsync(m);
+        return;
+    }
+    const auto touchDone = RpcClock::now();
     // 2. Fetch initial status JSON (fallback to safe native password JSON if daemon unreachable)
     std::string statusResp;
     if (!loginRpc(kDaemonSockPath, "{\"cmd\":\"status\"}", statusResp, deadline)) {
-        statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"macos\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true}";
+        std::string fallbackUser = resolveFallbackUsername();
+        statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"" +
+                     json_detail::escape(fallbackUser) +
+                     "\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true}";
         pluginLog("daemon status unreachable -> forcing native password fallback");
     }
 
+    // Decode the whole reply. Invalid UTF-8 or an embedded NUL must not let
+    // a truncated message look like a valid unlock or display status.
+    NSString *initialJson = [[NSString alloc] initWithBytes:statusResp.data()
+                                                    length:statusResp.size()
+                                                  encoding:NSUTF8StringEncoding] ?: @"";
     // Parse persisted desktop display alignment state (strictly aligns lockscreen to last desktop orientation)
     DisplayAlignState savedDisplay;
     {
-        bool hasDisp = false;
+        bool statusOk = false, hasDisp = false;
         uint64_t rot = 0, sc = 2500;
         bool autoRot = true, locked = false, dynVol = true;
-        if (json_detail::findJsonBool(statusResp, "displayStatePresent", hasDisp) && hasDisp) {
+        if (initialJson.length && statusResp.find('\0') == std::string::npos &&
+            json_detail::findJsonBool(statusResp, "ok", statusOk) && statusOk &&
+            json_detail::findJsonBool(statusResp, "displayStatePresent", hasDisp) && hasDisp) {
             (void)json_detail::findJsonU64(statusResp, "displayRotationDeg", rot);
             (void)json_detail::findJsonU64(statusResp, "displayScaleMilli", sc);
             (void)json_detail::findJsonBool(statusResp, "autoRotateEnable", autoRot);
@@ -310,21 +379,23 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             savedDisplay.dynamicVolumeKeys = dynVol;
         }
     }
-    m->targetDisplayState = savedDisplay;
-    m->realignRetries = 0u;
-
-    NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
+    const auto statusDone = RpcClock::now();
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!m->presentation.active()) return;
+        m->targetDisplayState = savedDisplay;
+        m->realignRetries = 0u;
+        const auto uiStart = RpcClock::now();
         // 3. Strictly align loginwindow display rotation & HiDPI scale to the pre-shutdown/pre-lock
         //    desktop orientation BEFORE creating OPDUnlockWindow so the very first frame is aligned.
-        CGDirectDisplayID mainDisp = CGMainDisplayID();
+        CGDirectDisplayID panel = tb710fuBuiltinDisplayID();
+        CGDirectDisplayID mainDisp = panel ?: CGMainDisplayID();
         uint32_t liveDeg = readLiveDisplayRotationDeg(mainDisp);
         uint32_t liveScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
         uint32_t targetDeg = computeLockscreenTargetRotation(savedDisplay, static_cast<int>(liveDeg));
         uint32_t targetScaleMilli = computeLockscreenTargetScaleMilli(savedDisplay, liveScaleMilli);
 
-        if (savedDisplay.hasSaved) {
+        if (panel && savedDisplay.hasSaved) {
             if (targetDeg != liveDeg) {
                 CGError rotErr = callSLSSetDisplayRotation(mainDisp, targetDeg);
                 uint32_t afterDeg = readLiveDisplayRotationDeg(mainDisp);
@@ -336,11 +407,12 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     m->realignRetries = 2u;
                 }
                 liveDeg = afterDeg;
+                liveScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
             }
-            uint32_t curScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
-            int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) - static_cast<int32_t>(targetScaleMilli);
+            int32_t scaleDiff = static_cast<int32_t>(liveScaleMilli) - static_cast<int32_t>(targetScaleMilli);
             if (targetScaleMilli >= 1000u && (scaleDiff > 25 || scaleDiff < -25)) {
                 applyHiDPIScaleForSession(mainDisp, targetScaleMilli);
+                liveScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
             }
             // Keep kernel Opd2515DisplayRotation + dynamic volume keys aligned during lockscreen
             uint32_t kernelRot = liveDeg;
@@ -351,8 +423,10 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             });
         }
 
-        NSRect scrFrame = currentMainDisplayFrame();
-        NSScreen *scr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+        NSScreen *scr = loginScreen(panel);
+        NSRect scrFrame = scr ? scr.frame : NSMakeRect(0, 0, 1024, 640);
+        const auto aligned = RpcClock::now();
+        if (!m->presentation.active()) return;
 
         OPDUnlockWindow *win = [[OPDUnlockWindow alloc]
             initWithContentRect:scrFrame
@@ -385,7 +459,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 
                     bool ok = false;
                     std::string errCode = "daemon_unreachable";
-                    std::string user = "macos";
+                    std::string user;
                     std::string pass;
                     uint64_t failCnt = 0, cdRem = 0, triesLeft = 0;
                     bool forceNative = !rpcOk;
@@ -402,7 +476,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     }
                     secureZeroString(resp);
 
-                    if (ok && !pass.empty()) {
+                    if (ok && !user.empty() && !pass.empty()) {
                         std::string passMove = std::move(pass);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (done) done(YES, nil, 0, 0, 5, NO);
@@ -431,8 +505,15 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
         auto onVerifyPattern = makeVerifyBlock("verify_pattern", "pattern");
 
         auto onVerifyNative = ^(NSString *username, NSString *password, OPDUnlockVerifyCallback done) {
-            std::string uStr = (username && username.length > 0) ? [username UTF8String] : "macos";
+            std::string uStr = (username && username.length > 0) ? [username UTF8String] : resolveFallbackUsername();
             std::string pStr = password ? [password UTF8String] : "";
+            if (uStr.empty() || pStr.empty()) {
+                secureZeroString(pStr);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (done) done(NO, @"missing_credentials", 0, 0, 0, YES);
+                });
+                return;
+            }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 std::string req = "{\"cmd\":\"verify_native\",\"username\":\"" +
                                   json_detail::escape(uStr) + "\",\"password\":\"" +
@@ -491,7 +572,8 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
         };
 
         NSView *rootView = OPDCreateUnlockRootView(
-            initialJson, onVerifyPin, onVerifyPattern, onVerifyNative, onUpdatePrefs, onFetchStatus);
+            m->preparedHost, initialJson, onVerifyPin, onVerifyPattern, onVerifyNative, onUpdatePrefs, onFetchStatus);
+        m->preparedHost = nil;
         rootView.frame = NSMakeRect(0, 0, scrFrame.size.width, scrFrame.size.height);
         rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         win.contentView = rootView;
@@ -506,8 +588,13 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             OPDUnlockWindow *w = weakWin;
-            if (!w || m->completed) return;
-            CGDirectDisplayID d = CGMainDisplayID();
+            if (!w || !m->presentation.active() || m->completed) return;
+            CGDirectDisplayID d = tb710fuBuiltinDisplayID();
+            if (!d) {
+                NSScreen *fallback = loginScreen(d);
+                if (fallback && !NSEqualRects(w.frame, fallback.frame)) [w setFrame:fallback.frame display:YES];
+                return;
+            }
             uint32_t curDeg = readLiveDisplayRotationDeg(d);
             if (m->targetDisplayState.hasSaved && m->realignRetries < 2u) {
                 uint32_t wantDeg = normalizeDisplayRotationDeg(static_cast<int>(m->targetDisplayState.rotationDeg));
@@ -524,9 +611,10 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     curDeg = readLiveDisplayRotationDeg(d);
                 }
             }
-            NSRect f = currentMainDisplayFrame();
-            [w setFrame:f display:YES];
-            w.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
+            NSScreen *current = loginScreen(d);
+            if (!current) return;
+            NSRect f = current.frame;
+            if (!NSEqualRects(w.frame, f)) [w setFrame:f display:YES];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 std::string resp;
                 daemonRpc("{\"cmd\":\"apply_kernel_rot\",\"rotationDeg\":" +
@@ -534,41 +622,51 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             });
         }];
 
+        if (!m->presentation.markReady()) {
+            teardownUnlockWindow(m);
+            return;
+        }
         [NSApp activateIgnoringOtherApps:YES];
+        if (!m->presentation.active()) return;
         [win makeKeyAndOrderFront:nil];
+        if (!m->presentation.active()) return;
         [win orderFrontRegardless];
 
-        pluginLog("UI SHOWN scr=%s rot=%u effScale=%u backing=%.2f saved=%d",
-                  [NSStringFromRect(scrFrame) UTF8String],
-                  readLiveDisplayRotationDeg(mainDisp),
-                  readLiveEffectiveScaleMilli(mainDisp),
-                  scr ? (double)scr.backingScaleFactor : 2.0,
-                  savedDisplay.hasSaved ? 1 : 0);
+        // Window ordering is measurable here. Physical presentation and the
+        // earlier fast user switch are outside this interval. Host prep overlaps I/O.
+        const auto ordered = RpcClock::now();
+        pluginLog("UI ORDERED rot=%u effScale=%u start_ms=%lld touch_ms=%lld status_ms=%lld "
+                  "host_prep_ms=%lld queue_ms=%lld align_ms=%lld window_ms=%lld total_ms=%lld",
+                  liveDeg, liveScaleMilli, elapsedMs(invoked, started), elapsedMs(started, touchDone),
+                  elapsedMs(touchDone, statusDone), m->prepareMs, elapsedMs(statusDone, uiStart),
+                  elapsedMs(uiStart, aligned), elapsedMs(aligned, ordered), elapsedMs(invoked, ordered));
     });
-
-    return errAuthorizationSuccess;
 }
 
 static OSStatus opdMechDeactivate(AuthorizationMechanismRef inMechanism) {
-    OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
+    OPDMechanism m = *static_cast<OPDMechanism *>(inMechanism);
     pluginLog("DEACTIVATE mech=%s", m->mechId);
+    if (!m->presentation.deactivate()) return errAuthorizationSuccess;
+    releaseTouchAsync(m);
     dispatch_async(dispatch_get_main_queue(), ^{
-        releaseTouchAsync(m);
         teardownUnlockWindow(m);
-        m->plugin->callbacks->DidDeactivate(m->engine);
+        if (m->presentation.deactivated()) m->plugin->callbacks->DidDeactivate(m->engine);
     });
     return errAuthorizationSuccess;
 }
 
 static OSStatus opdMechDestroy(AuthorizationMechanismRef inMechanism) {
-    OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
+    auto handle = static_cast<OPDMechanism *>(inMechanism);
+    OPDMechanism m = *handle;
     pluginLog("DESTROY mech=%s", m->mechId);
+    m->presentation.destroy();
     releaseTouchAsync(m);
     // Critical: on Allow, authd invokes Destroy directly without Deactivate.
     // Explicitly orderOut + close the window so AppKit/WindowServer do not keep
     // the NSScreenSaverWindowLevel+10 window covering the desktop until SecurityAgent exits (~11s).
-    teardownUnlockWindow(m);
-    delete m;
+    if ([NSThread isMainThread]) teardownUnlockWindow(m);
+    else dispatch_async(dispatch_get_main_queue(), ^{ teardownUnlockWindow(m); });
+    delete handle;
     return errAuthorizationSuccess;
 }
 
@@ -576,13 +674,12 @@ static OSStatus opdMechCreate(AuthorizationPluginRef inPlugin,
                               AuthorizationEngineRef inEngine,
                               AuthorizationMechanismId mechanismId,
                               AuthorizationMechanismRef *outMechanism) {
-    OPDUnlockMechCtx *m = new OPDUnlockMechCtx();
+    auto m = std::make_shared<OPDUnlockMechCtx>();
     m->plugin = static_cast<OPDUnlockPluginCtx *>(inPlugin);
     m->engine = inEngine;
     m->completed = false;
-    m->touchAcquired = false;
     strlcpy(m->mechId, mechanismId ? mechanismId : "", sizeof(m->mechId));
-    *outMechanism = m;
+    *outMechanism = new OPDMechanism(m);
     return errAuthorizationSuccess;
 }
 

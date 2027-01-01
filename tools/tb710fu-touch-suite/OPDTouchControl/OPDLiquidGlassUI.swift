@@ -8,6 +8,20 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// A mirror follower has no separate NSScreen. Its mirroring primary owns
+/// the common desktop even though rotation still targets the physical panel.
+@MainActor
+func opdBuiltinNSScreen(displayID: CGDirectDisplayID = OPDPanelDisplayID()) -> NSScreen? {
+    guard displayID != kCGNullDirectDisplay else { return nil }
+    let mirror = CGDisplayMirrorsDisplay(displayID)
+    func screen(for id: CGDirectDisplayID) -> NSScreen? {
+        NSScreen.screens.first { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+        }
+    }
+    return screen(for: displayID) ?? (mirror == kCGNullDirectDisplay ? nil : screen(for: mirror))
+}
+
 let kCCBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 // Matches macOS 27 ControlCenter.app dark crystal-clear Liquid Glass.
 let kCCGlassTint = Color.black.opacity(0.24)
@@ -71,7 +85,7 @@ final class TouchControlStore: ObservableObject {
 
     var onModeHUD: ((UInt32) -> Void)?
     var onOrientationHUD: ((Int32, Bool, Bool) -> Void)?
-    var onRotationWillChange: ((Int32, @escaping () -> Void) -> Void)?
+    var onRotationWillChange: ((Int32, @escaping () -> Bool, @escaping () -> Void) -> Void)?
     var onAutoResizeWindowChanged: ((Bool) -> Void)?
     var onStatusBarUpdate: ((UInt32) -> Void)?
     var onTogglePanel: ((String?) -> Void)?
@@ -87,8 +101,9 @@ final class TouchControlStore: ObservableObject {
         }
         bridge.onModeSwitched = { [weak self] newMode in
             Task { @MainActor in
-                self?.syncFromBridge()
-                self?.onModeHUD?(newMode)
+                guard let self, self.bridge.mode == newMode else { return }
+                self.syncFromBridge()
+                self.onModeHUD?(newMode)
             }
         }
         bridge.onTogglePanelRequested = { [weak self] in
@@ -108,16 +123,17 @@ final class TouchControlStore: ObservableObject {
         }
         bridge.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             Task { @MainActor in
-                self?.syncFromBridge()
+                // Both rotation and lock already publish onStateChanged.
                 self?.onOrientationHUD?(deg, locked, lockOnly)
             }
         }
-        bridge.onRotationWillChange = { [weak self] targetDeg, commit in
+        bridge.onRotationWillChange = { [weak self] targetDeg, commit, finish in
             Task { @MainActor in
                 if let handler = self?.onRotationWillChange {
-                    handler(targetDeg, commit)
+                    handler(targetDeg, commit, finish)
                 } else {
-                    commit()
+                    _ = commit()
+                    finish()
                 }
             }
         }
@@ -135,48 +151,60 @@ final class TouchControlStore: ObservableObject {
         bridge.stop()
     }
 
+    // A single bridge notification used to publish every property, even for
+    // a single orientation change. Keep the existing downstream callbacks.
+    private func update<T: Equatable>(_ key: ReferenceWritableKeyPath<TouchControlStore, T>, _ value: T) {
+        if self[keyPath: key] != value { self[keyPath: key] = value }
+    }
+
     func syncFromBridge() {
-        mode = bridge.mode
-        modeSeq = bridge.modeSeq
-        hidConnected = bridge.hidConnected
-        hasExternalHardwareKeyboard = bridge.hasExternalHardwareKeyboard
-        trackingScale = bridge.trackingScale
-        gainMultiplier = bridge.gainMultiplier
-        scrollScale = bridge.scrollScale
-        scrollStepPx = bridge.scrollStepPx
-        naturalScroll = bridge.naturalScroll
-        tapToClick = bridge.tapToClick
-        twoFingerRightClick = bridge.twoFingerRightClick
-        tapDrag = bridge.tapDrag
-        inertiaScroll = bridge.inertiaScroll
-        threeFingerVert = bridge.threeFingerVert
-        threeFingerHoriz = bridge.threeFingerHoriz
-        fourFingerToggle = bridge.fourFingerToggle
-        edgeFilter = bridge.edgeFilter
-        threeFingerDrag = bridge.threeFingerDrag
-        threeFingerLookup = bridge.threeFingerLookup
-        twoFingerPinch = bridge.twoFingerPinch
-        dragLock = bridge.dragLock
-        cornerSecondaryClick = bridge.cornerSecondaryClick
-        swipeNav = bridge.swipeNav
-        fourFingerVert = bridge.fourFingerVert
-        fourFingerHoriz = bridge.fourFingerHoriz
-        rightEdgeNotif = bridge.rightEdgeNotif
-        showDesktopPinch = bridge.showDesktopPinch
-        smartZoom = bridge.smartZoom
-        fourFingerSingleTapToggle = bridge.fourFingerSingleTapToggle
-        displayRotationDeg = bridge.displayRotationDeg
-        autoRotateEnable = bridge.autoRotateEnable
-        rotationLocked = bridge.rotationLocked
-        dynamicVolumeKeys = bridge.dynamicVolumeKeys
-        rotationAnimation = bridge.rotationAnimation
+        update(\.mode, bridge.mode)
+        update(\.modeSeq, bridge.modeSeq)
+        update(\.hidConnected, bridge.hidConnected)
+        update(\.hasExternalHardwareKeyboard, bridge.hasExternalHardwareKeyboard)
+        update(\.trackingScale, bridge.trackingScale)
+        update(\.gainMultiplier, bridge.gainMultiplier)
+        update(\.scrollScale, bridge.scrollScale)
+        update(\.scrollStepPx, bridge.scrollStepPx)
+        update(\.naturalScroll, bridge.naturalScroll)
+        update(\.tapToClick, bridge.tapToClick)
+        update(\.twoFingerRightClick, bridge.twoFingerRightClick)
+        update(\.tapDrag, bridge.tapDrag)
+        update(\.inertiaScroll, bridge.inertiaScroll)
+        update(\.threeFingerVert, bridge.threeFingerVert)
+        update(\.threeFingerHoriz, bridge.threeFingerHoriz)
+        update(\.fourFingerToggle, bridge.fourFingerToggle)
+        update(\.edgeFilter, bridge.edgeFilter)
+        update(\.threeFingerDrag, bridge.threeFingerDrag)
+        update(\.threeFingerLookup, bridge.threeFingerLookup)
+        update(\.twoFingerPinch, bridge.twoFingerPinch)
+        update(\.dragLock, bridge.dragLock)
+        update(\.cornerSecondaryClick, bridge.cornerSecondaryClick)
+        update(\.swipeNav, bridge.swipeNav)
+        update(\.fourFingerVert, bridge.fourFingerVert)
+        update(\.fourFingerHoriz, bridge.fourFingerHoriz)
+        update(\.rightEdgeNotif, bridge.rightEdgeNotif)
+        update(\.showDesktopPinch, bridge.showDesktopPinch)
+        update(\.smartZoom, bridge.smartZoom)
+        update(\.fourFingerSingleTapToggle, bridge.fourFingerSingleTapToggle)
+        update(\.displayRotationDeg, bridge.displayRotationDeg)
+        update(\.autoRotateEnable, bridge.autoRotateEnable)
+        update(\.rotationLocked, bridge.rotationLocked)
+        update(\.dynamicVolumeKeys, bridge.dynamicVolumeKeys)
+        update(\.rotationAnimation, bridge.rotationAnimation)
         onStatusBarUpdate?(mode)
         onBridgeStateSynced?()
     }
 
     func selectMode(_ m: UInt32) {
-        withAnimation(.snappy(duration: 0.24)) { mode = m }
         bridge.setTouchMode(m)
+        withAnimation(.snappy(duration: 0.24)) { mode = bridge.mode }
+    }
+
+    var fourFingerHint: String? {
+        guard hidConnected && fourFingerToggle else { return nil }
+        let gesture = fourFingerSingleTapToggle ? "四指轻点" : "四指双击"
+        return gesture + (mode == 4 ? "切到直触" : "切到触控板")
     }
 
     func toggleMode() {
@@ -238,13 +266,36 @@ struct OPDHUDContent {
     let icon: String
     let title: String
     let subtitle: String
+
+    static func touchMode(_ mode: UInt32, hint: String? = nil) -> OPDHUDContent {
+        let suffix = hint.map { " · " + $0 } ?? ""
+        switch mode {
+        case 2:
+            return .init(icon: "cursorarrow", title: "绝对鼠标", subtitle: "触点定位" + suffix)
+        case 3:
+            return .init(icon: "square.on.square", title: "直触与鼠标双报", subtitle: "调试模式" + suffix)
+        case 4:
+            return .init(icon: "rectangle.and.hand.point.up.left.filled", title: "虚拟触控板", subtitle: "单指移动 · 双指滚动" + suffix)
+        default:
+            return .init(icon: "hand.point.up.left.fill", title: "直触模式", subtitle: "原生多点触控" + suffix)
+        }
+    }
 }
 
 @available(macOS 26.0, *)
 struct OPDGlassHUDView: View {
     let content: OPDHUDContent
+    var pen: TBPenBanner? = nil
 
     var body: some View {
+        if let pen {
+            TBPenHUD(banner: pen).id(pen.attached)
+        } else {
+            systemNotice
+        }
+    }
+
+    private var systemNotice: some View {
         HStack(spacing: 12) {
             ZStack {
                 Circle()
@@ -282,6 +333,8 @@ final class OPDGlassHUDController {
     private let panel: NSPanel
     private let hosting: NSHostingView<OPDGlassHUDView>
     private var hideTimer: Timer?
+    private var showingPen: Bool?
+    private var presentation: UInt64 = 0
 
     init() {
         let rect = NSRect(x: 0, y: 0, width: 320, height: 80)
@@ -308,18 +361,8 @@ final class OPDGlassHUDController {
         panel.contentView = hosting
     }
 
-    func show(mode: UInt32, singleTap4f: Bool) {
-        let hint = singleTap4f ? "四指轻点" : "四指双击"
-        let c: OPDHUDContent
-        switch mode {
-        case 4:
-            c = OPDHUDContent(icon: "rectangle.and.hand.point.up.left.filled", title: "虚拟触控板", subtitle: "单指移动 · 双指滚动 · \(hint)切回")
-        case 2:
-            c = OPDHUDContent(icon: "cursorarrow", title: "绝对鼠标", subtitle: "兼容指针模式 · \(hint)切触控板")
-        default:
-            c = OPDHUDContent(icon: "hand.point.up.left.fill", title: "直触模式", subtitle: "原生多点触控 · \(hint)切触控板")
-        }
-        show(content: c)
+    func show(mode: UInt32, hint: String?) {
+        show(content: .touchMode(mode, hint: hint))
     }
 
     func showOrientation(deg: Int32, locked: Bool, lockToggleOnly: Bool) {
@@ -347,90 +390,55 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func show(content: OPDHUDContent) {
+    func updatePen(_ pen: TBPenBanner?) {
+        if let pen {
+            show(content: .init(icon: "pencil.tip", title: pen.title, subtitle: pen.subtitle), pen: pen)
+        } else if showingPen != nil {
+            presentation &+= 1
+            showingPen = nil
+            hideTimer?.invalidate()
+            hideTimer = nil
+            panel.orderOut(nil)
+        }
+    }
+
+    func show(content: OPDHUDContent, pen: TBPenBanner? = nil) {
+        let updating = pen != nil && showingPen == pen?.attached && panel.isVisible
+        showingPen = pen?.attached
+        presentation &+= 1
+        let current = presentation
         hideTimer?.invalidate()
         hideTimer = nil
-        hosting.rootView = OPDGlassHUDView(content: content)
-        if let scr = NSScreen.main ?? NSScreen.screens.first {
+        hosting.rootView = OPDGlassHUDView(content: content, pen: pen)
+        if let scr = opdBuiltinNSScreen() {
             let vf = scr.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 38)))
+            let y = pen == nil ? vf.minY + 38 : vf.maxY - panel.frame.height - 6
+            panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(y)))
         }
-        panel.alphaValue = 0
+        if !updating { panel.alphaValue = 0 }
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1.0
         }
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 1.45, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: pen == nil ? 1.45 : 2.4, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.presentation == current else { return }
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.28
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     self.panel.animator().alphaValue = 0.0
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
-                        if let self, self.panel.alphaValue < 0.05 { self.panel.orderOut(nil) }
+                        if let self, self.presentation == current, self.panel.alphaValue < 0.05 {
+                            self.showingPen = nil
+                            self.panel.orderOut(nil)
+                        }
                     }
                 })
             }
         }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Smooth Full-Screen Rotation Transition Overlay (~220 ms fade)
-// -----------------------------------------------------------------------------
-@available(macOS 26.0, *)
-@MainActor
-final class OPDRotationTransitionController {
-    private var overlayWindow: NSWindow?
-
-    func performTransition(commit: @escaping () -> Void) {
-        guard let scr = NSScreen.main ?? NSScreen.screens.first else { commit(); return }
-        let win = NSWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        win.isOpaque = false
-        win.backgroundColor = NSColor.black.withAlphaComponent(0.01)
-        win.hasShadow = false
-        win.ignoresMouseEvents = true
-        win.level = .screenSaver
-        win.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
-
-        let vev = NSVisualEffectView(frame: NSRect(origin: .zero, size: scr.frame.size))
-        vev.material = .hudWindow
-        vev.blendingMode = .behindWindow
-        vev.state = .active
-        vev.autoresizingMask = [.width, .height]
-        win.contentView = vev
-        win.alphaValue = 0.0
-        win.orderFrontRegardless()
-        overlayWindow = win
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.075
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            win.animator().alphaValue = 0.72
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                commit()
-                if let newScr = NSScreen.main ?? NSScreen.screens.first {
-                    win.setFrame(newScr.frame, display: true)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                    NSAnimationContext.runAnimationGroup({ ctx in
-                        ctx.duration = 0.145
-                        ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                        win.animator().alphaValue = 0.0
-                    }, completionHandler: {
-                        Task { @MainActor [weak self] in
-                            win.orderOut(nil)
-                            if self?.overlayWindow === win { self?.overlayWindow = nil }
-                        }
-                    })
-                }
-            }
-        })
     }
 }
 
@@ -576,71 +584,71 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private let telemetry = OPDTelemetryStore()
     private var kbdController: OPDKeyboardController?
     private var focusMonitor: OPDFocusMonitor?
-    private var lockKeyboard: OPDLockKeyboard?
     private var statusItem: NSStatusItem?
+    private var lastStatusPresentation: (mode: UInt32, hid: Bool, metrics: String)?
     private var keyboardStatusItem: NSStatusItem?
     private var hudController: OPDGlassHUDController?
     private var panelController: OPDGlassPanelController?
     private var mainWindowController: OPDMainWindowController?
     private var transitionController: OPDRotationTransitionController?
     private var windowAdapter: OPDRotationWindowAdapter?
-    private var penRefresh: LenovoPenRefresh?
     private var lockKeyMonitor: Any?
     private var sessionActiveObserver: NSObjectProtocol?
+    private var sessionInactiveObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
-    private var loginWindowKbdStarted = false
+    private var powerObservers: [NSObjectProtocol] = []
+    private var lockKeyboard: OPDLockKeyboard?
+    private var penRefresh: LenovoPenRefresh?
 
     private static var isLoginWindowSession: Bool {
         geteuid() < 500
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Self.isLoginWindowSession {
+            // The unlock plugin owns its PIN, pattern and password controls.
+            // Never attach an automatic desktop focus watcher to LoginWindow.
+            // Only an explicit keyboard toggle may instantiate this fallback.
+            store.onToggleKeyboard = { [weak self] in
+                guard let self else { return }
+                if self.kbdController == nil {
+                    let keyboard = OPDKeyboardController(bridge: self.store.bridge)
+                    self.kbdController = keyboard
+                    keyboard.start()
+                }
+                self.kbdController?.toggle()
+            }
+            store.start()
+            return
+        }
+
         let kbd = OPDKeyboardController(bridge: store.bridge)
         let focus = OPDFocusMonitor(keyboard: kbd, bridge: store.bridge)
         kbd.focusMonitor = focus
         kbdController = kbd
         focusMonitor = focus
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
+        kbd.onLockPreset = { [weak self, weak focus] in
+            // A synthetic shortcut would request the native lock first and
+            // wait for a second notification before showing the login UI.
+            guard let lock = self?.store.onLockScreen,
+                  focus?.isSessionScreenLocked() == false,
+                  OPDUnlockDaemonClient.canRequestDirectLock else { return false }
+            lock()
+            return true
+        }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
 
-        if Self.isLoginWindowSession {
-            // Lightweight pre-login path: only virtual keyboard + focus monitor + HID bridge
-            // (no NSStatusItem, telemetry polling, ControlWidgets, or user-session windows).
-            // When OPDUnlock AuthDB is active, OPDUnlockPlugin renders its own Liquid Glass
-            // keyboard immediately; defer our Metal keyboard prewarm so we never compete with
-            // SecurityAgentHelper for CPU/GPU during the lockscreen transition!
-            // On cold boot launchd creates StandardOutPath (/tmp/opd-touch-ui.log) as root:wheel 0644
-            // before exec; relax permissions so the subsequent Aqua-session (uid 501) instance can append.
-            _ = chmod("/tmp/opd-touch-ui.log", 0o666)
-            opdKbdPerfLog("[kbd-session] LoginWindow lightweight launch (euid=\(geteuid()))")
-            let ensureLWKeyboardStarted: @MainActor () -> Void = { [weak self] in
-                guard let self, !self.loginWindowKbdStarted else { return }
-                self.loginWindowKbdStarted = true
-                self.kbdController?.start()
-                self.focusMonitor?.start()
-            }
-            store.onToggleKeyboard = { [weak self] in
-                ensureLWKeyboardStarted()
-                self?.kbdController?.toggle()
-            }
-            store.start()
-            DispatchQueue.global(qos: .utility).async {
-                let st = OPDUnlockDaemonClient.send(["cmd": "status"])
-                let authdbOn = (st?["authdbEnabled"] as? Bool) ?? false
-                let delay: TimeInterval = authdbOn ? 3.5 : 0.0
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    Task { @MainActor in ensureLWKeyboardStarted() }
-                }
-            }
-            return
-        }
         // Import only the old per-user choices, never transient torch requests.
         let prefs = UserDefaults.standard
         if !prefs.bool(forKey: "TBControlsMigrated") {
             let legacy = "/Users/Shared/tb710fu_controls/"
             for (file, key) in [("autorotate", "AutoRotateEnable"), ("nosleep", "TBKeepAwake"),
                                 ("dtw", "TB.doubleTap"), ("pen", "TB.pen")] {
+                // Never let a stale shared setting override a preference the
+                // signed-in user has already chosen, including an explicit false.
+                guard prefs.object(forKey: key) == nil else { continue }
                 if let raw = try? String(contentsOfFile: legacy + file, encoding: .utf8)
                     .trimmingCharacters(in: .whitespacesAndNewlines), raw == "0" || raw == "1" {
                     prefs.set(raw == "1", forKey: key)
@@ -650,7 +658,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         OPDUnlockDaemonClient.primeCacheAsync()
         focus.onScreenLockedDetected = { [weak self] in
+            self?.transitionController?.dismiss()
             self?.penRefresh?.setLocked(true)
+            self?.telemetry.setDesktopPaused("lock", true)
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
             self?.lockKeyboard?.reconcile()
         }
@@ -662,6 +672,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hudController = OPDGlassHUDController()
+        telemetry.onPenNotice = { [weak self] in self?.hudController?.updatePen($0) }
         transitionController = OPDRotationTransitionController()
         let adapter = OPDRotationWindowAdapter()
         adapter.isEnabled = store.autoResizeWindowOnRotation
@@ -674,14 +685,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.onAutoResizeWindowChanged = { [weak adapter] enabled in
             adapter?.isEnabled = enabled
         }
-        store.bridge.onBeforeDisplayRotation = { [weak adapter] _ in
+        store.bridge.onBeforeDisplayRotation = { [weak adapter] _, animated in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    adapter?.capturePreRotationSnapshot()
+                    adapter?.capturePreRotationSnapshot(animated: animated)
                 }
             } else {
                 Task { @MainActor [weak adapter] in
-                    adapter?.capturePreRotationSnapshot()
+                    adapter?.capturePreRotationSnapshot(animated: animated)
                 }
             }
         }
@@ -705,16 +716,24 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
         store.onModeHUD = { [weak self] mode in
             guard let self else { return }
-            self.hudController?.show(mode: mode, singleTap4f: self.store.fourFingerSingleTapToggle)
+            self.hudController?.show(mode: mode, hint: self.store.fourFingerHint)
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }
             self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
         }
-        store.onRotationWillChange = { [weak self] _, commit in
-            guard let self, let tc = self.transitionController else { commit(); return }
+        store.onRotationWillChange = { [weak self, weak adapter] target, commit, finish in
+            guard let self, let tc = self.transitionController else { _ = commit(); finish(); return }
             self.panelController?.hide()
-            tc.performTransition(commit: commit)
+            tc.performTransition(displayID: OPDPanelDisplayID(), targetDegrees: Int(target),
+                                 screen: { id in
+                guard id == OPDPanelDisplayID(), CGDisplayIsAsleep(id) == 0,
+                      CGDisplayIsInMirrorSet(id) == 0 else { return nil }
+                return opdBuiltinNSScreen(displayID: id)
+            }, commit: { [weak adapter] in
+                adapter?.sealPreRotationSnapshot()
+                return commit()
+            }, finish: finish)
         }
         store.onStatusBarUpdate = { [weak self] mode in
             self?.updateStatusIcon(mode: mode)
@@ -789,21 +808,57 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
         let wsnc = NSWorkspace.shared.notificationCenter
+        // Do not use setDesktopPaused for system power messages. A display
+        // or console edge owns the existing BLE session and battery policy.
+        for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
+                                 (NSWorkspace.didWakeNotification, false)] {
+            powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if sleeping {
+                    OPDUnlockDaemonClient.noteSystemWillSleep()
+                } else {
+                    OPDAudioIdleService.requestRelease()
+                    OPDUnlockDaemonClient.noteSystemDidWake()
+                }
+                MainActor.assumeIsolated {
+                    self?.telemetry.penAssist.systemSleepChanged(sleeping)
+                    self?.telemetry.audioOutput.polling.systemSleeping = sleeping
+                }
+            })
+        }
         sessionActiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            OPDAudioIdleService.requestRelease()
+            MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionBecameActive()
+                if self?.focusMonitor?.isSessionScreenLocked() == false {
+                    self?.kbdController?.desktopAudioRestored()
+                    self?.penRefresh?.setLocked(false)
+                    self?.telemetry.setDesktopPaused("lock", false)
+                }
             }
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
+        }
+        sessionInactiveObserver = wsnc.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            OPDUnlockDaemonClient.noteSessionResigned()
+            MainActor.assumeIsolated {
+                self?.focusMonitor?.desktopSessionResigned()
+                self?.transitionController?.dismiss()
+                self?.kbdController?.hide(animated: false, manual: false)
+            }
         }
         screenSleepObserver = wsnc.addObserver(
             forName: NSWorkspace.screensDidSleepNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.transitionController?.dismiss()
+            }
             OPDUnlockDaemonClient.noteDisplayDidSleep()
         }
         screenWakeObserver = wsnc.addObserver(
@@ -811,9 +866,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { _ in
+            OPDAudioIdleService.requestRelease()
             OPDUnlockDaemonClient.noteDisplayDidWake()
         }
-        // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen
+        // Start checking at Ctrl+Cmd+Q. The system lock still needs to be confirmed.
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if ev.keyCode == 12 && flags == [.control, .command] {
@@ -840,11 +896,17 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        setupStandardMainMenu()
         telemetry.restoreBoardSettings()
         penRefresh = LenovoPenRefresh()
+        penRefresh?.onDockChange = { [weak self] in self?.telemetry.refreshPenDock() }
         penRefresh?.start()
         store.start()
-        lockKeyboard = OPDLockKeyboard(bridge: store.bridge)
+        lockKeyboard = OPDLockKeyboard(bridge: store.bridge) {
+            // Unknown or late status must never open a second keyboard over the unlock UI.
+            UserDefaults.standard.bool(forKey: "TBLockAccessibilityKeyboard") &&
+                OPDUnlockDaemonClient.getCachedAuthDBEnabled() == false
+        }
         lockKeyboard?.start()
         adapter.start()
         kbd.start()
@@ -852,6 +914,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = true
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -864,23 +934,28 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
             self?.focusMonitor?.screenLockChanged(true)
+            self?.transitionController?.dismiss()
             self?.penRefresh?.setLocked(true)
+            self?.telemetry.setDesktopPaused("lock", true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
             self?.lockKeyboard?.reconcile()
         }
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
+        // A release hint is safe even when the console handoff is incomplete.
+        OPDAudioIdleService.requestRelease()
         Task { @MainActor [weak self] in
-            self?.lockKeyboard?.reconcile()
-            if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-               let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
-               !onConsole {
-                self?.focusMonitor?.deferKeyboardUnlock()
+            guard let self else { return }
+            self.lockKeyboard?.reconcile()
+            guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+                  dict[kCGSessionOnConsoleKey as String] as? Bool == true else {
+                self.focusMonitor?.deferKeyboardUnlock()
                 return
             }
-            self?.focusMonitor?.screenLockChanged(false)
-            self?.penRefresh?.setLocked(false)
+            self.focusMonitor?.screenLockChanged(false)
+            self.penRefresh?.setLocked(false)
+            self.telemetry.setDesktopPaused("lock", false)
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
     }
@@ -896,13 +971,20 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
         penRefresh?.stop()
         DistributedNotificationCenter.default().removeObserver(self)
         let wsnc = NSWorkspace.shared.notificationCenter
+        for observer in powerObservers { wsnc.removeObserver(observer) }
+        powerObservers.removeAll()
         if let obs = sessionActiveObserver {
             wsnc.removeObserver(obs)
             sessionActiveObserver = nil
+        }
+        if let obs = sessionInactiveObserver {
+            wsnc.removeObserver(obs)
+            sessionInactiveObserver = nil
         }
         if let obs = screenSleepObserver {
             wsnc.removeObserver(obs)
@@ -947,6 +1029,29 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private func setupStandardMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "删除", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+        NSApp.mainMenu = mainMenu
+    }
+
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = item.button {
@@ -955,6 +1060,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
+        lastStatusPresentation = nil
         updateStatusIcon(mode: store.mode)
     }
 
@@ -998,19 +1104,16 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusIcon(mode: UInt32) {
         guard let btn = statusItem?.button else { return }
-        let sym: String
-        let desc: String
-        switch mode {
-        case 4:  sym = "rectangle.and.hand.point.up.left.filled"; desc = "虚拟触控板"
-        case 2:  sym = "cursorarrow"; desc = "绝对鼠标"
-        default: sym = "hand.point.up.left.fill"; desc = "直触模式"
-        }
+        let metrics = telemetry.menuBarMetricsTitle
+        let nextPresentation = (mode, store.hidConnected, metrics)
+        if let previous = lastStatusPresentation, previous == nextPresentation { return }
+        lastStatusPresentation = nextPresentation
+        let content = OPDHUDContent.touchMode(mode)
         let cfg = NSImage.SymbolConfiguration(pointSize: 14.0, weight: .medium)
-        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: desc)?.withSymbolConfiguration(cfg) {
+        if let img = NSImage(systemSymbolName: content.icon, accessibilityDescription: content.title)?.withSymbolConfiguration(cfg) {
             img.isTemplate = true
             btn.image = img
         }
-        let metrics = telemetry.menuBarMetricsTitle
         if !metrics.isEmpty {
             btn.imagePosition = .imageLeading
             btn.title = " " + metrics
@@ -1019,7 +1122,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             btn.imagePosition = .imageOnly
             btn.title = ""
         }
-        btn.toolTip = "TB710FU 控制中心（当前：\(desc) · 左键速览 · 右键切换模式）"
+        let next = mode == 4 ? "直触" : "触控板"
+        btn.toolTip = store.hidConnected
+            ? "TB710FU 控制中心（\(content.title) · 左键速览 · 右键切到\(next)）"
+            : "TB710FU 控制中心（触控设备未连接 · 左键速览）"
     }
 
     @objc private func onStatusBarClicked(_ sender: Any?) {
@@ -1045,10 +1151,21 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !OPD_WINDOW_HOST_TEST
 @main
+#endif
 struct OPDTouchControlMain {
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--sleep-lock-status" {
+            let immediate = OPDNativeSleepPolicy.immediate().map { $0 ? "yes" : "no" } ?? "unknown"
+            print("immediate=\(immediate) owner=\(OPDNativeSleepPolicy.personalConsole())")
+            return
+        }
+        if args.count == 2 && args[1] == "--audio-idle-status" {
+            print(OPDAudioIdlePackage.diagnostic())
+            return
+        }
         if args.count >= 3 && args[1] == "--set-mode" {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.SetMode", object: args[2]); return
         }

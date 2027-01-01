@@ -15,6 +15,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -72,6 +73,8 @@ static constexpr char kAcfDefault[] = "/private/var/firmware/awinic/aw88461_tb71
 static constexpr char kChannel[] = "adsp_apps";        // sm8650.dtsi: gpr qcom,glink-channels
 static constexpr uint32_t kI2cTimeoutUs = 2000;
 static constexpr uint32_t kTickMs = 4;
+static constexpr uint32_t kAmpEnableAttempts = 600;
+static constexpr uint32_t kAmpRetryMs = 50;
 static constexpr uint32_t kRing = 8;
 static constexpr uint32_t kMessage = TB710FU_GPR_MAX_PACKET;
 
@@ -137,10 +140,12 @@ public:
     IOSimpleLock *ringLock = nullptr;
     struct { uint32_t length; uint8_t data[kMessage]; } ring[kRing] = {};
     uint32_t ringHead = 0, ringCount = 0;
+    bool idleArmed = false; // ringLock, consumed by the first GLINK event
     volatile uint32_t linkUp = 0, linkEpoch = 0;
     uint32_t graphLinkEpoch = 0;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *tick = nullptr;
+    IOInterruptEventSource *inbox = nullptr;
     IOLock *stateLock = nullptr;
     IOMemoryDescriptor *shared = nullptr;
     IOMemoryMap *sharedMap = nullptr;
@@ -162,10 +167,14 @@ public:
     uint32_t micHwOk = 0;
     uint32_t micClockSent = 0;
     uint32_t micClockReady = 0;
+    uint32_t micClockRefusal = 0;
     uint32_t captureDrops = 0;
+    uint32_t audioSleeping = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();
+    void sleepSuspend();
+    void sleepResume();
     bool bringUpI2c();
     bool bringUpAmps();
     void enablePlaybackAmps(uint64_t now);
@@ -177,7 +186,9 @@ public:
     void pumpCaptureReads(uint64_t now);
     bool startGraph(bool allowStreaming);
     bool mapBuffer();
-    void tickOnce();
+    void tickOnce(IOTimerEventSource *sender);
+    void scheduleTick(IOTimerEventSource *sender);
+    void startActiveTick();
     bool linkReady();
     uint64_t nowUs();
     int pushPacket(const uint8_t *packet, uint32_t bytes);
@@ -191,6 +202,7 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     static void onTick(OSObject *owner, IOTimerEventSource *sender);
+    static void onInbox(OSObject *owner, IOInterruptEventSource *, int);
     static void linkState(void *context, int up);
     static void linkReceive(void *context, const uint8_t *data, uint32_t length);
     static int portSend(void *context, const uint8_t *packet, uint32_t bytes);

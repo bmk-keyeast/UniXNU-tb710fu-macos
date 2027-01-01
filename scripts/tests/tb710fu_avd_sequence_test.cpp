@@ -77,8 +77,10 @@ int main() {
         assert(!canDecode(cap.codec, cap.profile, 12, cap.level, 1920, 1080));
     }
     assert(!canDecode(Codec::HEVC, 1, 10, 120, 1920, 1080));
-    assert(!canDecode(Codec::AVC, 100, 8, 40, 3840, 2160));
+    assert(canDecode(Codec::AVC, 100, 8, 52, 3840, 2160));
+    assert(!canDecode(Codec::AVC, 100, 8, 53, 3840, 2160));
     assert(!canDecode(Codec::AVC, 110, 8, 40, 1920, 1080));
+    assert(canDecode(Codec::HEVC, 2, 10, 156, 3840, 2160));
     assert(!canDecode(Codec::HEVC, 2, 10, 150, 8192, 4320));
     // Only the parameter NALs from the three host-generated regression clips.
     check(Codec::AVC, 1920, 1080, 100, 8,

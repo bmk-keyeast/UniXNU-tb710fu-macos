@@ -16,6 +16,7 @@
 #import <Security/Security.h>
 
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -341,6 +342,34 @@ inline bool getAutoLoginUser(std::string &outUser) {
     }
 }
 
+inline std::string resolveFallbackUsername() {
+    @autoreleasepool {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/com.apple.loginwindow.plist"];
+        for (NSString *key in @[@"lastUserName", @"autoLoginUser"]) {
+            NSString *u = d[key];
+            if ([u isKindOfClass:[NSString class]] && u.length > 0) {
+                const char *cs = [u UTF8String];
+                if (cs && *cs && cs[0] != '_' && strcmp(cs, "root") != 0 && strcmp(cs, "Guest") != 0) {
+                    return std::string(cs);
+                }
+            }
+        }
+    }
+    setpwent();
+    std::string found;
+    while (struct passwd *pw = getpwent()) {
+        if (!pw->pw_name || !pw->pw_dir) continue;
+        if (pw->pw_uid < 501u || pw->pw_uid >= 65534u) continue;
+        if (pw->pw_name[0] == '_') continue;
+        if (strcmp(pw->pw_name, "Guest") == 0 || strcmp(pw->pw_name, "nobody") == 0) continue;
+        if (strncmp(pw->pw_dir, "/Users/", 7) != 0) continue;
+        found = pw->pw_name;
+        break;
+    }
+    endpwent();
+    return found;
+}
+
 inline bool isAutoLoginEnabled() {
     std::string u;
     return getAutoLoginUser(u);
@@ -391,9 +420,10 @@ inline bool readKcPasswordFile(std::string &outPass) {
     return ok;
 }
 
-inline bool setAutoLogin(bool enable, const std::string &username = "macos") {
+inline bool setAutoLogin(bool enable, const std::string &username = "") {
     @autoreleasepool {
         if (enable) {
+            if (username.empty()) return false;
             return runTask(@"/usr/bin/defaults",
                            @[@"write", @"/Library/Preferences/com.apple.loginwindow",
                              @"autoLoginUser", @"-string", @(username.c_str())],
@@ -544,8 +574,12 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
         }
         if (reenableAutoLogin) {
             opd_unlock::VaultEnvelope env;
-            std::string autoUser = (loadVault(env) && !env.username.empty()) ? env.username : "tb710fu";
-            setAutoLogin(true, autoUser);
+            std::string autoUser = (loadVault(env) && !env.username.empty())
+                                       ? env.username
+                                       : resolveFallbackUsername();
+            if (!autoUser.empty()) {
+                setAutoLogin(true, autoUser);
+            }
         }
         return !isAuthDbEnabled();
     }

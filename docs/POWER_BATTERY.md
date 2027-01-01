@@ -15,7 +15,25 @@ sysctl kern.tb710fu_power_mode
 
 The LaunchDaemon `/Library/LaunchDaemons/com.tb710fu.power-mode.plist` starts before login and keeps `kern.tb710fu_power_mode` synchronized with `pmset` changes.
 
+Use the [field tools](../tools/tb710fu-field/README.md#battery-only-idle-and-sleep-intervals)
+to compare two battery samples from one boot. `tb710fu-compare --idle`
+reports elapsed and awake time separately and checks the publication clocks.
+
 ## 2. Battery & Charger Hardware Architecture
+
+Publish `AppleRawExternalConnected` alongside `ExternalConnected` whenever
+the controller has a known external supply state. A full battery or a weak
+USB port can have external power and no positive battery current. Use the
+same connection bit for both keys. Preserve the last published value if
+the supply state is unavailable.
+
+For a board check, sample `pmset -g batt` alongside `ioreg -r -c Tb710fuBattery -l`.
+Compare both connection properties and `CurrentCapacity` against the system
+percentage while it changes. Repeat with the cable detached and while
+charging. The connection bit neither selects a power profile nor measures
+charger input. The tested USB-connected discharge path tracked the gauge.
+An earlier charging session stalled at 47% in the system view. Recheck the
+rising percentage under the same charger before closing that case.
 
 TB710FU has no direct AP-side fuel-gauge or charger ADC node; battery and USB-C PD telemetry are served by the ADSP over PMIC GLINK (`PMIC_RTR_ADSP_APPS`, remote-pid 2, `qcom_battmgr` protocol):
 
@@ -44,7 +62,10 @@ TB710FU has no direct AP-side fuel-gauge or charger ADC node; battery and USB-C 
 ## 4. Boot Arguments & Verification
 
 - `adsp=1` (read-only survey) / `adsp=2` (start ADSP + GLINK, required for battery/audio/sensors).
-- `battery=1` (enable `IOPMPowerSource` + UCSI), `tb710fu-ucsi=0` (disable UCSI), `adsp-fw=DIR` (override firmware path), `usb-sdp-ma=N` (`0..3000` mA SDP limit, default `0`), `tb710fu-charge-limit=N` (`50..99` percent, default `0`, off).
+- `tb710fu-charge-limit=N` (`50..99` percent, default `0`, off) stops charging at N percent.
+- `battery=1` enables `IOPMPowerSource` and UCSI. Use `tb710fu-ucsi=0` to disable UCSI or `adsp-fw=DIR` to override the firmware path.
+- With `usb-sdp-ma` omitted, a configured, active USB 2.0 standard downstream port (SDP) can request an input limit of up to 500 mA, bounded by the firmware maximum. The driver requires a fresh online, adapter, limit and maximum reading from the same USB session. PD, PPS and dedicated chargers stay under firmware control. Explicit `usb-sdp-ma=0` disables host limit writes. Positive values retain the existing manual override.
+- Compare separate CDC `power` cycles. `usb_mw` measures input and negative `battery_mw` means the battery supplies the shortfall. A 5 V, 500 mA port can supply at most 2.5 W before conversion losses.
 - **Host test**:
   ```sh
   python3 scripts/check-tb710fu-power-host.py

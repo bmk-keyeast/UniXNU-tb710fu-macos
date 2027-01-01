@@ -3,6 +3,8 @@
 // Matches OPDUnlockCore.h exact 8 collinear midpoint auto-insertions, 120 Hz Canvas trail,
 // >= 60 pt hit circles, privacy (hide trail) option, and instant lift-to-verify.
 
+import AppKit
+import Combine
 import SwiftUI
 
 struct OPDPatternGridView: View {
@@ -12,68 +14,27 @@ struct OPDPatternGridView: View {
     let isError: Bool
     let onComplete: ([Int]) -> Void
 
-    @State private var selectedNodes: [Int] = []
-    @State private var currentPoint: CGPoint? = nil
-    @State private var isDragging: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
+    @GestureState private var touching = false
+    @State private var stroke = OPDPatternStroke()
 
     private var cellSpacing: CGFloat { gridSize / 3.0 }
-    private var hitRadius: CGFloat { max(30.0, cellSpacing * 0.36) }
     private var nodeDiameter: CGFloat { max(56.0, cellSpacing * 0.56) }
-
-    private func center(for node: Int) -> CGPoint {
-        let row = node / 3
-        let col = node % 3
-        return CGPoint(
-            x: cellSpacing * (CGFloat(col) + 0.5),
-            y: cellSpacing * (CGFloat(row) + 0.5)
-        )
-    }
-
-    // Exact match to opd_unlock::patternMidpoint() in OPDUnlockCore.h
-    private func midpoint(between a: Int, and b: Int) -> Int? {
-        if a == b || a < 0 || a > 8 || b < 0 || b > 8 { return nil }
-        let ar = a / 3, ac = a % 3
-        let br = b / 3, bc = b % 3
-        let dr = ar - br, dc = ac - bc
-        if (dr == 0 && abs(dc) == 2) || (dc == 0 && abs(dr) == 2) || (abs(dr) == 2 && abs(dc) == 2) {
-            return ((ar + br) / 2) * 3 + ((ac + bc) / 2)
-        }
-        return nil
-    }
-
-    private func hitTest(_ pt: CGPoint) -> Int? {
-        for i in 0..<9 {
-            let c = center(for: i)
-            let dx = pt.x - c.x
-            let dy = pt.y - c.y
-            if dx * dx + dy * dy <= hitRadius * hitRadius {
-                return i
-            }
-        }
-        return nil
-    }
-
-    private func appendNode(_ node: Int) {
-        if selectedNodes.contains(node) { return }
-        if let prev = selectedNodes.last,
-           let mid = midpoint(between: prev, and: node),
-           !selectedNodes.contains(mid) {
-            selectedNodes.append(mid)
-        }
-        selectedNodes.append(node)
+    private var geometry: OPDPatternGeometry {
+        OPDPatternGeometry(size: gridSize, radius: max(30.0, cellSpacing * 0.36))
     }
 
     var body: some View {
         ZStack {
             // 120 Hz smooth trail line
             Canvas { ctx, _ in
-                guard !hideTrail, !selectedNodes.isEmpty else { return }
+                guard !hideTrail, !stroke.nodes.isEmpty else { return }
                 var path = Path()
-                path.move(to: center(for: selectedNodes[0]))
-                for idx in selectedNodes.dropFirst() {
-                    path.addLine(to: center(for: idx))
+                path.move(to: geometry.center(for: stroke.nodes[0]))
+                for idx in stroke.nodes.dropFirst() {
+                    path.addLine(to: geometry.center(for: idx))
                 }
-                if isDragging, let pt = currentPoint {
+                if let pt = stroke.location {
                     path.addLine(to: pt)
                 }
                 let strokeColor: Color = isError
@@ -89,8 +50,8 @@ struct OPDPatternGridView: View {
 
             // 9 Liquid Glass nodes
             ForEach(0..<9, id: \.self) { idx in
-                let active = !hideTrail && selectedNodes.contains(idx)
-                let pos = center(for: idx)
+                let active = !hideTrail && stroke.nodes.contains(idx)
+                let pos = geometry.center(for: idx)
                 ZStack {
                     Circle()
                         .fill(
@@ -99,7 +60,7 @@ struct OPDPatternGridView: View {
                                 : Color.clear
                         )
                         .frame(width: nodeDiameter, height: nodeDiameter)
-                        .glassEffect(.clear.tint(.black.opacity(0.18)), in: Circle())
+                        .opdLockMaterial(Circle(), tint: .black.opacity(0.18), base: .clear)
                         .overlay(
                             Circle()
                                 .strokeBorder(
@@ -129,29 +90,35 @@ struct OPDPatternGridView: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                .onChanged { val in
-                    guard !isDisabled else { return }
-                    isDragging = true
-                    currentPoint = val.location
-                    if let hit = hitTest(val.location) {
-                        appendNode(hit)
-                    }
+                .updating($touching) { _, active, _ in active = true }
+                .onChanged { value in
+                    guard isEnabled && !isDisabled else { stroke.ignoreUntilLift(); return }
+                    stroke.move(from: value.startLocation, to: value.location, in: geometry)
                 }
-                .onEnded { _ in
-                    guard !isDisabled else {
-                        isDragging = false
-                        currentPoint = nil
-                        selectedNodes.removeAll()
-                        return
-                    }
-                    isDragging = false
-                    currentPoint = nil
-                    let captured = selectedNodes
-                    selectedNodes.removeAll()
-                    if !captured.isEmpty {
-                        onComplete(captured)
-                    }
+                .onEnded { value in
+                    guard isEnabled && !isDisabled else { stroke.reset(); return }
+                    let nodes = stroke.finish(at: value.location, in: geometry)
+                    if !nodes.isEmpty { onComplete(nodes) }
                 }
         )
+        .onChange(of: touching) { _, active in
+            // SwiftUI resets GestureState even if a cancelled drag has no onEnded.
+            if !active { stroke.reset() }
+        }
+        .onChange(of: isEnabled && !isDisabled) { _, allowed in
+            if !allowed { stroke.interrupt() }
+        }
+        .onChange(of: gridSize) { _, _ in stroke.interrupt() }
+        .onChange(of: hideTrail) { _, _ in stroke.interrupt() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            stroke.interrupt()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            stroke.interrupt()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            stroke.interrupt()
+        }
+        .onDisappear { stroke.reset() }
     }
 }

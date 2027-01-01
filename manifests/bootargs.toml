@@ -12,6 +12,15 @@ diagnostic = false
 description = "Enable 144 Hz HFP-DFPS display mode support."
 
 [[bootarg]]
+name = "tb710fu-accessibility-keys"
+type = "u32"
+default = "1"
+driver = "Tb710fuInput"
+layer = "L1"
+diagnostic = false
+description = "Hold both volume keys for Accessibility Shortcuts. Set to 0 to disable."
+
+[[bootarg]]
 name = "tb710fu-als"
 type = "u32"
 default = "0"
@@ -158,11 +167,11 @@ description = "Peer-cluster CPUFreq coupling override for experiments."
 [[bootarg]]
 name = "tb710fu-cpufreq-turbo"
 type = "u32"
-default = "0"
+default = "1"
 driver = "Tb710fuCpuFreq.cpp"
 layer = "L1.5"
 diagnostic = true
-description = "Experimental opt-in for A720 turbo OPP rows on EPSS domains d1 and d3."
+description = "Allow A720 turbo OPP rows on EPSS domains d1 and d3 (0 disables them)."
 
 [[bootarg]]
 name = "tb710fu-gop"
@@ -309,6 +318,15 @@ diagnostic = false
 description = "Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks."
 
 [[bootarg]]
+name = "tb710fu-sleep-depth"
+type = "u32"
+default = "3"
+driver = "Tb710fuSleepLpm.cpp"
+layer = "L1.5"
+diagnostic = false
+description = "Default SM8650 Gunyah PSCI standby depth (0=WFI, 1=Core-C4, 2=Cluster-D4, 3=Cluster-E3 LLCC-off)."
+
+[[bootarg]]
 name = "tb710fu-touch"
 type = "u32"
 default = "0"
@@ -341,8 +359,8 @@ type = "u32"
 default = "0"
 driver = "Tb710fuInput"
 layer = "L1"
-diagnostic = false
-description = "Fixed touch report rate, 30..240 Hz (0 = adaptive 60/120 Hz; also kern.tb710fu_touch_hz)."
+diagnostic = true
+description = "Override continuous drag pacing at 30 to 240 Hz. Zero selects 60 Hz at GPU load of at least 15% and otherwise follows panel refresh up to 120 Hz. Contact transitions remain immediate."
 
 [[bootarg]]
 name = "tb710fu-touch-irq"

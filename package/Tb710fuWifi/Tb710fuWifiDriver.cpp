@@ -11,7 +11,7 @@
  *
  * A failure records the stage it reached and a negative code in native_tb710fu_wifi_stats; the thread never spins: while
  * the module reports work it is called straight back, and while idle it sleeps in graded steps (1 ms before READY, 10 ms
- * unassociated, 5 ms associated) that sheng_wifi_wake() and the control channel's wake hook cut short.
+ * unassociated, 2/5/8 ms associated with the panel lit, 100 ms radio off) that TX and control wakes cut short.
  * Provenance: stage ordering, boot-arg style and stats/log layout follow package/Tb710fuAdsp/Tb710fuAdsp.cpp; the chip
  * power-up recipe is WifiProbe.cpp's chipPowerUp (ath12k_pci_power_up). */
 
@@ -34,13 +34,16 @@
 #include <sys/errno.h>
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/sysctl.h>
 
+#include "Tb710fuWifiAttach.h"
 #include "Tb710fuWifiBoard.h"
 #include "Tb710fuWifiFirmware.h"
 #include "Tb710fuWifiMhi.h"
 #include "Tb710fuWifiManifest.h"
 #include "Tb710fuWifiPcie.h"
 #include "Tb710fuWifiRegs.h"
+#include "../Tb710fuPowerPolicy.h"
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 
@@ -49,7 +52,7 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" bool tb710fu_backlight_is_off(void);
-extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" bool sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
@@ -68,6 +71,73 @@ extern "C" char native_tb710fu_wifi_text[256];
  * [14] port_debug1, [15] net interface attached. */
 volatile int32_t native_tb710fu_wifi_stats[16];
 char native_tb710fu_wifi_text[256];
+
+static int wifi_region_status(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    nw_region_status s = {};
+    nw_wifi_region_get(&s);
+    char text[192];
+    int len = snprintf(text, sizeof(text), "v2 %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+                       s.applied, s.learned, s.requested, s.phase, s.active5, s.passive5,
+                       s.upper_mask, s.cooldown, s.linked, s.preference, s.observed,
+                       s.target, s.source, s.rejection, s.last_table, s.capabilities);
+    if (len < 0 || size_t(len) >= sizeof(text)) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, size_t(len) + 1);
+}
+
+static int wifi_region_control(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    nw_region_status s = {};
+    nw_wifi_region_get(&s);
+    int code = static_cast<int>(s.requested);
+    const int err = sysctl_handle_int(oid, &code, 0, req);
+    if (err || !req->newptr) return err;
+    if (code < 0 || code > 0xffff) return EINVAL;
+    if (s.phase == NW_REGION_OFFLINE) return ENETDOWN;
+    if (code && s.phase == NW_REGION_UNSUPPORTED) return ENOTSUP;
+    // Linux errno values do not all match Darwin. Never return them directly.
+    return nw_wifi_region_request(static_cast<unsigned>(code)) ? EBUSY : 0;
+}
+
+// The v1 control is a non-persistent scan request. Never reinterpret it as
+// permission to change the region. Bit 16 is a service startup replay.
+static int wifi_region_preference(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    nw_region_status s = {};
+    nw_wifi_region_get(&s);
+    int code = static_cast<int>(s.preference);
+    const int err = sysctl_handle_int(oid, &code, 0, req);
+    if (err || !req->newptr) return err;
+    if (code < 0 || code > 0x1ffff) return EINVAL;
+    if ((code & 0xffff) && !(s.capabilities & 2U)) return ENOTSUP;
+    return nw_wifi_region_prefer(static_cast<unsigned>(code)) ? EBUSY : 0;
+}
+
+static volatile int gWifiSleepMode = 0; // 0=power off radio in sleep, 1=keep associated (Android style)
+
+static int wifi_sleep_mode_sysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gWifiSleepMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gWifiSleepMode, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_mode,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_sleep_mode_sysctl, "I", "Wi-Fi sleep mode: 0=radio off, 1=keep associated (no scan)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region_preference,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_region_preference, "I", "Board country preference, zero selects automatic");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_region_status, "A", "TB710FU Wi-Fi regulatory snapshot");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, wifi_region_control, "I", "Check expected area with native 11d, zero clears request");
 
 namespace {
 
@@ -1308,6 +1378,7 @@ bool gCtrlScanQueued = false;
  * vector. This event word lets a waker (sheng_wifi_wake / ctrlWake) end the
  * sleep early so frame and control latency stay where they were. */
 static uint64_t gWifiIdleEvent = 0;
+static uint32_t gWifiBurstWaits, gWifiQuietWaits, gWifiDarkWaits;
 
 /* Unassociated scan retry. Without a link there is nothing to poll for, so the
  * driver re-asks for a scan; the window doubles 2s -> 4s -> ... -> 30s so a
@@ -1340,7 +1411,7 @@ static uint64_t wifiIdleTicket(void)
     return __atomic_load_n(&gWifiIdleEvent, __ATOMIC_ACQUIRE);
 }
 
-static void wifiIdleWait(uint32_t ms, uint64_t ticket)
+static void wifiIdleWait(uint32_t ms, uint64_t ticket, bool pacedLink, bool dark)
 {
     if (!ms) return;
     const wait_result_t asserted =
@@ -1351,7 +1422,71 @@ static void wifiIdleWait(uint32_t ms, uint64_t ticket)
         return;
     }
     thread_block(THREAD_CONTINUE_NULL);
+    // Count entries to thread_block, including an early TX wake. A failed
+    // registration or stale ticket never reached that point.
+    if (pacedLink && dark && ms == 40u)
+        __atomic_fetch_add(&gWifiDarkWaits, 1u, __ATOMIC_RELAXED);
+    if (pacedLink && !dark) {
+        if (ms == 2u) __atomic_fetch_add(&gWifiBurstWaits, 1u, __ATOMIC_RELAXED);
+        if (ms == 8u) __atomic_fetch_add(&gWifiQuietWaits, 1u, __ATOMIC_RELAXED);
+    }
 }
+
+static uint32_t wifiPollMs(unsigned stage, unsigned state, bool dark)
+{
+    if (stage < 4) return 1; // Firmware and MHI bring-up deadlines.
+    // A user-disabled radio still pumps the polling-only PCIe path. Use
+    // the dark-panel bound with immediate wake for power, control and TX.
+    if (state == NW_STA_OFF) return 100;
+    if (state >= NW_STA_AUTH) return dark ? 40 : 5;
+    return dark ? 100 : 10;
+}
+
+// Only the worker reads or updates this history. In the mainline shim both
+// Apple80211 RX paths increment frames. The wake ticket also covers outbound
+// packets and control work, but a ticket change alone is not an RX burst.
+struct WifiTraffic {
+    uint64_t lastPoll, lastActivity, lastRx, lastBurst, lastTicket;
+    uint32_t lastFrames;
+    bool tracking, haveRx, haveBurst;
+
+    uint32_t poll(unsigned stage, unsigned state, bool dark, int mode,
+                  uint64_t now, uint32_t frames, uint64_t ticket) {
+        const uint32_t normal = wifiPollMs(stage, state, dark);
+        if (stage < 4 || state != NW_STA_UP || dark) {
+            tracking = false;
+            return normal;
+        }
+        if (!tracking || now < lastPoll) {
+            tracking = true;
+            lastActivity = now;
+            haveRx = haveBurst = false;
+        } else {
+            const uint32_t received = frames - lastFrames;
+            if (received || ticket != lastTicket) lastActivity = now;
+            if (received) {
+                if (received > 1u || (haveRx && now - lastRx <= 24u)) {
+                    lastBurst = now;
+                    haveBurst = true;
+                }
+                lastRx = now;
+                haveRx = true;
+            }
+        }
+        lastPoll = now;
+        lastFrames = frames;
+        lastTicket = ticket;
+        const bool burst = mode != TbPower::Saver && haveBurst && now - lastBurst < 32u;
+        const bool quiet = mode != TbPower::Performance && now - lastActivity >= 1000u;
+        // A connected station can be scanning without leaving NW_STA_UP.
+        if (!burst && !quiet) return normal;
+        if (nw_wifi_scan_pending()) {
+            tracking = false;
+            return normal;
+        }
+        return burst ? 2u : 8u;
+    }
+};
 
 void wifiScanBackoffReset(void)
 {
@@ -1637,6 +1772,21 @@ int controlStart(void)
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
 
+// The parked worker has already stopped servicing the transport. Only a
+// change of PM generation can release it. Register first, then recheck to
+// cover a cancellation that raced the acknowledgement or wait registration.
+static void wifiParkUntilResume(uint32_t request)
+{
+    while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request) {
+        if (assert_wait((event_t)&gSleepGeneration, THREAD_UNINT) != THREAD_WAITING) continue;
+        if (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
 IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
 {
     const bool sleep = message == kIOMessageSystemWillSleep;
@@ -1649,6 +1799,7 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
         if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             wifiIdleWake();
+            if (!sleep) thread_wakeup((event_t)&gSleepGeneration);
             break;
         }
     }
@@ -1744,20 +1895,32 @@ int stageAth12k(uint32_t mode)
         printf("TB710FU Wifi: sleep notification registration failed\n");
 
     bool readyLogged = false;
+    Tb710fuWifiAttach attach = {};
+    WifiTraffic traffic = {};
+    uint8_t radioMac[6] = {};
     uint64_t nextReport = pNow() + 15000ull;
     for (;;) {
         const uint64_t ticket = wifiIdleTicket();
         const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
         if (request & 1u) {
-            sheng_wifi_system_power(false);
-            printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
-            __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
-            for (;;) {
-                const uint64_t parkedTicket = wifiIdleTicket();
-                if (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request) break;
-                wifiIdleWait(100, parkedTicket);
+            traffic = {};
+            const bool keepAssoc = __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE) != 0;
+            if (!keepAssoc) {
+                sheng_wifi_system_power(false);
+                printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
+                __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+                wifiParkUntilResume(request);
+            } else {
+                printf("TB710FU Wifi: standby keep-assoc generation=%u\n", request);
+                __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+                for (;;) {
+                    const uint64_t parkedTicket = wifiIdleTicket();
+                    if (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request) break;
+                    (void)nw_wifi_step();
+                    wifiIdleWait(80u, parkedTicket, false, true);
+                }
             }
-            if (!(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
+            if (!keepAssoc && !(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
                 sheng_wifi_system_power(true);
                 printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
             }
@@ -1774,8 +1937,8 @@ int stageAth12k(uint32_t mode)
                    st.channels, (unsigned)gMsiCount, (unsigned)gMsiBits);
             if (mode >= 4) {
                 tb710fu_wifi_net_start_mac(st.mac);
-                sheng_wifi_net_start(st.mac);
-                native_tb710fu_wifi_stats[0] = 5;
+                memcpy(radioMac, st.mac, sizeof radioMac);
+                tb710fu_wifi_attach_begin(&attach, pNow());
             }
             const int arc = nw_wifi_control_attach_scanner(&gCtrlSession);
             const int irc = (arc == NW_CONTROL_OK) ? sendCtrlRequest(NW_CONTROL_INFO) : arc;
@@ -1783,6 +1946,18 @@ int stageAth12k(uint32_t mode)
                    arc, (unsigned long long)gCtrlSession, irc);
         }
         const uint64_t now = pNow();
+        // Advance the radio between attempts. A slow network stack must not
+        // stall MHI/firmware events, scans, or the standby acknowledgement.
+        if (tb710fu_wifi_attach_due(&attach, now)) {
+            struct nw_wifi_status radio = {};
+            nw_wifi_status_get(&radio);
+            const bool active = radio.state != NW_STA_OFF && nw_wifi_stats.stage >= 4 &&
+                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request;
+            if (tb710fu_wifi_attach_step(&attach, now, active, radioMac, sheng_wifi_net_start))
+                printf("TB710FU Wifi: en0 registration delayed, retrying every %u ms\n",
+                       (unsigned)TB_WIFI_ATTACH_SLOW_MS);
+            if (!attach.pending) native_tb710fu_wifi_stats[0] = 5;
+        }
         /* Unassociated scan retry, rate-limited by wifiScanRetryDue(). It is a
          * no-op until the first scan has been armed, and it disarms itself as
          * soon as the station associates or userspace takes the channel. */
@@ -1803,37 +1978,27 @@ int stageAth12k(uint32_t mode)
              * pPoll() clears it, so a longer sleep cannot lose a vector - it only
              * delays noticing one, and wifiIdleWake() cuts the sleep short as soon
              * as a frame, a control reply, or Apple80211 asks for the thread. */
-            uint32_t waitMs = 10;
             struct nw_wifi_status idle = {};
             nw_wifi_status_get(&idle);
-            /* Associated: a frame can arrive at any moment and nothing else
-             * wakes this thread, so keep the bound short enough to stay under a
-             * display frame; unassociated there is nothing to receive and the
-             * scan retry is measured in seconds. */
-            if (idle.state >= NW_STA_AUTH) waitMs = 5;
-            if (nw_wifi_stats.stage >= 4 && tb710fu_backlight_is_off()) {
-                waitMs = (idle.state >= NW_STA_AUTH) ? 40u : 100u;
-            }
-            /* Before the module reports READY (stage 4) it is still loading
-             * firmware and bringing up MHI, where the module's own timeouts are
-             * measured in milliseconds. Keep that phase at the old 1 ms cadence
-             * so this change cannot perturb bring-up at all; only a brought-up,
-             * idle radio gets the longer sleeps.
-             *
-             * nw_wifi_wait_ms() is deliberately NOT consulted here. The board
+            /* nw_wifi_wait_ms() is deliberately NOT consulted here. The board
              * starts the shim in polling mode (nw_wifi_irq_mode(0) above), and
              * lx_next_wait_ms() ends with `return g_irq_polling && maximum > 1 ?
              * 1 : maximum;` (drivers/Ath12kWifi/shim/src/lx_rt.c:350), so the
              * module's own hint is pinned at 1 ms for as long as polling mode is
              * on. Feeding it back in would silently restore the 1000 Hz tick this
-             * change exists to remove. The tiers above are the bound instead; the
+             * change exists to remove. wifiPollMs supplies the bound instead; the
              * shim re-raises polling-mode IRQs on every millisecond tick of
              * lx_pump(), so a longer board sleep coalesces those raises rather
              * than losing them. */
-            if (nw_wifi_stats.stage < 4) waitMs = 1;
+            const unsigned stage = nw_wifi_stats.stage;
+            const bool dark = stage >= 4 && tb710fu_backlight_is_off();
+            uint32_t waitMs = traffic.poll(stage, idle.state, dark, tb710fu_power_mode(),
+                                           now, nw_wifi_stats.frames, ticket);
+            if (stage >= 4 && idle.state != NW_STA_OFF)
+                waitMs = tb710fu_wifi_attach_wait_ms(&attach, now, waitMs);
             /* Never spin faster than the old IOSleep(1) cadence. */
             if (!waitMs) waitMs = 1;
-            wifiIdleWait(waitMs, ticket);
+            wifiIdleWait(waitMs, ticket, idle.state == NW_STA_UP && stage >= 4, dark);
         }
         /* busy: fall straight through to the next iteration, exactly as before -
          * the module asked to be called again without sleeping. */
@@ -1885,6 +2050,13 @@ void wifiWorker(void *, wait_result_t)
 
 } /* namespace */
 
+extern "C" void tb710fu_wifi_idle_counts(uint32_t *burst, uint32_t *quiet, uint32_t *dark)
+{
+    *burst = __atomic_load_n(&gWifiBurstWaits, __ATOMIC_RELAXED);
+    *quiet = __atomic_load_n(&gWifiQuietWaits, __ATOMIC_RELAXED);
+    *dark = __atomic_load_n(&gWifiDarkWaits, __ATOMIC_RELAXED);
+}
+
 extern "C" void tb710fu_wifi_cdc_command(const char *arg)
 {
     if (!gAth12kActive) {
@@ -1907,6 +2079,8 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
         printf("TB710FU Wifi: country=%.2s scan_seq=%u listed5=%u named5=%u skipped5=%u skip5=%u listed157=%u named157=%u\n",
                st.alpha2, st.scan_seq, st.listed5, st.named5, st.skipped5, st.skip5, st.listed157, st.named157);
         const auto readCounter = [](const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); };
+        printf("TB710FU Wifi: burst_waits=%u quiet_waits=%u\n",
+               readCounter(&gWifiBurstWaits), readCounter(&gWifiQuietWaits));
         const auto &d = nw_wifi_stats;
         const unsigned tables = readCounter(&d.tables), finished = readCounter(&d.finished);
         printf("TB710FU Wifi: tables=%u high_mhz=%u has6=%u table5=%u table157=%u\n",

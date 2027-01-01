@@ -20,15 +20,18 @@ typedef void (^OPDUnlockVerifyCallback)(BOOL ok,
 
 typedef void (^OPDUnlockStatusCallback)(NSString *jsonStatus);
 
-// Create the fullscreen Liquid Glass unlock root view for SecurityAgentHelper-arm64.
+// Both objects are passed retained by Swift. The prepared host has no controls.
+NSView *OPDPrepareUnlockHost(void) NS_RETURNS_RETAINED;
+
 NSView *OPDCreateUnlockRootView(
+    NSView * _Nullable preparedHost,
     NSString *initialStatusJson,
     void (^onVerifyPin)(NSString *pin, OPDUnlockVerifyCallback done),
     void (^onVerifyPattern)(NSString *pattern, OPDUnlockVerifyCallback done),
     void (^onVerifyNative)(NSString *username, NSString *password, OPDUnlockVerifyCallback done),
     void (^onUpdatePrefs)(NSString *defaultMode, NSString *handedness, BOOL hidePattern),
     void (^onFetchStatus)(OPDUnlockStatusCallback done)
-);
+) NS_RETURNS_RETAINED;
 
 #ifdef __cplusplus
 }

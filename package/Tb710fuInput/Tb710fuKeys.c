@@ -9,7 +9,6 @@
 
 #define PPID_PON      ((TB710FU_PMIC_SID_PMK8550 << 8) | TB710FU_PON_PID)
 #define PPID_VOLUP    ((TB710FU_PMIC_SID_PM8550 << 8) | TB710FU_PM8550_VOLUP_PID)
-#define VOLUP_UNAVAILABLE (1u << TB710FU_KEY_SAMPLE_COUNT)
 
 int tb710fu_keys_open(const struct tb710fu_spmi *spmi, struct tb710fu_keys *keys)
 {
@@ -46,7 +45,7 @@ int tb710fu_keys_sample(const struct tb710fu_spmi *spmi, const struct tb710fu_ke
     if (keys->have_gpio) {
         result = tb710fu_spmi_read8(spmi, keys->gpio_apid, TB710FU_PM_GPIO_RT_STS, &value);
         if (result != 0) {
-            *pressed |= VOLUP_UNAVAILABLE;
+            *pressed |= TB710FU_KEY_VOLUP_UNAVAILABLE;
             return 0;
         }
         /* active-low pad: a cleared status bit is a pressed key */
@@ -70,7 +69,7 @@ uint8_t tb710fu_key_filter_step(struct tb710fu_key_filter *filter, uint8_t sampl
     if (!filter) return 0u;
     /* A failed GPIO read breaks only volume-up's two-sample run. Both
      * samples must be valid before it can change state or repeat. */
-    const uint8_t valid = ((sample | filter->last) & VOLUP_UNAVAILABLE)
+    const uint8_t valid = ((sample | filter->last) & TB710FU_KEY_VOLUP_UNAVAILABLE)
         ? TB710FU_KEY_SAMPLE_POWER | TB710FU_KEY_SAMPLE_VOLUME_DOWN
         : TB710FU_KEY_SAMPLE_POWER | TB710FU_KEY_SAMPLE_VOLUME_DOWN | TB710FU_KEY_SAMPLE_VOLUME_UP;
     if (((sample ^ filter->last) & valid) == 0u) {

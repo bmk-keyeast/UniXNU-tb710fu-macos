@@ -19,7 +19,9 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            # stop underflows it and a reconnect cannot start the vdev again.
            ("ath12k-station-vdev-start-once.patch", ["core.h", "mac.c"]),
            ("ath12k-5ghz-reg-range.patch", ["reg.c"]),
-           ("ath12k-scan-counters.patch", ["wmi.c"])]
+           ("ath12k-scan-counters.patch", ["wmi.c"]),
+           ("ath12k-region-11d.patch", ["mac.c", "wmi.c"]),
+           ("ath12k-region-replies.patch", ["wmi.c", "reg.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

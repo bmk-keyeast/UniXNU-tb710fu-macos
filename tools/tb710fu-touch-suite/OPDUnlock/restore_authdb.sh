@@ -1,81 +1,43 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Emergency 1-second AuthorizationDB recovery script for OPPO Pad Mini (OPD2515).
+# Emergency 1-second AuthorizationDB recovery script for TB710FU OPDUnlock.
 #
-# Usage:
-#   On tablet (as root):
-#     sudo bash restore_authdb.sh [--no-restart] [--keep-plugin] [--enable-autologin]
-#   From Mac host over USB-C en1 IPv6 SSH:
-#     bash tools/tablet/OPDUnlock/restore_authdb.sh --remote [--no-restart] [--keep-plugin] [--enable-autologin]
+# Usage (on tablet as root):
+#   sudo bash restore_authdb.sh [--no-restart] [--keep-plugin] [--enable-autologin <user>]
 
 set -euo pipefail
 
 BACKUP_DIR="/Library/Application Support/org.unixnu.OPDUnlock/backup"
 PLUGIN_DIR="/Library/Security/SecurityAgentPlugins"
 
-MODE="local"
 NO_RESTART=0
 KEEP_PLUGIN=0
-ENABLE_AUTOLOGIN=0
+AUTOLOGIN_USER=""
 
-for arg in "$@"; do
-  case "$arg" in
-    --remote) MODE="remote" ;;
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --no-restart) NO_RESTART=1 ;;
     --keep-plugin) KEEP_PLUGIN=1 ;;
-    --enable-autologin) ENABLE_AUTOLOGIN=1 ;;
+    --enable-autologin)
+      shift
+      if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+        echo "FAIL: --enable-autologin requires a username" >&2
+        exit 2
+      fi
+      AUTOLOGIN_USER="$1"
+      ;;
     -h|--help)
-      sed -n '2,10p' "$0"
+      sed -n '2,6p' "$0"
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       exit 2
       ;;
   esac
+  shift
 done
 
-if [ "$MODE" = "remote" ]; then
-  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-  REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-  REMOTE_FLAGS=""
-  [ "$NO_RESTART" -eq 1 ] && REMOTE_FLAGS="$REMOTE_FLAGS --no-restart"
-  [ "$KEEP_PLUGIN" -eq 1 ] && REMOTE_FLAGS="$REMOTE_FLAGS --keep-plugin"
-  [ "$ENABLE_AUTOLOGIN" -eq 1 ] && REMOTE_FLAGS="$REMOTE_FLAGS --enable-autologin"
-  python3 - "$REPO_ROOT" "$SCRIPT_DIR/restore_authdb.sh" "$REMOTE_FLAGS" <<'PY'
-import subprocess, sys, time
-from pathlib import Path
-repo_root, script_path, flags = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path.insert(0, str(Path(repo_root) / "scripts"))
-import ui_harness
-
-t0 = time.monotonic()
-iface, target = ui_harness.discover_en1_ssh_target(wait_sec=10.0)
-if not target:
-    print("FAIL: tablet USB-C en1 IPv6 SSH not found", file=sys.stderr)
-    sys.exit(1)
-ssh = ui_harness.TabletSsh(target)
-try:
-    script_bytes = Path(script_path).read_bytes()
-    remote_cmd = (
-        "cat > /tmp/opd_restore_authdb.sh && chmod 700 /tmp/opd_restore_authdb.sh && "
-        f"echo macos | sudo -S bash /tmp/opd_restore_authdb.sh {flags} && "
-        "rm -f /tmp/opd_restore_authdb.sh"
-    )
-    p = subprocess.run(ssh.base_args() + [remote_cmd], input=script_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0)
-    sys.stdout.write(p.stdout.decode(errors="replace"))
-    if p.stderr:
-        sys.stderr.write(p.stderr.decode(errors="replace"))
-    dt = time.monotonic() - t0
-    print(f"[restore_authdb --remote] total elapsed={dt:.2f}s rc={p.returncode}")
-    sys.exit(p.returncode)
-finally:
-    ssh.close()
-PY
-  exit $?
-fi
-
-# --- Local (on tablet) execution ---
 if [ "$(id -u)" -ne 0 ]; then
   echo "FAIL: restore_authdb.sh must run as root (use sudo)" >&2
   exit 1
@@ -134,9 +96,9 @@ if [ "$KEEP_PLUGIN" -eq 0 ]; then
   echo "OK: removed OPDUnlock*.bundle from $PLUGIN_DIR"
 fi
 
-if [ "$ENABLE_AUTOLOGIN" -eq 1 ]; then
-  /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string "macos"
-  echo "OK: re-enabled autoLoginUser=macos"
+if [ -n "$AUTOLOGIN_USER" ]; then
+  /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string "$AUTOLOGIN_USER"
+  echo "OK: re-enabled autoLoginUser=$AUTOLOGIN_USER"
 fi
 
 if [ "$NO_RESTART" -eq 0 ]; then

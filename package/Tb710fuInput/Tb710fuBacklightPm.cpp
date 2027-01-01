@@ -255,6 +255,10 @@ bool bb_read_byte(const I2cBus &b, uint8_t &out, bool sendAck)
 
 #include "Tb710fuPenDockIo.h"
 uint32_t gPenDockState;
+uint64_t gPenHallSample;
+// HCI reads only a six-octet comparison during a manual search. Do not
+// take the I2C lock, publish the device address, or keep it across sleep.
+uint64_t gPenSearchPeer;
 
 bool bb_xfer(I2cBus &b, uint8_t addr7, uint8_t reg, uint8_t &value, bool write)
 {
@@ -833,8 +837,35 @@ extern "C" void tb710fu_pen_dock_poll(uint64_t now_ms)
     IOLockLock(lock);
     gDock.tick(gDockIo, now_ms, tb710fu_pen_get() != 0,
                !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE) && !tb710fu_backlight_is_off());
+    __atomic_store_n(&gPenSearchPeer, gDock.peerState(now_ms) ? gDock.peer : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenHallSample, gDock.hallSample(now_ms), __ATOMIC_RELEASE);
     __atomic_store_n(&gPenDockState, gDock.activity(), __ATOMIC_RELEASE);
     IOLockUnlock(lock);
+}
+
+extern "C" tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms)
+{
+    IOLock *lock = __atomic_load_n(&gDockLock, __ATOMIC_ACQUIRE);
+    if (!lock) return {-1, -1, 0, "unavailable", "not-ready", "unknown", -1, -1, 0};
+    IOLockLock(lock);
+    const auto result = gDock.snapshot(__atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE), now_ms);
+    IOLockUnlock(lock);
+    return result;
+}
+
+// Called only for public LE advertising / connection addresses. Zero
+// means that there is no reliable comparison for this search.
+extern "C" int tb710fu_pen_dock_compare(const uint8_t *address, uint64_t now_ms)
+{
+    if (!address || !tb710fu_pen_pairing_get()) return 0;
+    const uint64_t hall = __atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE);
+    int age = -1;
+    const int mask = Tb710fuPenDock::hallStatus(hall, now_ms, &age);
+    if (mask < 0) return 0;
+    const uint64_t peer = __atomic_load_n(&gPenSearchPeer, __ATOMIC_ACQUIRE);
+    const uint64_t tip = mask == 0 ? tb710fu_pen_search_tip() : 0;
+    if (hall != __atomic_load_n(&gPenHallSample, __ATOMIC_ACQUIRE)) return 0;
+    return Tb710fuPenDock::compareSearch(mask, peer, tip, address);
 }
 
 extern "C" uint32_t tb710fu_pen_dock_state(void)
@@ -848,6 +879,8 @@ extern "C" void tb710fu_pen_dock_off(void)
     if (!lock) return;
     IOLockLock(lock);
     gDock.tick(gDockIo, 0, false, !__atomic_load_n(&gDockSleeping, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&gPenSearchPeer, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenHallSample, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gPenDockState, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
 }
@@ -891,8 +924,54 @@ extern "C" void tb710fu_backlight_init(void)
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
 extern "C" void tb710fu_gop_dark(bool dark) __attribute__((weak_import));
+extern "C" void tb710fu_sensors_panel_changed(void) __attribute__((weak_import));
 
-extern "C" bool tb710fu_backlight_power(bool on)
+// Both workers re-read the current state, even if another edge arrived
+// between unlocking the backlight and sending this notification.
+static void notifyPanelChange()
+{
+    tb710fu_touch_panel_changed();
+    if (tb710fu_sensors_panel_changed) tb710fu_sensors_panel_changed();
+}
+
+// Under the backlight lock. Count successful hardware transitions only.
+// Mach uptime excludes platform sleep. No timer, display query or I2C read.
+static uint64_t gBlDarkStart, gBlDarkTotal;
+static uint32_t gBlFailures;
+
+static void accountPanelEdge(bool on)
+{
+    const uint64_t now = mach_absolute_time();
+    if (!on) gBlDarkStart = now;
+    else if (now >= gBlDarkStart) gBlDarkTotal += now - gBlDarkStart;
+    else ++gBlFailures;
+    __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
+}
+
+extern "C" int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs,
+                                           uint64_t *darkMs, uint32_t *failures)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock || !IOLockTryLock(lock)) return -1;
+    const uint64_t now = mach_absolute_time();
+    const bool dark = tb710fu_backlight_is_off();
+    const bool valid = gBlEnabled && !gBlLastResult && (!dark || now >= gBlDarkStart);
+    const uint64_t total = gBlDarkTotal + (dark && valid ? now - gBlDarkStart : 0);
+    *edges = __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
+    *failures = gBlFailures;
+    IOLockUnlock(lock);
+    if (!valid || total > now) return -1;
+    uint64_t a = 0, d = 0;
+    absolutetime_to_nanoseconds(now, &a);
+    absolutetime_to_nanoseconds(total, &d);
+    *awakeMs = a / 1000000ull;
+    *darkMs = d / 1000000ull;
+    return dark ? 1 : 0;
+}
+
+// For a sleep transition, capture or check the physical edge under the
+// same lock as the I2C operation. Ordinary requests remain idempotent.
+static bool changeBacklightPower(bool on, uint32_t *ticket)
 {
     IOLock *lock = ensure_bl_lock();
     if (!lock) return false;
@@ -911,22 +990,25 @@ extern "C" bool tb710fu_backlight_power(bool on)
         return false;
     }
     const bool currentlyOff = (__atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u);
-    if (on && !currentlyOff) {
+    if (currentlyOff != on) {
         IOLockUnlock(lock);
-        return true;
+        return !ticket;
     }
-    if (!on && currentlyOff) {
+    if (ticket && on && *ticket != __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(lock);
-        return true;
+        return false;
     }
     /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
      * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
      * waking then shows the frame immediately without a lit-black flash. */
     if (on && tb710fu_gop_dark) tb710fu_gop_dark(false); // picture first, light second
+    // A delayed successful relight must not end the next sleep request.
+    const uint64_t penToken = on ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         if (!on && tb710fu_gop_dark) tb710fu_gop_dark(true);
-        __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
+        accountPanelEdge(on);
+        if (ticket && !on) *ticket = __atomic_load_n(&gBlPowerGen, __ATOMIC_RELAXED);
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
         if (on) {
@@ -940,13 +1022,16 @@ extern "C" bool tb710fu_backlight_power(bool on)
         BL_LOG("power %s ok (sleeps=%u wakes=%u level=%u/%u)\n",
                on ? "ON" : "OFF", gBlSleeps, gBlWakes, gEngines[0].curLevel, gEngines[1].curLevel);
     } else {
+        ++gBlFailures;
         BL_LOG("power %s FAILED rc=%d (err=%x/%x)\n",
                on ? "ON" : "OFF", gBlLastResult, gEngines[0].failure, gEngines[1].failure);
     }
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
+    if (ok) notifyPanelChange();
     // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
     if (ok && on) tb710fu_interaction_started(mach_absolute_time());
+    if (ok && penToken) tb710fu_pen_sleep_relit(penToken);
     return ok;
 }
 
@@ -958,6 +1043,21 @@ extern "C" bool tb710fu_backlight_is_off(void)
 extern "C" uint32_t tb710fu_backlight_power_gen(void)
 {
     return __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool tb710fu_backlight_power(bool on)
+{
+    return changeBacklightPower(on, nullptr);
+}
+
+extern "C" bool tb710fu_backlight_park(uint32_t *offGeneration)
+{
+    return offGeneration && changeBacklightPower(false, offGeneration);
+}
+
+extern "C" bool tb710fu_backlight_unpark(uint32_t offGeneration)
+{
+    return changeBacklightPower(true, &offGeneration);
 }
 
 extern "C" int tb710fu_backlight_set_level(uint32_t level)
@@ -973,13 +1073,12 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const bool waking = level && currentlyOff;
     const bool sleeping = !level && !currentlyOff;
     if (waking && tb710fu_gop_dark) tb710fu_gop_dark(false);
+    const uint64_t penToken = waking ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         if (sleeping && tb710fu_gop_dark) tb710fu_gop_dark(true);
         ++gBlSets;
-        if (waking || sleeping) {
-            __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
-        }
+        if (waking || sleeping) accountPanelEdge(waking);
         __atomic_store_n(&gBlPanelOff, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
         if (waking) {
@@ -988,9 +1087,12 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
             __atomic_store_n(&gBlNativeZero, 0u, __ATOMIC_RELEASE);
         }
     }
+    if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
+    if (!rc && (waking || sleeping)) notifyPanelChange();
     if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
+    if (!rc && penToken) tb710fu_pen_sleep_relit(penToken);
     return rc;
 }
 

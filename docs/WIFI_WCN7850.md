@@ -1,5 +1,32 @@
 # WCN7850 Wi-Fi on TB710FU (SM8650Q-AB, macOS 27.3)
 
+## Testing scan expiry and automatic rejoin
+
+Use the matching kernel and daemon. The kernel keeps the current AP available
+for link queries after scan expiry. Those retained rows alone no longer count
+as a fresh scan list. Automatic selection can resume an enabled profile or
+retry a delayed system lookup without waiting for a manual scan. A menu
+scan can overlap the initial lookup. When that happens the daemon waits
+for completion or cancellation, and releases obsolete scan work if the
+kernel has reopened the interface. A rejected menu scan gets one failure
+reply for its own generation.
+
+Run `tools/test-mainline-runtime.py` and `tools/test-supplicant.py` from
+`drivers/Ath12kWifi` with the locked inputs. The radio model checks that 80
+results age down to two held entries, a power cycle over 85 seconds releases
+the holds, and a new scan can publish 97 results. The daemon tests check the
+directed probe, delayed policy reads on startup and wake, and cancellation
+by a user disconnect. They also cover a survey ending normally, aborting,
+being refused, or losing its completion across a power cycle. Run
+`tools/test-cfg80211-control.py` to check passive 5785 MHz, an empty probe
+list and a mixed list against the SSID pointer rule in Linux rdev_scan.
+These counts are test fixtures.
+
+On hardware compare the time from wake to the first completed scan, link
+authorization and IP connectivity separately. Record unique SSID and BSS
+counts separately. Check that the selected hidden network rejoins and that
+turning Wi-Fi off during a retry leaves it off.
+
 ## PL230 integration
 
 The PL227 Wi-Fi and Bluetooth changes through 09adb4c are integrated

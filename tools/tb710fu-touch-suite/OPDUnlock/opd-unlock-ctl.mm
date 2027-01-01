@@ -44,7 +44,8 @@ void usage() {
         "  opd-unlock-ctl verify-pattern <pattern>\n"
         "  opd-unlock-ctl set-prefs [--default-mode pin|pattern] [--handedness center|left|right] [--hide-pattern 0|1]\n"
         "  opd-unlock-ctl reset-lockout\n"
-        "  opd-unlock-ctl enable-authdb\n"
+        "  opd-unlock-ctl backup-authdb\n"
+        "  opd-unlock-ctl enable-authdb [--keep-autologin]\n"
         "  opd-unlock-ctl disable-authdb [--enable-autologin]\n"
         "  opd-unlock-ctl autologin <on|off> [user]\n"
         "  opd-unlock-ctl switch\n");
@@ -159,7 +160,7 @@ int main(int argc, char **argv) {
                hasBootAutoLoginMarker() ? "true" : "false",
                vaultOk ? "true" : "false",
                (vaultExists && !vaultOk) ? "true" : "false",
-               vaultOk ? env.username.c_str() : "macos",
+               vaultOk ? env.username.c_str() : resolveFallbackUsername().c_str(),
                (vaultOk && env.pinSlot.enabled) ? "true" : "false",
                (vaultOk && env.pinSlot.enabled) ? env.pinSlot.pinLength : 4u,
                (vaultOk && env.patternSlot.enabled) ? "true" : "false",
@@ -350,22 +351,41 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (cmd == "backup-authdb") {
+        if (!requireRoot("backup-authdb")) return 1;
+        std::string err;
+        if (!ensureAuthDbBackup(err)) {
+            fprintf(stderr, "FAIL: backup-authdb: %s\n", err.c_str());
+            return 1;
+        }
+        printf("PASS: AuthorizationDB stock backups verified in %s\n", kBackupDir);
+        return 0;
+    }
+
     if (cmd == "enable-authdb") {
         if (!requireRoot("enable-authdb")) return 1;
         bool keepAuto = false;
         for (int i = 2; i < argc; ++i) {
             if (strcmp(argv[i], "--keep-autologin") == 0) keepAuto = true;
         }
+        std::string prevAutoUser;
+        if (keepAuto) {
+            if (!getAutoLoginUser(prevAutoUser)) {
+                VaultEnvelope env;
+                if (loadVault(env) && !env.username.empty()) prevAutoUser = env.username;
+                else prevAutoUser = resolveFallbackUsername();
+            }
+        }
         std::string err;
         if (!enableAuthDb(err)) {
             fprintf(stderr, "FAIL: enable-authdb: %s\n", err.c_str());
             return 1;
         }
-        if (keepAuto) {
-            (void)setAutoLogin(true, "macos");
+        if (keepAuto && !prevAutoUser.empty()) {
+            (void)setAutoLogin(true, prevAutoUser);
         }
         printf("PASS: system.login.console updated to OPDUnlockPlugin:pin (autoLogin %s)\n",
-               keepAuto ? "kept ON" : "disabled");
+               (keepAuto && !prevAutoUser.empty()) ? "kept ON" : "disabled");
         return 0;
     }
 
@@ -388,7 +408,17 @@ int main(int argc, char **argv) {
         if (!requireRoot("autologin")) return 1;
         if (argc < 3) { usage(); return 2; }
         bool on = (strcmp(argv[2], "on") == 0);
-        std::string user = (argc >= 4) ? argv[3] : "macos";
+        std::string user;
+        if (argc >= 4) {
+            user = argv[3];
+        } else if (on) {
+            VaultEnvelope env;
+            user = (loadVault(env) && !env.username.empty()) ? env.username : resolveFallbackUsername();
+            if (user.empty()) {
+                fprintf(stderr, "FAIL: specify username for 'autologin on <user>'\n");
+                return 2;
+            }
+        }
         if (!setAutoLogin(on, user)) {
             fprintf(stderr, "FAIL: autologin toggle failed\n");
             return 1;

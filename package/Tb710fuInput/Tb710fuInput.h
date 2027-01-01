@@ -7,6 +7,7 @@
 #define TB710FU_INPUT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,8 +34,13 @@ uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 /* Dual SY7758 backlight power & brightness control (i2c6 master + i2c2 slave). */
 void tb710fu_backlight_init(void);
 bool tb710fu_backlight_power(bool on);
+/* Sleep may undo only its own successful on -> off transition. */
+bool tb710fu_backlight_park(uint32_t *offGeneration);
+bool tb710fu_backlight_unpark(uint32_t offGeneration);
 bool tb710fu_backlight_is_off(void);
 uint32_t tb710fu_backlight_power_gen(void);
+/* Returns 1 for dark, 0 for lit, -1 for a busy or unavailable controller. */
+int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs, uint64_t *darkMs, uint32_t *failures);
 bool tb710fu_backlight_native_is_zero(void);
 int tb710fu_backlight_set_level(uint32_t level);
 void tb710fu_backlight_report(void);
@@ -66,18 +72,55 @@ int tb710fu_torch_set_ma(int ma);
 /* Double-tap-to-wake enable (0/1). */
 int tb710fu_double_tap_wake_get(void);
 void tb710fu_double_tap_wake_set(int enabled);
+void tb710fu_touch_panel_changed(void);
 
 /* Keep-awake / no-sleep mode (0/1): screen off only, skip deep standby sleep. */
 int tb710fu_no_sleep_get(void);
 void tb710fu_no_sleep_set(int enabled);
 
+/* Keep USB CDC (COM5) alive across system sleep (0=suspend DWC3, 1=keep). */
+int tb710fu_cdc_keep_in_sleep_get(void);
+void tb710fu_cdc_keep_in_sleep_set(int enabled);
+size_t tb710fu_sleep_drain_status(char *dst, size_t capacity);
+
 /* NT36532 active stylus and CPS8601 magnetic charging dock. */
 int tb710fu_pen_get(void);
+int tb710fu_pen_sleep_get(void);
+uint64_t tb710fu_pen_sleep_token(void);
+void tb710fu_pen_sleep_relit(uint64_t token);
+void tb710fu_pen_sleep_set(int enabled);
+size_t tb710fu_pen_sleep_status(char *dst, size_t capacity);
+size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity);
 uint32_t tb710fu_pen_activity(void);
 uint32_t tb710fu_pen_dock_state(void);
+// Internal HCI matching only. +/-1 is the dock, +/-2 is an off-dock
+// tip page from this search. No identifier is returned to userspace.
+int tb710fu_pen_dock_compare(const uint8_t *address, uint64_t now_ms);
+uint64_t tb710fu_pen_search_tip(void);
+/* One cached snapshot. No hardware reads, device identifiers or coordinates. */
+struct tb710fu_pen_dock_snapshot {
+    int hall, hall_age_ms;
+    unsigned activity;
+    const char *phase, *reason, *charging;
+    int percent, age_ms;
+    unsigned peer_state; /* 0 absent, 1 attached, 2 recently removed */
+};
+struct tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms);
+size_t tb710fu_torch_status(char *dst, size_t capacity);
+size_t tb710fu_standby_status(char *dst, size_t capacity);
+size_t tb710fu_pen_status(char *dst, size_t capacity);
+size_t tb710fu_touch_status(char *dst, size_t capacity);
 void tb710fu_pen_set(int enabled);
 int tb710fu_pen_pairing_get(void);
 void tb710fu_pen_pairing_set(int searching);
+int tb710fu_pen_quiet_get(void);
+void tb710fu_pen_quiet_set(int quiet);
+int tb710fu_pen_ink_get(void);
+void tb710fu_pen_ink_set(int ink);
+int tb710fu_pen_profile_get(void);
+void tb710fu_pen_profile_set(int manual);
+int tb710fu_pen_pro_get(void);
+void tb710fu_pen_pro_set(int connected);
 void tb710fu_pen_dock_init(void);
 void tb710fu_pen_dock_poll(uint64_t now_ms);
 void tb710fu_pen_dock_suspend(int sleeping);

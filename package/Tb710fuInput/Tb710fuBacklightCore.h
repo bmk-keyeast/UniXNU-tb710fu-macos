@@ -64,7 +64,7 @@
  * been on this panel, so they only place CoreBrightness's slider, exactly as
  * the sheng board's 2/140/500 do. Override them from the boot log's numbers
  * once the panel is measured; nothing else depends on them. */
-#define TB710FU_BACKLIGHT_MIN_NITS 2u
+#define TB710FU_BACKLIGHT_MIN_NITS 3u
 #define TB710FU_BACKLIGHT_MID_NITS 140u
 #define TB710FU_BACKLIGHT_MAX_NITS 500u
 

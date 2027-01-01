@@ -14,7 +14,7 @@ enum qcom_iris_buffer {
     QcomIrisBufDpb, QcomIrisBufPersist, QcomIrisBufScratch1, QcomIrisBufScratch2, QcomIrisBufVpss, QcomIrisBufPartial,
     QcomIrisBufTypeMax,
 };
-enum qcom_iris_codec {QcomIrisCodecH264 = 0, QcomIrisCodecHevc, QcomIrisCodecVp9};
+enum qcom_iris_codec {QcomIrisCodecH264 = 0, QcomIrisCodecHevc, QcomIrisCodecVp9, QcomIrisCodecAv1};
 /* What the calculator reads of a session. Decoder: src is the coded size (the bitstream resolution), dst the NV12 output format
  * (width aligned to 128, height to 32). Encoder: src the NV12 input format (the same alignment), dst the coded size. */
 struct qcom_iris_buffer_query {

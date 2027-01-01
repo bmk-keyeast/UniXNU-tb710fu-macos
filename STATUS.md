@@ -1,13 +1,13 @@
 # TB710FU Clean-Room Status
 
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
-> `main` and `dev` are synced at the hardware-verified `pl367` baseline (`057C0AC8-609E-3C78-B132-BD98BF2B2FE4`).
+> `main` and `dev` are synced at the hardware-verified `d661a7b` baseline (`F6C3D9FA-8F8A-327F-8A48-F005B344B0E7`).
 
 ## Hardware-Verified Subsystems (`pl298` Baseline, 2026-12-22)
 
 - **Adreno 750 NativeMetal & 60/120/144 Hz Display (`pl298`, PR #26 + #32 + `0044` lock-free)**:
   - Zero-copy 4-pipe DPU direct scanout (`VIG0..3`, `copy=0`) with flash-free 60/120/144 Hz HFP-DFPS, early pre-vblank fence recheck (`fwait`), and HS DCS switching.
-  - NativeMetal V2 (`UniXNU/NativeMetal@24d1597`, patches `0001`–`0053`): A750 GMEM DS-clear fusion, flat TLS per-draw SDS dedup, small-buffer view pool, IOSurface prefault, lock-free non-purgeable `contents`, `BlitCopyBuffer` byte-range hazard tracking, 32 B+ `CP_MEMCPY` coalescing, bounded FC LRU (`0049`), UBO specialization (`0050`), RO/host-mapped blits (`0051`–`0052`), and BC7 copy bounds (`0053`, 7/7 hardware verified).
+  - NativeMetal V2 (`UniXNU/NativeMetal@7b8620c`, 45 patches through `0061`): A750 GMEM DS-clear fusion, flat TLS per-draw SDS dedup, small-buffer view pool, IOSurface prefault, lock-free non-purgeable `contents`, `BlitCopyBuffer` byte-range hazard tracking, 32 B+ `CP_MEMCPY` coalescing, bounded FC LRU (`0049`), UBO specialization (`0050`), RO/host-mapped blits (`0051`–`0052`), and BC7 copy bounds (`0053`, 7/7 hardware verified).
   - PlayCover MCPE 16-chunk (`3200×2000`): static **72 → 114.3 FPS**, active 15s movement **80.1 FPS**, 0 GPU faults; Java 26.4.1 (`3200×2000`) **56.9 FPS**.
 - **Power Modes, Dynamic MPIDR CPUFreq & Boot Reliability (PR #20 + #22 + #24 + #30 + #34)**:
   - Dynamic `/cpus/*/reg` MPIDR-to-EPSS domain mapping + power-mode-aware CPU/GPU thermal envelopes (`Saver`/`Balanced`/`Performance`, 93.5°C emergency floor) synced with `pmset powermode`.
@@ -20,9 +20,14 @@
 - **Wi-Fi 7 & Bluetooth (WCN7850, PR #14 + #16 + #38)**: `wifi=5` native `IO80211Controller` + `unixnu-wpa_supplicant` (CN 5 GHz + ch157, SAE/OWE/802.11r, cold-boot `airportd` auto-join `sta=6`, 0% loss); `bt=4` 3 Mbaud UART + QCA IBS + VSC shim.
 - **Platform Standby & Core Platform**: Internal UFS APFS root + persistent Data + `/` capacity forwarding (`0024`), NT36532 SPI touch, dual SY7758 backlight, ADSP GLINK battery/`AppleSMC`, `platform-sleep=1` single-press Power/Hall wake, App Store/FairPlay, PlayCover.
 
-## In-Tree `dev` Additions (`pl319`–`pl367`, Updated 2026-12-27)
+## In-Tree `dev` Additions (`pl319`–`pl367` + PR Batch, Updated 2026-12-27)
 
-> Stage note: `pl326`–`pl367` hardware-verified on macOS 27.3 (latest `pl367`: `057C0AC8-609E-3C78-B132-BD98BF2B2FE4`); `pl355` live physical sleep/wake `DCS 0x28/0x29` press-cycle and earlier `pl319`–`pl325l` items remain pending final sign-off.
+> Stage note: `pl326`–`pl367` + PR batch (`d661a7b`, `F6C3D9FA-8F8A-327F-8A48-F005B344B0E7`) hardware-verified on macOS 27.3 (`22/22` host tests pass); `pl355` live physical sleep/wake `DCS 0x28/0x29` press-cycle and earlier `pl319`–`pl325l` items remain pending final sign-off.
+
+- **Cloud PR Integration (`#45, #56, #58–#62` merged; `#44, #50–#53, #57, #63, #65` cherry-picked/fixed, Hardware-Verified)**:
+  - Platform/Boot/Storage: macOS 27.3 `locationd` AB-BA deadlock fix (`#59`), watchdog `launchd` override preservation (`#51`), UFS 16K/4K PRDT page-granule + pipelined read drain (`#52`), target CPU affinity & persistent Data flag (`#56`), and 12 GiB memory-map docs (`#45`).
+  - Input/Wi-Fi/Power/Media: Cover/pen/keyboard session & Pogo gestures (`#61`), Wi-Fi scan cache / auto-join / BSD link state (`#62`, `lipo` fix `#44`), `AppleRawExternalConnected` (`#50`) + USB 2.0 SDP session limit & `AppleSmartBatteryPack`/`Bank` hierarchy (`#57`, fixed), motion sensor subscriptions (`#58`), Camera RAW10 & Iris NV12/P010 perf (`#53`), HAL speaker volume/mute persistence (`#65`), and Spotlight/touch-panel helpers (`#60`, `#63`).
+  - Hardware `~/bench_suite` (`d661a7b`): **`CPU_1T = 193.02` / `CPU_6T = 1002.08 Miter/s`**, **`MEM_COPY = 43.25 GB/s`**, **`4K QD1 = 18,061 IOPS`**; `AppleSmartBatteryPack`/`Bank` active (`8860 mAh`, `98` cycles), `locationd` & `en0` auto-join verified.
 
 - **Cortex-X4 3.30 GHz Unlock, Focal Isolation, Fastpath & GPU/Touch Tuning (`pl360`–`pl367`, Hardware-Verified)**:
   - Disabled `DEVELOPMENT` UBSan (`0047`), compiled out per-syscall `recount_leave/enter_user` (`config_skip_precise_user_kernel_time`, `kern.precise_user_kernel_time=0`), and defaulted Apple `KF_*` `static_if` perf overrides (`0051`, preserving `COM5` CDC).
@@ -59,4 +64,4 @@
 
 ## Branch Baseline
 
-- **`main` & `dev`**: Synced at hardware-verified `pl367` (`pl319`–`pl367`, UEFI extraction `unixnu-tb710uefi`, and L1/L1.5 clean-room governance).
+- **`main` & `dev`**: Synced at hardware-verified `d661a7b` (`pl319`–`pl367` + 15 cloud PRs, UEFI extraction `unixnu-tb710uefi`, and L1/L1.5 clean-room governance).

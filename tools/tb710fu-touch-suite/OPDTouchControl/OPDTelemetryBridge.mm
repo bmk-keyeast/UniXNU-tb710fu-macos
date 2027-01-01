@@ -2,6 +2,7 @@
 // ObjC++ telemetry bridge implementation for OPDTouchControl.
 
 #import "OPDTelemetryBridge.h"
+#include "../TB710FUDisplay.h"
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
@@ -9,6 +10,7 @@
 
 #include "Opd2515TelemetryProto.h"
 
+#include <errno.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/processor_info.h>
@@ -19,36 +21,92 @@
 #include <dlfcn.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include "TB710FUMotion.h"
+#include "TBPenPressure.h"
+#import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hid/IOHIDKeys.h>
+
+@implementation TBPenPressureTest {
+    IOHIDManagerRef _manager;
+    IOHIDDeviceRef _pen;
+    __weak NSWindow *_window;
+    TBPenPressure _sample;
+    double _deadline;
+}
+
+- (BOOL)running {
+    return _manager && _window && NSApp.active && _window.isKeyWindow &&
+        NSProcessInfo.processInfo.systemUptime < _deadline;
+}
+- (int32_t)peak { return _sample.peak; }
+- (int32_t)maximum { return _sample.maximum; }
+- (int32_t)contacts { return _sample.contacts; }
+
+- (void)receive:(IOHIDValueRef)value {
+    if (!self.running) return;
+    IOHIDElementRef e = IOHIDValueGetElement(value);
+    if (!e || IOHIDElementGetDevice(e) != _pen || IOHIDElementGetUsagePage(e) != 13 ||
+        IOHIDElementGetUsage(e) != 0x30 || IOHIDElementGetReportID(e) != 4) return;
+    _sample.accept(13, 0x30, IOHIDElementGetLogicalMin(e), IOHIDElementGetLogicalMax(e),
+                   IOHIDValueGetIntegerValue(value));
+}
+
+static void receivePressure(void *ctx, IOReturn result, void *, IOHIDValueRef value) {
+    if (result == kIOReturnSuccess && value) [(__bridge TBPenPressureTest *)ctx receive:value];
+}
+
+- (BOOL)start {
+    [self stop];
+    if (!NSApp.active || !NSApp.keyWindow) return NO;
+    _sample = {};
+    _window = NSApp.keyWindow;
+    _manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!_manager) return NO;
+    NSDictionary *match = @{@kIOHIDVendorIDKey:@0x17ef, @kIOHIDProductIDKey:@7,
+                             @kIOHIDDeviceUsagePageKey:@13, @kIOHIDDeviceUsageKey:@2,
+                             @kIOHIDTransportKey:@"SPI", @kIOHIDProductKey:@"TB710FU Stylus"};
+    IOHIDManagerSetDeviceMatching(_manager, (__bridge CFDictionaryRef)match);
+    NSDictionary *element = @{@kIOHIDElementUsagePageKey:@13, @kIOHIDElementUsageKey:@0x30};
+    IOHIDManagerSetInputValueMatching(_manager, (__bridge CFDictionaryRef)element);
+    IOHIDManagerRegisterInputValueCallback(_manager, receivePressure, (__bridge void *)self);
+    IOHIDManagerScheduleWithRunLoop(_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    if (IOHIDManagerOpen(_manager, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        [self stop];
+        return NO;
+    }
+    NSSet *devices = CFBridgingRelease(IOHIDManagerCopyDevices(_manager));
+    if (devices.count != 1) { [self stop]; return NO; }
+    _pen = (IOHIDDeviceRef)CFRetain((__bridge CFTypeRef)devices.anyObject);
+    _deadline = NSProcessInfo.processInfo.systemUptime + 30;
+    return YES;
+}
+
+- (void)stop {
+    if (!_manager) return;
+    _deadline = 0;
+    IOHIDManagerUnscheduleFromRunLoop(_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    IOHIDManagerRegisterInputValueCallback(_manager, nullptr, nullptr);
+    IOHIDManagerClose(_manager, kIOHIDOptionsTypeNone);
+    CFRelease(_manager);
+    _manager = nullptr;
+    if (_pen) CFRelease(_pen);
+    _pen = nullptr;
+    _window = nil;
+}
+- (void)dealloc { [self stop]; }
+@end
 
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
 @implementation OPDCoreTelemetrySample @end
 @implementation OPDTelemetryHistoryPoint @end
 
-static void readTbPower(OPDCoreTelemetrySample *s, NSDictionary *d) {
-    s.batValid = d[@"CurrentCapacity"] != nil;
-    s.socPct = [d[@"CurrentCapacity"] unsignedIntValue];
-    s.batTempC = [d[@"Temperature"] doubleValue] / 100.0;
-    if (s.batTempC > 0.1) s.tsensMaxC = s.batTempC;
-    s.usbOnline = [d[@"ExternalConnected"] boolValue];
-    s.vbatMv = [d[@"Voltage"] intValue];
-    // IOKit may export a discharging InstantAmperage as an unsigned 32-bit number.
-    NSNumber *current = d[@"InstantAmperage"];
-    s.ibatMa = (int32_t)current.unsignedIntValue;
-    NSNumber *batteryValid = d[@"Tb710fuBatteryPowerValid"];
-    s.batteryPowerValid = current && s.vbatMv > 0 && (!batteryValid || batteryValid.boolValue);
-    if (s.batteryPowerValid) {
-        s.powerMw = (int32_t)((int64_t)s.vbatMv * s.ibatMa / 1000);
-        s.dischg = s.ibatMa < 0;
-        s.batteryCharging = s.usbOnline && s.ibatMa > 0 && [d[@"IsCharging"] boolValue];
-    }
-    s.vbusMv = [d[@"Tb710fuUsbInputVoltageMv"] intValue];
-    NSNumber *input = d[@"Tb710fuUsbInputCurrentMa"];
-    s.ibusMa = input.intValue;
-    NSNumber *inputValid = d[@"Tb710fuUsbInputPowerValid"];
-    // Older builds also use zero for a missing USB-current reading.
-    s.usbInputPowerValid = s.usbOnline && input && s.vbusMv > 0 && s.ibusMa >= 0 &&
-        (inputValid ? inputValid.boolValue : s.ibusMa > 0);
+#include "TB710FUTelemetry.h"
+
+static NSString *readTbStatus(const char *name) {
+    char response[1537] = {}; // full pen counters plus CPS8601 snapshot
+    size_t n = sizeof(response) - 1;
+    if (sysctlbyname(name, response, &n, NULL, 0) != 0 || !n || n >= sizeof(response)) return @"";
+    return [NSString stringWithUTF8String:response] ?: @"";
 }
 
 static constexpr NSUInteger kMaxHistoryPoints = 900; // 15 min @ 1 Hz (~86 KiB)
@@ -68,13 +126,28 @@ static const char *const kTsensNames[49] = {
     NSTimer *_timer;
     NSTimeInterval _requestedInterval;
     BOOL _requestedIncludeSubsys;
-    BOOL _pausedForSleep;
+    BOOL _displayAsleep;
+    BOOL _sessionInactive;
     IOPMAssertionID _awake;
+
+    // The main queue owns the timer, requests and published snapshots. Only
+    // one read can run. Repeated explicit refreshes replace the queued one.
+    dispatch_queue_t _sampleQueue;
+    uint64_t _sampleGeneration;
+    BOOL _sampling;
+    BOOL _refreshPending;
+    BOOL _refreshIncludeSubsystems;
+    BOOL _releaseCpuAfterSample;
+    BOOL _exporting;
+    OPDTelemetryReportHandler _pendingExport;
 
     NSMutableArray<OPDTelemetryHistoryPoint *> *_history;
     OPDCoreTelemetrySample *_latestSample;
     NSArray<OPDSubsysEntry *> *_latestSubsystems;
 
+    // Worker-only state while _sampling. Stop and sleep defer Mach cleanup
+    // until the current read returns, never waiting on the worker.
+    host_t _cpuHost;
     processor_info_array_t _prevCpuInfo;
     mach_msg_type_number_t _prevCpuInfoCnt;
     natural_t _prevCpuCount;
@@ -89,6 +162,12 @@ static const char *const kTsensNames[49] = {
     NSInteger _cachedTotalIps;
     NSArray<NSString *> *_cachedNewIpsNames;
 }
+- (OPDCoreTelemetrySample *)collectSample:(BOOL)includeSubsystems
+                               subsystems:(NSArray<OPDSubsysEntry *> *__autoreleasing *)entries
+                                 forceIps:(BOOL)forceIps;
+- (void)publishSample:(OPDCoreTelemetrySample *)sample subsystems:(NSArray<OPDSubsysEntry *> *)entries;
+- (NSString *)writeReportForSample:(OPDCoreTelemetrySample *)sample
+                        subsystems:(NSArray<OPDSubsysEntry *> *)entries error:(NSError **)error;
 @end
 
 @implementation OPDTelemetryBridge
@@ -96,9 +175,18 @@ static const char *const kTsensNames[49] = {
 @synthesize latestSample = _latestSample;
 @synthesize latestSubsystems = _latestSubsystems;
 
+// mach_host_self returns a new send reference even when the name is
+// unchanged. Own at most one while sampling and none while stopped.
+- (void)releaseCpuHost {
+    if (MACH_PORT_VALID(_cpuHost)) mach_port_deallocate(mach_task_self(), _cpuHost);
+    _cpuHost = MACH_PORT_NULL;
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _sampleQueue = dispatch_queue_create("org.unixnu.opdtouch.telemetry",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         _history = [NSMutableArray arrayWithCapacity:kMaxHistoryPoints];
         _latestSubsystems = @[];
         _cachedNewIpsNames = @[];
@@ -113,6 +201,7 @@ static const char *const kTsensNames[49] = {
 }
 
 - (void)dealloc {
+    [self releaseCpuHost];
     if (_awake) IOPMAssertionRelease(_awake);
     [_timer invalidate];
     _timer = nil;
@@ -127,19 +216,41 @@ static const char *const kTsensNames[49] = {
     return _timer != nil && _timer.isValid;
 }
 
-- (void)onSleepOrResign:(NSNotification *)note {
-    (void)note;
-    if (_requestedInterval > 0) {
-        _pausedForSleep = YES;
-        [_timer invalidate];
-        _timer = nil;
+- (void)invalidateSampling {
+    [_timer invalidate];
+    _timer = nil;
+    ++_sampleGeneration;
+    _refreshPending = NO;
+    if (_sampling) _releaseCpuAfterSample = YES;
+    else [self releaseCpuHost];
+    if (_pendingExport) {
+        OPDTelemetryReportHandler completion = _pendingExport;
+        _pendingExport = nil;
+        _exporting = NO;
+        completion(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
     }
 }
 
+- (void)onSleepOrResign:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self onSleepOrResign:note]; });
+        return;
+    }
+    if ([note.name isEqual:NSWorkspaceSessionDidResignActiveNotification]) _sessionInactive = YES;
+    else _displayAsleep = YES;
+    [self invalidateSampling];
+}
+
 - (void)onWakeOrActive:(NSNotification *)note {
-    (void)note;
-    if (_pausedForSleep && _requestedInterval > 0) {
-        _pausedForSleep = NO;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self onWakeOrActive:note]; });
+        return;
+    }
+    const BOOL paused = _displayAsleep || _sessionInactive;
+    if ([note.name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) _sessionInactive = NO;
+    else _displayAsleep = NO;
+    if (paused && !_displayAsleep && !_sessionInactive && _requestedInterval > 0) {
+        [self sampleNowIncludeSubsystems:_requestedIncludeSubsys];
         [self armTimer];
     }
 }
@@ -147,12 +258,13 @@ static const char *const kTsensNames[49] = {
 - (void)armTimer {
     [_timer invalidate];
     _timer = nil;
-    if (_requestedInterval <= 0 || _pausedForSleep) return;
+    if (_requestedInterval <= 0 || _displayAsleep || _sessionInactive) return;
     __weak __typeof__(self) weakSelf = self;
     _timer = [NSTimer scheduledTimerWithTimeInterval:_requestedInterval repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
         __strong __typeof__(self) s = weakSelf;
-        if (s) [s sampleNowIncludeSubsystems:s->_requestedIncludeSubsys];
+        // A delayed device or filesystem must not build a queue of timer ticks.
+        if (s && !s->_sampling) [s sampleNowIncludeSubsystems:s->_requestedIncludeSubsys];
     }];
     _timer.tolerance = MIN(_requestedInterval * 0.2, 0.5);
 }
@@ -165,43 +277,98 @@ static const char *const kTsensNames[49] = {
     [self armTimer];
 }
 
+- (void)pauseScheduledPolling {
+    // Hiding the window should not cancel an explicit report queued behind a
+    // slow sample. Session changes and shutdown still invalidate the request.
+    _requestedInterval = 0;
+    if (_pendingExport) {
+        [_timer invalidate];
+        _timer = nil;
+        return;
+    }
+    [self invalidateSampling];
+}
+
 - (void)stopPolling {
     _requestedInterval = 0;
-    _pausedForSleep = NO;
-    [_timer invalidate];
-    _timer = nil;
+    [self invalidateSampling];
+}
+
+- (void)exportSanitizedReportWithCompletion:(OPDTelemetryReportHandler)completion {
+    if (_displayAsleep || _sessionInactive || _exporting) {
+        completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:EBUSY userInfo:nil]);
+        return;
+    }
+    _exporting = YES;
+    _pendingExport = [completion copy];
+    [self sampleNowIncludeSubsystems:YES];
+}
+
+- (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems {
+    if (_displayAsleep || _sessionInactive) return;
+    const uint64_t generation = ++_sampleGeneration;
+    if (_sampling) {
+        _refreshPending = YES;
+        _refreshIncludeSubsystems = includeSubsystems;
+        return;
+    }
+    _sampling = YES;
+    OPDTelemetryReportHandler report = _pendingExport;
+    _pendingExport = nil;
+    dispatch_async(_sampleQueue, ^{
+        @autoreleasepool {
+            NSArray<OPDSubsysEntry *> *entries = nil;
+            const BOOL exporting = report != nil;
+            OPDCoreTelemetrySample *sample = [self collectSample:(includeSubsystems || exporting)
+                                                      subsystems:&entries forceIps:exporting];
+            NSError *error = nil;
+            NSString *base = report ? [self writeReportForSample:sample subsystems:(entries ?: @[]) error:&error] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_sampling = NO;
+                if (self->_releaseCpuAfterSample || self->_requestedInterval <= 0) {
+                    self->_releaseCpuAfterSample = NO;
+                    [self releaseCpuHost];
+                }
+                if (self->_refreshPending) {
+                    self->_refreshPending = NO;
+                    [self sampleNowIncludeSubsystems:self->_refreshIncludeSubsystems];
+                } else if (self->_sampleGeneration == generation) {
+                    [self publishSample:sample subsystems:entries];
+                }
+                if (report) {
+                    self->_exporting = NO;
+                    report(base, error);
+                }
+            });
+        }
+    });
 }
 
 - (NSArray<NSNumber *> *)sampleCpuUsageWithTotal:(double *)outTotal {
     natural_t numCpus = 0;
     processor_info_array_t cpuInfo = NULL;
     mach_msg_type_number_t numCpuInfo = 0;
-    kern_return_t kr = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCpus, &cpuInfo, &numCpuInfo);
-    if (kr != KERN_SUCCESS || !cpuInfo) {
+    if (!MACH_PORT_VALID(_cpuHost)) _cpuHost = mach_host_self();
+    kern_return_t kr = MACH_PORT_VALID(_cpuHost)
+        ? host_processor_info(_cpuHost, PROCESSOR_CPU_LOAD_INFO, &numCpus, &cpuInfo, &numCpuInfo)
+        : KERN_INVALID_NAME;
+    if (kr != KERN_SUCCESS || !cpuInfo || !numCpus || numCpus > numCpuInfo / CPU_STATE_MAX) {
+        if (kr == KERN_SUCCESS && cpuInfo && numCpuInfo)
+            vm_deallocate(mach_task_self(), (vm_address_t)cpuInfo, sizeof(integer_t) * numCpuInfo);
+        [self releaseCpuHost];
         if (outTotal) *outTotal = 0.0;
         return @[];
     }
     NSMutableArray<NSNumber *> *arr = [NSMutableArray arrayWithCapacity:numCpus];
-    double sumInUse = 0.0, sumTotal = 0.0;
+    uint64_t sumInUse = 0, sumTotal = 0;
     for (natural_t i = 0; i < numCpus; ++i) {
-        integer_t user = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_USER];
-        integer_t sys  = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_SYSTEM];
-        integer_t nice = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_NICE];
-        integer_t idle = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_IDLE];
-        double inUse = (double)(user + sys + nice);
-        double total = inUse + (double)idle;
-        if (_prevCpuInfo && i < _prevCpuCount) {
-            integer_t pu = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_USER];
-            integer_t ps = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_SYSTEM];
-            integer_t pn = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_NICE];
-            integer_t pi = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_IDLE];
-            inUse = (double)((user - pu) + (sys - ps) + (nice - pn));
-            total = inUse + (double)(idle - pi);
-        }
-        double frac = (total > 0.0 && inUse >= 0.0) ? MIN(MAX(inUse / total, 0.0), 1.0) : 0.0;
+        const auto offset = CPU_STATE_MAX * i;
+        const auto ticks = tbCpuTicks(cpuInfo + offset,
+            _prevCpuInfo && i < _prevCpuCount ? _prevCpuInfo + offset : nullptr);
+        const double frac = ticks.total ? (double)ticks.busy / ticks.total : 0.0;
         [arr addObject:@(frac)];
-        sumInUse += MAX(inUse, 0.0);
-        sumTotal += MAX(total, 0.0);
+        sumInUse += ticks.busy;
+        sumTotal += ticks.total;
     }
     if (_prevCpuInfo) {
         vm_deallocate(mach_task_self(), (vm_address_t)_prevCpuInfo, sizeof(integer_t) * _prevCpuInfoCnt);
@@ -209,7 +376,7 @@ static const char *const kTsensNames[49] = {
     _prevCpuInfo = cpuInfo;
     _prevCpuInfoCnt = numCpuInfo;
     _prevCpuCount = numCpus;
-    if (outTotal) *outTotal = (sumTotal > 0.0) ? MIN(MAX(sumInUse / sumTotal, 0.0), 1.0) : 0.0;
+    if (outTotal) *outTotal = sumTotal ? (double)sumInUse / sumTotal : 0.0;
     return arr;
 }
 
@@ -282,7 +449,9 @@ static const char *const kTsensNames[49] = {
     _cachedNewIpsNames = [names copy];
 }
 
-- (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems {
+- (OPDCoreTelemetrySample *)collectSample:(BOOL)includeSubsystems
+                               subsystems:(NSArray<OPDSubsysEntry *> *__autoreleasing *)entries
+                                 forceIps:(BOOL)forceIps {
     OPDCoreTelemetrySample *s = [[OPDCoreTelemetrySample alloc] init];
     Opd2515CoreTelemetryV1 raw = {};
     size_t sz = sizeof(raw);
@@ -386,12 +555,18 @@ static const char *const kTsensNames[49] = {
                         @(OPD_SMMU_FSR_UNAVAILABLE)];
         if (isTb) {
             s.tbPower = YES;
-            CGDisplayModeRef dm = CGDisplayCopyDisplayMode(CGMainDisplayID());
-            double hz = dm ? CGDisplayModeGetRefreshRate(dm) : 144.0;
+            s.tbUsbType = @"等待供电信息";
+            NSString *penLine = [self readPenStatus];
+            s.tbPenStatus = penLine;
+            s.tbPenText = tbPenSummary(penLine);
+            readTbPerformance(s, readTbStatus("kern.tb710fu_perf_status"));
+            CGDirectDisplayID panel = tb710fuBuiltinDisplayID();
+            CGDisplayModeRef dm = panel ? CGDisplayCopyDisplayMode(panel) : nullptr;
+            double hz = dm ? CGDisplayModeGetRefreshRate(dm) : 0.0;
+            s.dpuDirectLive = dm != nullptr;
             if (dm) CGDisplayModeRelease(dm);
-            s.dpuDirectLive = YES;
-            s.dpuRefreshHz = (hz > 1.0) ? (uint32_t)llround(hz) : 144;
-            s.displayRotDeg = (int32_t)llround(CGDisplayRotation(CGMainDisplayID()));
+            s.dpuRefreshHz = (hz > 1.0) ? (uint32_t)llround(hz) : 0u;
+            s.displayRotDeg = panel ? (int32_t)llround(CGDisplayRotation(panel)) : 0;
             int32_t bl = 0; size_t blSz = sizeof(bl);
             if (sysctlbyname("kern.tb710fu_brightness", &bl, &blSz, NULL, 0) == 0) {
                 s.blPct = (bl > 100) ? (uint32_t)((bl * 100) / 4095) : (uint32_t)(bl < 0 ? 0 : bl);
@@ -408,6 +583,7 @@ static const char *const kTsensNames[49] = {
             if (sysctlbyname("kern.tb710fu_accel", accBuf, &accSz, NULL, 0) == 0) {
                 int ax = 0, ay = 0, az = 0;
                 if (sscanf(accBuf, "%d,%d,%d", &ax, &ay, &az) == 3) {
+                    s.tbAccelValid = YES;
                     s.accelX = ax; s.accelY = ay; s.accelZ = az;
                 }
             }
@@ -415,7 +591,6 @@ static const char *const kTsensNames[49] = {
             if (sysctlbyname("kern.tb710fu_cover_closed", &cov, &covSz, NULL, 0) == 0) s.hallClosed = (cov != 0);
             int32_t ns = 0; size_t nsSz = sizeof(ns);
             if (sysctlbyname("kern.tb710fu_no_sleep", &ns, &nsSz, NULL, 0) == 0) s.hallEnable = (ns == 0);
-            s.rtcValid = YES;
             // Read live battery telemetry from Tb710fuBattery (IOPMPowerSource)
             io_service_t pwr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Tb710fuBattery"));
             if (pwr) {
@@ -432,6 +607,11 @@ static const char *const kTsensNames[49] = {
         }
     }
 
+    if (s.kernelAvailable) {
+        s.tbTorchOn = [self readTorch];
+        s.tbDoubleTapOn = [self readDoubleTap];
+        s.tbPenOn = [self readPen];
+    }
     double cpuTot = 0.0;
     s.cpuCoreUsage = [self sampleCpuUsageWithTotal:&cpuTot];
     s.cpuTotalUsage = cpuTot;
@@ -441,7 +621,7 @@ static const char *const kTsensNames[49] = {
     s.wifiRxBps = rxBps;
     s.wifiTxBps = txBps;
 
-    [self refreshIpsCacheIfNeededWithUptimeMs:s.uptimeMs force:NO];
+    [self refreshIpsCacheIfNeededWithUptimeMs:s.uptimeMs force:forceIps];
     s.newIpsCount = _cachedNewIps;
     s.totalIpsCount = _cachedTotalIps;
 
@@ -474,7 +654,7 @@ static const char *const kTsensNames[49] = {
                     obj.kv = kvs;
                     [list addObject:obj];
                 }
-                _latestSubsystems = list;
+                *entries = [list copy];
             } else if (s.kernelAvailable) {
                 // Populate TB710FU native subsystem cards
                 NSMutableArray<OPDSubsysEntry *> *list = [NSMutableArray array];
@@ -485,12 +665,18 @@ static const char *const kTsensNames[49] = {
                     obj.summary = summary ?: @"OK"; obj.kv = @[];
                     [list addObject:obj];
                 };
-                addSub(@"display", @"DPU 144Hz 面板", 1,
+                addSub(@"display", @"TB710FU 内屏", 1,
                        [NSString stringWithFormat:@"3200×2000 @ %u Hz · 旋转 %d° · 背光 %u%%", s.dpuRefreshHz, s.displayRotDeg, s.blPct]);
-                addSub(@"battery", @"Tb710fuBattery", 2,
-                       [NSString stringWithFormat:@"%u%% · %d mV · %d mA · %.1f °C", s.socPct, s.vbatMv, s.ibatMa, s.batTempC]);
-                addSub(@"touch", @"Novatek NT36532 / HID", 3,
-                       @"TB710FU Touchscreen (0x17ef:0x0001) + VirtualTrackpad (0x27c6:0x9969)");
+                addSub(@"battery", @"电池", 2, s.batteryPowerValid
+                       ? [NSString stringWithFormat:@"%d mV · %d mA · 净功率 %+.2f W", s.vbatMv, s.ibatMa, s.powerMw / 1000.0]
+                       : @"等待有效的电压与电流");
+                if (s.usbOnline) {
+                    NSString *request = s.tbContractValid ? [NSString stringWithFormat:@"请求 %.2f W", s.tbRequestMw / 1000.0] : @"请求未知";
+                    NSString *input = s.usbInputPowerValid ? [NSString stringWithFormat:@"输入 %.2f W", s.vbusMv * (double)s.ibusMa / 1e6]
+                        : (s.usbBelowBattery ? @"输入低于电池净功率" : @"输入未知");
+                    addSub(@"usb", @"USB-C 供电", 2, [NSString stringWithFormat:@"%@ · %@ · %@", s.tbUsbType, request, input]);
+                }
+                addSub(@"pen", @"NT36532 手写笔", 3, s.tbPenText);
                 int32_t ns = 0, dtw = 0, pen = 0, pogo = 0; size_t isz = sizeof(int32_t);
                 sysctlbyname("kern.tb710fu_no_sleep", &ns, &isz, NULL, 0);
                 sysctlbyname("kern.tb710fu_double_tap_wake", &dtw, &isz, NULL, 0);
@@ -500,17 +686,24 @@ static const char *const kTsensNames[49] = {
                        [NSString stringWithFormat:@"防休眠=%d · 双击亮屏=%d · 手写笔=%d · Pogo=%d", ns, dtw, pen, pogo]);
                 addSub(@"sensors", @"STK6B9X 环境光 / IMU", 3,
                        [NSString stringWithFormat:@"自动亮度=%d · %d lux · 方向=%d", s.alsAutoOn ? 1 : 0, s.alsLux, s.imuOrient]);
-                char camBuf[256] = {0}; size_t camSz = sizeof(camBuf) - 1;
+                // The combined front/rear camera status can exceed 1 KiB.
+                char camBuf[2048] = {0}; size_t camSz = sizeof(camBuf) - 1;
                 if (sysctlbyname("kern.tb710fu_cam_status", camBuf, &camSz, NULL, 0) == 0) {
                     addSub(@"camera", @"CamSS 摄像头", 4, [NSString stringWithUTF8String:camBuf]);
                 }
-                _latestSubsystems = list;
+                s.subsysCount = (uint32_t)list.count;
+                *entries = [list copy];
             }
             free(snap);
         }
     }
 
+    return s;
+}
+
+- (void)publishSample:(OPDCoreTelemetrySample *)s subsystems:(NSArray<OPDSubsysEntry *> *)entries {
     _latestSample = s;
+    if (entries) _latestSubsystems = entries;
 
     OPDTelemetryHistoryPoint *pt = [[OPDTelemetryHistoryPoint alloc] init];
     pt.timestamp = [NSDate timeIntervalSinceReferenceDate];
@@ -578,10 +771,17 @@ static void *displayServices() {
 - (BOOL)readTorch { return readSysctlInt("kern.tb710fu_torch", 0) > 0; }
 - (BOOL)readDoubleTap { return readSysctlInt("kern.tb710fu_double_tap_wake", 0) == 1; }
 - (BOOL)readPen { return readSysctlInt("kern.tb710fu_pen", 0) == 1; }
+- (NSString *)readPenStatus { return readTbStatus("kern.tb710fu_pen_status"); }
 - (BOOL)setTorch:(BOOL)on { return writeSysctlInt("kern.tb710fu_torch", on ? 80 : 0); }
 - (BOOL)setDoubleTap:(BOOL)on { return writeSysctlInt("kern.tb710fu_double_tap_wake", on); }
 - (BOOL)setPen:(BOOL)on { return writeSysctlInt("kern.tb710fu_pen", on); }
 + (BOOL)setPenPairing:(BOOL)searching { return writeSysctlInt("kern.tb710fu_pen_pairing", searching); }
++ (BOOL)setPenProLink:(BOOL)connected { return writeSysctlInt("kern.tb710fu_pen_pro_link", connected); }
+
+- (BOOL)setPenProfile:(BOOL)manual {
+    return writeSysctlInt("kern.tb710fu_pen_profile", manual) &&
+           readSysctlInt("kern.tb710fu_pen_profile", -1) == (manual ? 1 : 0);
+}
 - (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable {
@@ -609,19 +809,16 @@ static void *displayServices() {
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
 
-- (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error {
-    [self sampleNowIncludeSubsystems:YES];
-    [self refreshIpsCacheIfNeededWithUptimeMs:_latestSample.uptimeMs force:YES];
-
+- (NSString *)writeReportForSample:(OPDCoreTelemetrySample *)s
+                        subsystems:(NSArray<OPDSubsysEntry *> *)entries error:(NSError **)error {
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"yyyyMMdd-HHmmss";
     NSString *stamp = [df stringFromDate:[NSDate date]];
     NSString *desktop = [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp";
-    NSString *base = [desktop stringByAppendingPathComponent:[NSString stringWithFormat:@"opd2515-hw-report-%@", stamp]];
+    NSString *base = [desktop stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-hw-report-%@", s.tbPower ? @"tb710fu" : @"opd2515", stamp]];
     NSString *jsonPath = [base stringByAppendingString:@".json"];
     NSString *mdPath = [base stringByAppendingString:@".md"];
 
-    OPDCoreTelemetrySample *s = _latestSample;
     NSMutableArray *smmuList = [NSMutableArray array];
     for (uint32_t i = 0; i < OPD_SMMU_LED_COUNT && i < s.smmuCbFsr.count; ++i) {
         int cb = opd_smmu_led_cb_number(i);
@@ -633,7 +830,7 @@ static void *displayServices() {
         }];
     }
     NSMutableArray *subList = [NSMutableArray array];
-    for (OPDSubsysEntry *e in _latestSubsystems) {
+    for (OPDSubsysEntry *e in entries) {
         [subList addObject:@{
             @"id": e.subsysId,
             @"name": e.name,
@@ -667,7 +864,23 @@ static void *displayServices() {
         @"sanitized": @YES,
         @"kernelAvailable": @(s.kernelAvailable),
         @"uptimeMs": @(s.uptimeMs),
-        @"core": @{
+        @"core": s.tbPower ? @{
+            @"cpuUsage": @(s.cpuTotalUsage), @"mode": s.tbModeText ?: @"",
+            @"cpuVoteMHz": s.tbDomainVotes ?: @[],
+            @"governorDeciC": s.tbGovernorDeciC > 0 ? @(s.tbGovernorDeciC) : NSNull.null,
+            @"gpuVoteMHz": s.gpuUp ? @(s.gpuMhz) : NSNull.null,
+            @"gpuBusyPct": s.gpuUp ? @(s.gpuBusyPct) : NSNull.null,
+            @"dpuRefreshHz": s.dpuRefreshHz ? @(s.dpuRefreshHz) : NSNull.null,
+            @"socPct": s.batValid ? @(s.socPct) : NSNull.null,
+            @"batteryNetMw": s.batteryPowerValid ? @(s.powerMw) : NSNull.null,
+            @"usbOnline": @(s.usbOnline), @"usbType": s.tbUsbType ?: @"",
+            @"usbInputMv": s.vbusMv > 0 ? @(s.vbusMv) : NSNull.null,
+            @"usbCurrentMaxMa": s.tbUsbMaxMa > 0 ? @(s.tbUsbMaxMa) : NSNull.null,
+            @"usbInputMw": s.usbInputPowerValid ? @((int64_t)s.vbusMv * s.ibusMa / 1000) : NSNull.null,
+            @"usbBelowBattery": @(s.usbBelowBattery),
+            @"pdRequestMw": s.tbContractValid ? @(s.tbRequestMw) : NSNull.null,
+            @"pen": s.tbPenText ?: @""
+        } : @{
             @"cpuPerfMhz": @(s.cpuPerfMhz),
             @"cpuPrimeMhz": @(s.cpuPrimeMhz),
             @"tsensMaxC": @(s.tsensMaxC),
@@ -686,7 +899,7 @@ static void *displayServices() {
             @"chgLimitPct": @(s.chgLimitPct),
             @"smmuErrCount": @(s.smmuErrCount)
         },
-        @"smmu": smmuList,
+        @"smmu": s.tbPower ? @[] : smmuList,
         @"subsystems": subList,
         @"daemons": pids,
         @"newIpsCount": @(_cachedNewIps),
@@ -696,6 +909,14 @@ static void *displayServices() {
     if (!jdata || ![jdata writeToFile:jsonPath options:NSDataWritingAtomic error:error]) return nil;
 
     NSMutableString *md = [NSMutableString string];
+    if (s.tbPower) {
+        [md appendFormat:@"# TB710FU 硬件读数（%@）\n\n", stamp];
+        [md appendFormat:@"- CPU 占用 %.1f%%，电源模式为%@。\n", s.cpuTotalUsage * 100.0, s.tbModeText];
+        if (s.freqGovOn) [md appendFormat:@"- EPSS 各频域请求值为 %@ MHz。\n", [s.tbDomainVotes componentsJoinedByString:@" / "]];
+        if (s.gpuUp) [md appendFormat:@"- Adreno 750 请求 %u MHz，忙碌度 %u%%。\n", s.gpuMhz, s.gpuBusyPct];
+        if (s.batValid) [md appendFormat:@"- 电池剩余 %u%%。\n", s.socPct];
+        [md appendString:@"\n"];
+    } else {
     [md appendFormat:@"# OPD2515 硬件体检报告 (%@)\n\n", stamp];
     [md appendFormat:@"- **Uptime**: %.1f s | **SMMU Errors**: `%u` | **New .ips**: `%ld`\n",
                      s.uptimeMs / 1000.0, s.smmuErrCount, (long)_cachedNewIps];
@@ -705,10 +926,11 @@ static void *displayServices() {
                      s.gpuMhz, s.gpuBusyPct, s.gpuIfpcPct, s.dpuRefreshHz, s.fps, s.frameP99Ms];
     [md appendFormat:@"- **Battery**: `%u%%`, `%d mW`, `%d mV`, `%d mA`, limit `%s (%u%%)`\n\n",
                      s.socPct, s.powerMw, s.vbatMv, s.ibatMa, s.chgLimitOn ? "ON" : "OFF", s.chgLimitPct];
+    }
     [md appendString:@"## 子系统状态\n\n| ID | 名称 | 状态 | SMMU | 摘要 |\n|---|---|---|---|---|\n"];
     static const char *const kH[] = { "OK", "WARN", "FAULT", "SLEEP", "OFF" };
-    for (OPDSubsysEntry *e in _latestSubsystems) {
-        NSString *hn = (e.health < 5) ? [NSString stringWithUTF8String:kH[e.health]] : @"?";
+    for (OPDSubsysEntry *e in entries) {
+        NSString *hn = s.tbPower ? @"—" : (e.health < 5) ? [NSString stringWithUTF8String:kH[e.health]] : @"?";
         NSString *cb = (e.smmuCb >= 0) ? [NSString stringWithFormat:@"CB%d (`0x%x`)", e.smmuCb, e.smmuFsr] : @"-";
         [md appendFormat:@"| `%@` | %@ | %@ | %@ | %@ |\n", e.subsysId, e.name, hn, cb, e.summary];
     }

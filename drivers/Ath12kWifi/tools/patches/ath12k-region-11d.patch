@@ -1,0 +1,34 @@
+--- a/mac.c
++++ b/mac.c
+@@ -10093,2 +10093,6 @@
+-	if (ar->regdom_set_by_user)
+-		goto fin;
++	{
++		extern bool nw_wifi_recent_11d(struct ath12k *);
++
++		if (ar->regdom_set_by_user || nw_wifi_recent_11d(ar))
++			goto fin;
++	}
+--- a/wmi.c
++++ b/wmi.c
+@@ -6853,1 +6853,6 @@
+-	memcpy(&ab->new_alpha2, &ev->new_alpha2, REG_ALPHA2_LEN);
++	{
++		extern void nw_wmi_region_learned(const u8 *);
++
++		memcpy(&ab->new_alpha2, &ev->new_alpha2, REG_ALPHA2_LEN);
++		nw_wmi_region_learned(ab->new_alpha2);
++	}
+@@ -6933,3 +6938,9 @@
+-	goto out;
+-
+-mem_free:
++	if (!reg_info->phy_id) {
++		extern void nw_wmi_region_table(const char *);
++
++		nw_wmi_region_table((const char *)reg_info->alpha2);
++	}
++
++	goto out;
++
++mem_free:

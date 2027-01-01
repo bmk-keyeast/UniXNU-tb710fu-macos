@@ -1,0 +1,22 @@
+Subject: [TB710FU] Bound debug planner frames on Darwin dispatch queues
+Origin-Commit: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+Upstream-Ref: UniXNU/NativeMetal@7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+
+On arm64 macOS with rustc 1.98.0 the unoptimized host runtime tests
+hit SIGBUS while dispatching command buffers. The same test passes
+when only the command planner uses level 1. Keep debug assertions,
+overflow checks and release settings intact.
+
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,3 +18,9 @@
+ [profile.release]
+ lto = "fat"
+ codegen-units = 1
++
++# On arm64 Darwin the unoptimized command planner can exhaust the
++# dispatch worker stack in the ObjC++ host runtime tests. Keep debug
++# assertions and overflow checks, but shrink its nested stack frames.
++[profile.dev.package.metal-plan]
++opt-level = 1

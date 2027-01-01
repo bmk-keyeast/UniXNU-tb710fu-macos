@@ -6,8 +6,8 @@
     <string>org.unixnu.audiomxd-guard</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/bash</string>
-        <string>/usr/local/libexec/tb710fu-audiomxd-guard.sh</string>
+        <string>/usr/local/libexec/tb710fu-audiomxd-guard</string>
+        <string>--observe</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -18,8 +18,6 @@
     <key>LowPriorityBackgroundIO</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/dev/null</string>
-    <key>StandardErrorPath</key>
     <string>/dev/null</string>
 </dict>
 </plist>

@@ -1,0 +1,1197 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// TB710FU / SM8650Q-AB Hardware Deep Sleep Telemetry (rpmh-stats@0x0c3f0000),
+// PSCI Depth Control (C4 / Cluster-D4 / Cluster-E3), and RPMh Sleep/Wake TCS
+// Voter (apps_rsc drv-2 @ 0x17a20000, TCS 3..4 sleep-set, TCS 5..6 wake-set).
+//
+// Modelled on GuangYiDing/OPPO-Pad-Mini-macOS-Release Opd2515Lpm.cpp &
+// Opd2515SleepVotes.h, adapted for SM8650Q-AB (qcom,rpmh-stats-v4 & cmd-db).
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include "Tb710fuA750/QcomRpmh.h"
+
+extern "C" {
+int armcpu_sleep_psci_control(int set, uint32_t value);
+uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds);
+int32_t armcpu_sleep_set_osi(uint32_t mode);
+uint32_t armcpu_sleep_force_wake_spi(int set, uint32_t intid);
+uint32_t armcpu_gic_spi_status(uint32_t intid);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+int tb710fu_battery_usb_probe(uint32_t op, uint32_t prop, uint32_t val) __attribute__((weak_import));
+size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap) __attribute__((weak_import));
+int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) __attribute__((weak_import));
+extern volatile uint32_t armcpu_sleep_deep[8];
+bool tb710fu_deep_ddr_idle(void);
+}
+
+namespace {
+
+constexpr uint64_t kStatsPhys = 0x0c3f0000ULL;
+constexpr uint32_t kStatsSize = 0x400u;
+constexpr uint64_t kRscBase = 0x17a20000ULL;
+constexpr uint64_t kRscSize = 0x10000ULL;
+constexpr uint32_t kRscTcs = 0xd00u;
+constexpr uint32_t kRscCtlDataHi = 0x38u; // RSC_DRV_CTL_TCS_DATA_HI (bit 31 = valid)
+constexpr uint32_t kRscCtlDataLo = 0x40u; // RSC_DRV_CTL_TCS_DATA_LO
+constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
+constexpr uint32_t kCmdDbSize = 0x20000u;
+constexpr uint64_t kUfsHcPhys = 0x01d84000ULL;
+constexpr uint64_t kUfsGccPhys = 0x00177000ULL;
+
+// SM8650 SPMI PMIC Arbiter v7 (live.dts spmi@c42d000) + PDC (pdc@b220000)
+constexpr uint64_t kSpmiCore = 0x0c400000ULL;
+constexpr uint64_t kSpmiCnfg = 0x0c42d000ULL;
+constexpr uint64_t kSpmiObs  = 0x0c440000ULL;
+constexpr uint64_t kSpmiChn  = 0x0c500000ULL;
+constexpr uint64_t kSpmiIntr = 0x0c4c0000ULL;
+constexpr uint64_t kPdcBase  = 0x0b220000ULL;
+constexpr uint32_t kSpmiObsStride = 0x20u;
+constexpr uint32_t kSpmiChnStride = 0x1000u;
+constexpr uint32_t kSpmiAccEnable = 0x100u;
+constexpr uint32_t kSpmiIrqStatus = 0x104u;
+constexpr uint32_t kSpmiIrqClear  = 0x108u;
+constexpr uint32_t kPdcVersion = 0x1000u;
+constexpr uint32_t kPdcCfg1    = 0x114u;
+constexpr uint32_t kPdcBank0   = 0x10u;
+constexpr uint32_t kPdcLevelHigh = 4u;
+constexpr uint32_t kPdcEnableInConfig = 0x30200u;
+
+// SM8650 Gunyah inline PSCI CPU_SUSPEND states (bit 30 = 0 keeps vCPU context
+// across sleep while allowing Gunyah/TZ core & cluster collapse, matching
+// Opd2515Sleep.cpp and hardware-verified on TB710FU with err=0 rc=0):
+//   0 = WFI (baseline 5 Hz poll)
+//   1 = Core C4               (0x00000004)
+//   2 = Cluster-D4 L3-off     (0x01000044 + OSI)
+//   3 = Cluster-E3 LLCC-off   (0x0100c344 + OSI, default)
+constexpr uint32_t kSleepStates[4] = {0u, 0x00000004u, 0x01000044u, 0x0100c344u};
+constexpr uint32_t kWakeSpiPmic = 513u; // PDC pin 1 -> GIC SPI 481 -> INTID 513
+constexpr uint32_t kWakeSpiTlmm = 240u; // TLMM summary -> GIC SPI 208 -> INTID 240
+
+// RPMh TCS layout (SM8650 apps_rsc drv@2 qcom,tcs-config: active 0..2, sleep 3..4, wake 5..6).
+constexpr uint32_t kActiveSets = 3u;
+constexpr uint32_t kSleepSet = 3u;
+constexpr uint32_t kWakeSet = 5u;
+constexpr uint32_t kSetsEach = 2u;
+constexpr uint32_t kPerSet = 16u;
+constexpr uint32_t kMsgWrite = 8u | (1u << 16);
+constexpr uint32_t kMsgAnswer = 1u << 8;
+constexpr uint32_t kVoteNone = 0x40000000u;
+constexpr uint32_t kVoteLow = 0x60004001u;
+constexpr uint32_t kVoteHigh = 0x675edd7bu;
+
+struct SocMode {
+    uint32_t count;
+    uint64_t accum;
+};
+
+struct RpmhVote {
+    uint32_t addr;
+    uint32_t sleepVal;
+    uint32_t wakeVal;
+};
+
+struct SleepVoteTable {
+    static constexpr uint32_t kCap = 32u;
+    RpmhVote v[kCap];
+    uint32_t count;
+
+    void clear() { count = 0u; }
+    int add(uint32_t addr, uint32_t s, uint32_t w) {
+        if (!addr) return -1;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (v[i].addr == addr) {
+                v[i].sleepVal = s;
+                v[i].wakeVal = w;
+                return static_cast<int>(i);
+            }
+        }
+        if (count >= kCap) return -28;
+        v[count] = {addr, s, w};
+        return static_cast<int>(count++);
+    }
+};
+
+IOMemoryMap *gStatsMap = nullptr;
+volatile uint8_t *gStatsVa = nullptr;
+IOMemoryMap *gRscMap = nullptr;
+volatile uint8_t *gRscVa = nullptr;
+QcomRscLayout gRscLayout = {};
+bool gRpmhInited = false;
+bool gRpmhReady = false;
+uint32_t gCmdDbFoundBus = 0u;
+uint32_t gCmdDbFoundRail = 0u;
+SleepVoteTable gDdrTable = {};
+SleepVoteTable gBusTable = {};
+SleepVoteTable gFullTable = {};
+uint32_t gWakeKnownCount = 0u;
+
+volatile int gSleepDepth = 3;       // 0..3 (default 3 = Cluster-E3 0x0100c344)
+volatile int gSleepWakeIrq = 0;     // 0=off, 1=INTID 513 (PMIC0), 2=INTID 240 (TLMM)
+volatile int gSleepRpmhMode = 1;    // 0=off, 1=DDR (MC0/SH0/ACV, verified), 2=all buses, 3=buses+rails
+volatile int gSleepUfsMode = 2;     // 0=off, 1=Hibern8, 2=Hibern8 + SM8650 GCC UFS clock gate (verified)
+volatile int32_t gLastOsiRc = 0;
+volatile int32_t gLastVotesRc = 0;
+volatile uint32_t gVotesActive = 0u;
+volatile uint32_t gAdspWaitMs = 0u;
+volatile uint32_t gAdspAwakeMask = 0u;
+volatile int32_t gUfsParkRc = 1;
+volatile int32_t gUfsUnparkRc = 1;
+volatile uint32_t gUfsLinkAfter = 0u;
+
+// SM8650 UFS Hibern8 + GCC UFS clock park state (verified from Linux gcc-sm8650.c & ufshcd.c)
+struct UfsBranch { uint16_t cbcr; uint16_t mux; };
+constexpr UfsBranch kSm8650UfsBranches[] = {
+    {0x068u, 0u},      // gcc_ufs_phy_unipro_core_clk
+    {0x02cu, 0x064u},  // gcc_ufs_phy_rx_symbol_0_clk (+ mux)
+    {0x0ccu, 0x0e0u},  // gcc_ufs_phy_rx_symbol_1_clk (+ mux)
+    {0x028u, 0x054u},  // gcc_ufs_phy_tx_symbol_0_clk (+ mux)
+    {0x074u, 0u},      // gcc_ufs_phy_ice_core_clk
+    {0x018u, 0u},      // gcc_ufs_phy_axi_clk
+    {0x0e4u, 0u},      // gcc_aggre_ufs_phy_axi_clk
+    {0x024u, 0u},      // gcc_ufs_phy_ahb_clk (last off, first on)
+};
+constexpr uint32_t kUfsBranchCount = sizeof(kSm8650UfsBranches) / sizeof(kSm8650UfsBranches[0]);
+
+IOMemoryMap *gUfsHcMap = nullptr;
+volatile uint8_t *gUfsHcVa = nullptr;
+IOMemoryMap *gUfsGccMap = nullptr;
+volatile uint8_t *gUfsGccVa = nullptr;
+struct UfsParkState {
+    uint32_t ie, ahit;
+    uint32_t cbcr[kUfsBranchCount];
+    uint32_t mux[kUfsBranchCount];
+    bool parked;
+    bool clksGated;
+} gUfsState = {};
+
+// PMK8550 PON (0x013 bit 7) + RTC (0x061) + ALARM (0x062 bit 1) hardware wake IRQ state
+struct PmicSrc {
+    uint32_t ppid;
+    uint8_t bit;
+    int32_t apid;
+    uint32_t owner;
+    IOMemoryMap *obsMap;
+    IOMemoryMap *chnMap;
+    volatile uint8_t *obs;
+    volatile uint8_t *chn;
+    int32_t rc;
+};
+
+PmicSrc gPmicKey   = {0x013u, 0x80u, -1, 7u, nullptr, nullptr, nullptr, nullptr, 1};
+PmicSrc gPmicClock = {0x061u, 0x00u, -1, 7u, nullptr, nullptr, nullptr, nullptr, 1};
+PmicSrc gPmicAlarm = {0x062u, 0x02u, -1, 7u, nullptr, nullptr, nullptr, nullptr, 1};
+IOMemoryMap *gIntrMap = nullptr;
+volatile uint8_t *gIntrVa = nullptr;
+IOMemoryMap *gChnAllMap = nullptr;
+volatile uint8_t *gChnAll = nullptr;
+IOMemoryMap *gPdcMap = nullptr;
+volatile uint8_t *gPdcVa = nullptr;
+uint32_t gPdcVer = 0u;
+uint32_t gSpmiApids = 0u;
+bool gPmicInited = false;
+volatile bool gPmicArmed = false;
+IOReturn gPmicAttachRc = kIOReturnNotReady;
+uint32_t gPmicSpiRb = 0u;
+uint64_t gPmicSpiRouter = 0u;
+volatile uint32_t gPmicIrqs = 0u;
+volatile uint32_t gPmicKeyHits = 0u;
+volatile uint32_t gPmicAlarmHits = 0u;
+volatile uint32_t gPmicForeign = 0u;
+volatile uint32_t gPmicForeignLast = 0u;
+volatile uint32_t gPmicIdleRun = 0u;
+volatile uint32_t gPmicStorm = 0u;
+volatile uint32_t gPmicWakeReason = 0u; // 1=power key, 2=rtc alarm
+volatile int32_t gAlarmRc = 1;
+volatile int32_t gAlarmTestRc = 1;
+
+SocMode gBefore[3] = {};
+SocMode gAfter[3] = {};
+bool gHaveDelta = false;
+
+inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
+    uint32_t v = 0u;
+    __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(base + off) : "memory");
+    return v;
+}
+
+inline void wr32(volatile uint8_t *base, uint32_t off, uint32_t v) {
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(base + off) : "memory");
+}
+
+inline uint16_t le16p(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline uint32_t le32p(const uint8_t *p) {
+    return static_cast<uint32_t>(le16p(p)) | (static_cast<uint32_t>(le16p(p + 2)) << 16);
+}
+
+bool ensureStatsMapped() {
+    if (gStatsMap && gStatsVa) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(kStatsPhys, kStatsSize);
+    if (!mem) return false;
+    IOMemoryMap *m = mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache);
+    mem->release();
+    if (!m) return false;
+    gStatsMap = m;
+    gStatsVa = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+    return gStatsVa != nullptr;
+}
+
+void readSocModes(SocMode out[3]) {
+    if (!ensureStatsMapped()) return;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t at = 0x48u + 0x20u * i;
+        out[i].count = rd32(gStatsVa, at + 4u);
+        out[i].accum = static_cast<uint64_t>(rd32(gStatsVa, at + 0x18u)) |
+                       (static_cast<uint64_t>(rd32(gStatsVa, at + 0x1cu)) << 32);
+    }
+}
+
+volatile uint8_t *mapPageSlice(uint64_t phys, uint64_t size, bool write, IOMemoryMap **keep) {
+    const uint64_t page = phys & ~0xfffULL;
+    const uint64_t span = ((phys - page) + size + 0xfffULL) & ~0xfffULL;
+    IODeviceMemory *mem = IODeviceMemory::withRange(page, span);
+    IOMemoryMap *m = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache | (write ? 0u : kIOMapReadOnly)) : nullptr;
+    if (mem) mem->release();
+    if (!m) return nullptr;
+    if (keep) *keep = m;
+    return reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress()) + (phys - page);
+}
+
+int spmiWait(volatile uint8_t *base) {
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        const uint32_t st = rd32(base, 0x08u);
+        if (st & 1u) return (st == 1u) ? 0 : -3;
+    }
+    return -4;
+}
+
+int spmiRead8(volatile uint8_t *obs, uint8_t reg, uint8_t *val) {
+    if (!obs || !val) return -1;
+    wr32(obs, 0x00u, (1u << 27) | (static_cast<uint32_t>(reg) << 4));
+    const int rc = spmiWait(obs);
+    if (rc == 0) *val = static_cast<uint8_t>(rd32(obs, 0x18u));
+    return rc;
+}
+
+int spmiWrite8(volatile uint8_t *chn, uint8_t reg, uint8_t val) {
+    if (!chn) return -1;
+    wr32(chn, 0x10u, val);
+    wr32(chn, 0x00u, static_cast<uint32_t>(reg) << 4);
+    return spmiWait(chn);
+}
+
+void spmiArmSrc(PmicSrc &s) {
+    if (s.apid < 0) { s.rc = -2; return; }
+    if (s.owner != 0u) { s.rc = -13; return; }
+    if (!s.obs) s.obs = mapPageSlice(kSpmiObs + kSpmiObsStride * static_cast<uint32_t>(s.apid), kSpmiObsStride, true, &s.obsMap);
+    if (!s.chn) s.chn = mapPageSlice(kSpmiChn + kSpmiChnStride * static_cast<uint32_t>(s.apid), 0x200u, true, &s.chnMap);
+    if (!s.obs || !s.chn) { s.rc = -12; return; }
+    uint8_t ty = 0, hi = 0, lo = 0;
+    int rc = spmiRead8(s.obs, 0x11u, &ty);
+    if (!rc) rc = spmiRead8(s.obs, 0x12u, &hi);
+    if (!rc) rc = spmiRead8(s.obs, 0x13u, &lo);
+    if (!rc) rc = spmiWrite8(s.chn, 0x11u, static_cast<uint8_t>(ty | s.bit));          // edge
+    if (!rc) rc = spmiWrite8(s.chn, 0x12u, static_cast<uint8_t>(hi | s.bit));          // rising
+    if (!rc) rc = spmiWrite8(s.chn, 0x13u, static_cast<uint8_t>(lo & ~s.bit));         // not falling
+    if (!rc) rc = spmiWrite8(s.chn, 0x14u, s.bit);                                     // clear latched
+    if (!rc) rc = spmiWrite8(s.chn, 0x15u, s.bit);                                     // enable
+    s.rc = rc;
+    if (!rc) {
+        wr32(s.chn, kSpmiIrqClear, s.bit);
+        wr32(s.chn, kSpmiAccEnable, 1u);
+    }
+}
+
+void spmiAlarmOff() {
+    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn) return;
+    (void)spmiWrite8(gPmicAlarm.chn, 0x46u, 0u);
+    (void)spmiWrite8(gPmicAlarm.chn, 0x48u, 1u);
+    wr32(gPmicAlarm.chn, kSpmiIrqClear, gPmicAlarm.bit);
+    (void)spmiWrite8(gPmicAlarm.chn, 0x14u, gPmicAlarm.bit);
+}
+
+int spmiAlarmSet(uint32_t seconds) {
+    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn || !gPmicClock.obs) return -2;
+    spmiAlarmOff();
+    if (seconds == 0u) return 0;
+    uint32_t now = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint8_t b = 0u;
+        const int rc = spmiRead8(gPmicClock.obs, static_cast<uint8_t>(0x48u + i), &b);
+        if (rc != 0) return rc;
+        now |= static_cast<uint32_t>(b) << (8u * i);
+    }
+    const uint32_t at = now + seconds;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const int rc = spmiWrite8(gPmicAlarm.chn, static_cast<uint8_t>(0x40u + i),
+                                  static_cast<uint8_t>((at >> (8u * i)) & 0xffu));
+        if (rc != 0) return rc;
+    }
+    return spmiWrite8(gPmicAlarm.chn, 0x46u, 0x80u);
+}
+
+void dropForeign() {
+    if (!gIntrVa || !gChnAll || gSpmiApids == 0u) return;
+    const uint32_t words = (gSpmiApids + 31u) / 32u;
+    for (uint32_t w = 0u; w < words; ++w) {
+        uint32_t pend = rd32(gIntrVa, 4u * w);
+        while (pend) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(pend));
+            pend &= pend - 1u;
+            const uint32_t apid = w * 32u + bit;
+            if (apid >= gSpmiApids) break;
+            if (static_cast<int32_t>(apid) == gPmicKey.apid ||
+                static_cast<int32_t>(apid) == gPmicAlarm.apid) continue;
+            wr32(gChnAll, kSpmiChnStride * apid + kSpmiIrqClear, 0xffu);
+            gPmicForeign = gPmicForeign + 1u;
+            gPmicForeignLast = apid;
+        }
+    }
+}
+
+void onPmicIrq(void *) {
+    gPmicIrqs = gPmicIrqs + 1u;
+    uint32_t k = 0u, a = 0u;
+    if (gPmicKey.rc == 0 && gPmicKey.chn) {
+        k = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        if (k) {
+            wr32(gPmicKey.chn, kSpmiIrqClear, k);
+            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(k));
+            if (k & gPmicKey.bit) gPmicKeyHits = gPmicKeyHits + 1u;
+        }
+    }
+    if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
+        a = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
+        if (a) {
+            wr32(gPmicAlarm.chn, kSpmiIrqClear, a);
+            (void)spmiWrite8(gPmicAlarm.chn, 0x14u, static_cast<uint8_t>(a));
+            if (a & gPmicAlarm.bit) {
+                spmiAlarmOff();
+                gPmicAlarmHits = gPmicAlarmHits + 1u;
+            }
+        }
+    }
+    if (k == 0u && a == 0u) dropForeign();
+    if (k != 0u || a != 0u) {
+        gPmicIdleRun = 0u;
+    } else {
+        const uint32_t run = gPmicIdleRun + 1u;
+        gPmicIdleRun = run;
+        if (run >= 1000u) {
+            (void)armcpu_spi_mask(kWakeSpiPmic, true);
+            gPmicStorm = 1u;
+            gPmicArmed = false;
+        }
+    }
+}
+
+bool ensurePmicIrqInited() {
+    if (gPmicInited) return gPmicArmed;
+    gPmicInited = true;
+
+    IOMemoryMap *coreMap = nullptr;
+    IOMemoryMap *cnfgMap = nullptr;
+    volatile uint8_t *coreVa = mapPageSlice(kSpmiCore, 0x3000u, false, &coreMap);
+    volatile uint8_t *cnfgVa = mapPageSlice(kSpmiCnfg, 0x4000u, false, &cnfgMap);
+    if (coreVa && cnfgVa) {
+        const uint32_t ver = rd32(coreVa, 0x00u);
+        const uint32_t apids = rd32(coreVa, 0x04u) & 0x7ffu;
+        if (ver >= 0x70000000u && ver < 0x80000000u && apids > 0u && apids <= 1024u) {
+            gSpmiApids = apids;
+            PmicSrc *list[3] = {&gPmicKey, &gPmicClock, &gPmicAlarm};
+            for (uint32_t a = 0u; a < apids; ++a) {
+                const uint32_t w = rd32(coreVa, 0x2000u + 4u * a);
+                if (!w || w == 0xffffffffu) continue;
+                const uint32_t ppid = (w >> 8) & 0xfffu;
+                const uint32_t owner = rd32(cnfgVa, 4u * a) & 7u;
+                for (PmicSrc *s : list) {
+                    if (ppid != s->ppid) continue;
+                    if (s->apid < 0 || owner == 0u) {
+                        s->apid = static_cast<int32_t>(a);
+                        s->owner = owner;
+                    }
+                }
+            }
+        }
+    }
+    if (coreMap) coreMap->release();
+    if (cnfgMap) cnfgMap->release();
+
+    if (gPmicClock.apid >= 0) {
+        gPmicClock.obs = mapPageSlice(kSpmiObs + kSpmiObsStride * static_cast<uint32_t>(gPmicClock.apid),
+                                      kSpmiObsStride, true, &gPmicClock.obsMap);
+    }
+    gIntrVa = mapPageSlice(kSpmiIntr, 0x1000u, false, &gIntrMap);
+    if (gSpmiApids > 0u) {
+        gChnAll = mapPageSlice(kSpmiChn, static_cast<uint64_t>(kSpmiChnStride) * gSpmiApids, true, &gChnAllMap);
+    }
+    gPdcVa = mapPageSlice(kPdcBase, 0x2000u, true, &gPdcMap);
+    if (!gIntrVa || !gPdcVa) return false;
+
+    spmiArmSrc(gPmicKey);
+    spmiArmSrc(gPmicAlarm);
+    gPdcVer = rd32(gPdcVa, kPdcVersion);
+    const uint32_t was = rd32(gPdcVa, kPdcCfg1);
+    if (gPdcVer >= kPdcEnableInConfig) {
+        wr32(gPdcVa, kPdcCfg1, (was & ~0xfu) | (1u << 3) | kPdcLevelHigh);
+    } else {
+        wr32(gPdcVa, kPdcCfg1, kPdcLevelHigh);
+        wr32(gPdcVa, kPdcBank0, rd32(gPdcVa, kPdcBank0) | (1u << 1));
+    }
+    dropForeign();
+    gPmicAttachRc = armcpu_spi_attach(kWakeSpiPmic, false, onPmicIrq, nullptr, &gPmicSpiRb, &gPmicSpiRouter);
+    gPmicArmed = (gPmicAttachRc == kIOReturnSuccess && gPmicKey.rc == 0);
+    return gPmicArmed;
+}
+
+uint32_t findCmdDbAddr(const uint8_t *db, size_t bytes, const char *name) {
+    if (!db || bytes < 144u || le32p(db + 4u) != QCOM_CMD_DB_MAGIC) return 0u;
+    uint8_t id[8] = {};
+    for (unsigned i = 0u; i < 8u && name[i]; ++i) id[i] = static_cast<uint8_t>(name[i]);
+    for (unsigned s = 0u; s < 8u; ++s) {
+        const uint8_t *slv = db + 8u + 16u * s;
+        if (!le16p(slv)) break;
+        const size_t heads = 144u + le16p(slv + 2u);
+        const size_t cnt = le16p(slv + 6u);
+        if (heads > bytes || cnt * 24u > bytes - heads) return 0u;
+        for (size_t e = 0u; e < cnt; ++e) {
+            const uint8_t *ent = db + heads + 24u * e;
+            bool match = true;
+            for (unsigned i = 0u; i < 8u; ++i) {
+                if (ent[i] != id[i]) { match = false; break; }
+            }
+            if (match) return le32p(ent + 16u);
+        }
+    }
+    return 0u;
+}
+
+bool ensureRpmhInited() {
+    if (gRpmhInited) return gRpmhReady;
+    gRpmhInited = true;
+
+    IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
+    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
+    if (dbMem) dbMem->release();
+    uint8_t *copy = dbMap ? static_cast<uint8_t *>(IOMallocData(kCmdDbSize)) : nullptr;
+    if (!dbMap || !copy) {
+        if (copy) IOFreeData(copy, kCmdDbSize);
+        if (dbMap) dbMap->release();
+        return false;
+    }
+    volatile uint8_t *dbVa = reinterpret_cast<volatile uint8_t *>(dbMap->getVirtualAddress());
+    for (uint32_t off = 0u; off < kCmdDbSize; off += 4u) {
+        const uint32_t w = rd32(dbVa, off);
+        memcpy(copy + off, &w, 4u);
+    }
+    dbMap->release();
+
+    struct BusSpec { const char *name; uint32_t wake; bool ddrOnly; };
+    static constexpr BusSpec kBuses[] = {
+        {"MC0", 0x63fd4ff5u, true},  {"SH0", 0x63e80fa0u, true},  {"ACV", kVoteNone, true},
+        {"SN0", kVoteHigh,   false}, {"SN1", kVoteLow,    false}, {"SN2", kVoteHigh, false},
+        {"SN3", kVoteHigh,   false}, {"SN4", kVoteLow,    false}, {"CN0", kVoteLow,  false},
+        {"CN1", kVoteLow,    false}, {"MM0", kVoteHigh,   false}, {"MM1", kVoteLow,  false},
+        {"QUP0", kVoteLow,   false}, {"QUP1", kVoteLow,   false}, {"QUP2", kVoteLow, false},
+        {"QUP3", kVoteLow,   false}, {"CE0", kVoteNone,   false}, {"LP0", kVoteNone, false},
+        {"IP0", kVoteLow,    false}, {"CO0", kVoteLow,    false}, {"SH1", kVoteLow,  false},
+    };
+    struct RailSpec { const char *name; uint32_t sleepVal; uint32_t wakeVal; };
+    static constexpr RailSpec kRails[] = {
+        {"xo.lvl",  0u, 3u},
+        {"mx.lvl",  0u, 7u},
+        {"mxc.lvl", 0u, 7u},
+        {"cx.lvl",  0u, 6u},
+    };
+
+    gDdrTable.clear();
+    gBusTable.clear();
+    gFullTable.clear();
+    gCmdDbFoundBus = 0u;
+    gCmdDbFoundRail = 0u;
+    for (const auto &b : kBuses) {
+        const uint32_t addr = findCmdDbAddr(copy, kCmdDbSize, b.name);
+        if (addr) {
+            if (b.ddrOnly) (void)gDdrTable.add(addr, kVoteNone, b.wake);
+            (void)gBusTable.add(addr, kVoteNone, b.wake);
+            if (gFullTable.add(addr, kVoteNone, b.wake) >= 0) ++gCmdDbFoundBus;
+        }
+    }
+    for (const auto &r : kRails) {
+        const uint32_t addr = findCmdDbAddr(copy, kCmdDbSize, r.name);
+        if (addr) {
+            if (gFullTable.add(addr, r.sleepVal, r.wakeVal) >= 0) ++gCmdDbFoundRail;
+        }
+    }
+    IOFreeData(copy, kCmdDbSize);
+    if (gDdrTable.count == 0u) return false;
+
+    if (gRscMap && gRscVa) {
+        gRpmhReady = true;
+        return true;
+    }
+    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
+    gRscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (rscMem) rscMem->release();
+    if (!gRscMap) return false;
+    gRscVa = reinterpret_cast<volatile uint8_t *>(gRscMap->getVirtualAddress());
+    gRscLayout = qcom_rsc_layout(rd32(gRscVa, 0u));
+    gRpmhReady = true;
+    return true;
+}
+
+inline uint64_t qtimerTicks() {
+    uint64_t t = 0u;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+
+inline void spinUs(uint32_t us) {
+    const uint64_t start = qtimerTicks();
+    const uint64_t span = (static_cast<uint64_t>(us) * 96ull + 4ull) / 5ull;
+    while ((qtimerTicks() - start) < span) {}
+}
+
+// Snapshot the latest active TCS 0..2 votes so wake TCS restores exact active levels.
+void snapshotWakeVotes(SleepVoteTable &tbl) {
+    if (!gRpmhReady || !gRscVa) return;
+    const QcomRscLayout &l = gRscLayout;
+    uint32_t known = 0u;
+    for (uint32_t t = 0u; t < kActiveSets; ++t) {
+        for (uint32_t c = 0u; c < kPerSet; ++c) {
+            const uint32_t cmd = kRscTcs + l.tcs_stride * t + l.cmd_stride * c;
+            const uint32_t addr = rd32(gRscVa, cmd + l.cmd_addr);
+            const uint32_t data = rd32(gRscVa, cmd + l.cmd_data);
+            if (!addr) continue;
+            const uint32_t kind = addr >> 16;
+            if (kind != 3u && kind != 5u) continue;
+            if (kind == 5u && (data & (1u << 29)) == 0u) continue; // BCM_TCS_CMD_VALID
+            for (uint32_t i = 0u; i < tbl.count; ++i) {
+                if (tbl.v[i].addr == addr) {
+                    tbl.v[i].wakeVal = (kind == 5u) ? (data | (1u << 30)) : data;
+                    ++known;
+                    break;
+                }
+            }
+        }
+    }
+    // The registers do not say which of several votes for one address came last; our drivers' record does.
+    for (uint32_t k = 0u; k < QCOM_RPMH_VOTES; ++k) {
+        const uint32_t addr = __atomic_load_n(&qcom_rpmh_votes[k].address, __ATOMIC_ACQUIRE);
+        if (!addr) continue;
+        for (uint32_t i = 0u; i < tbl.count; ++i) {
+            if (tbl.v[i].addr == addr) tbl.v[i].wakeVal = qcom_rpmh_votes[k].value;
+        }
+    }
+    gWakeKnownCount = known;
+}
+
+// Write next wakeup timestamp (~0ULL = no scheduled timer wakeup) to apps_rsc CONTROL TCS.
+void rscWriteNextWake(uint64_t ticks) {
+    if (!gRpmhReady || !gRscVa) return;
+    wr32(gRscVa, kRscCtlDataLo, static_cast<uint32_t>(ticks));
+    wr32(gRscVa, kRscCtlDataHi, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);
+}
+
+// Read subsystem sleep stats from SMEM (wpss=13/605, adsp=2/606, soccp=19/607, apss=0xffff/631).
+uint32_t subsAwakeMask() {
+    if (!tb710fu_adsp_smem_peek) return 0u;
+    static constexpr struct { uint16_t host; uint16_t item; } kCheck[3] = {
+        {13u, 605u}, {2u, 606u}, {19u, 607u},
+    };
+    uint32_t awake = 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        uint32_t w[8] = {};
+        if (tb710fu_adsp_smem_peek(kCheck[i].host, kCheck[i].item, w, 8u) <= 0) continue;
+        const uint64_t in = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
+        const uint64_t out = static_cast<uint64_t>(w[4]) | (static_cast<uint64_t>(w[5]) << 32);
+        if (in <= out) awake |= (1u << i);
+    }
+    return awake;
+}
+
+bool waitAdspRest() {
+    const uint64_t t0 = qtimerTicks();
+    uint32_t mask = 0u;
+    do {
+        mask = subsAwakeMask();
+        if ((mask & (1u << 1)) == 0u) break; // bit 1 = ADSP asleep
+    } while ((qtimerTicks() - t0) < 19200ull * 500ull);
+    gAdspAwakeMask = mask;
+    gAdspWaitMs = static_cast<uint32_t>((qtimerTicks() - t0) / 19200ull);
+    return (mask & (1u << 1)) == 0u;
+}
+
+bool ensureUfsMapped() {
+    if (!gUfsHcVa) gUfsHcVa = mapPageSlice(kUfsHcPhys, 0x3000u, true, &gUfsHcMap);
+    if (!gUfsGccVa) gUfsGccVa = mapPageSlice(kUfsGccPhys, 0x1000u, true, &gUfsGccMap);
+    return gUfsHcVa != nullptr && gUfsGccVa != nullptr;
+}
+
+bool ufsWaitMask(uint32_t off, uint32_t mask, uint32_t want, uint32_t limitUs) {
+    const uint64_t t0 = qtimerTicks();
+    const uint64_t lim = (static_cast<uint64_t>(limitUs) * 96ull + 4ull) / 5ull;
+    while ((rd32(gUfsHcVa, off) & mask) != want) {
+        if ((qtimerTicks() - t0) > lim) return (rd32(gUfsHcVa, off) & mask) == want;
+    }
+    return true;
+}
+
+int ufsUicCmd(uint32_t cmd, uint32_t arg1) {
+    if (!(rd32(gUfsHcVa, 0x30u) & 8u)) return -1; // HCS.UCRDY
+    wr32(gUfsHcVa, 0x20u, (1u << 10) | (1u << 6) | (1u << 5)); // IS clear
+    wr32(gUfsHcVa, 0x94u, arg1);
+    wr32(gUfsHcVa, 0x98u, 0u);
+    wr32(gUfsHcVa, 0x9cu, 0u);
+    wr32(gUfsHcVa, 0x90u, cmd);
+    if (!ufsWaitMask(0x20u, 1u << 10, 1u << 10, 100000u)) return -2;
+    return (rd32(gUfsHcVa, 0x98u) & 0xffu) != 0u ? -3 : 0;
+}
+
+int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
+    const int rc = ufsUicCmd(cmd, 0u);
+    if (rc != 0) return rc;
+    if (!ufsWaitMask(0x20u, doneBit, doneBit, 100000u)) return -4;
+    const uint32_t mode = (rd32(gUfsHcVa, 0x30u) >> 8) & 7u;
+    wr32(gUfsHcVa, 0x20u, (1u << 10) | doneBit);
+    return mode <= 1u ? 0 : -5;
+}
+
+int ufsPark(int mode) {
+    if (mode <= 0 || !gUfsHcVa || (mode >= 2 && !gUfsGccVa)) return 1;
+    if (gUfsState.parked) return -10;
+    if (rd32(gUfsHcVa, 0x58u) != 0u) return -11;          // UTRLDBR busy
+    if ((rd32(gUfsHcVa, 0x30u) & 0xbu) != 0xbu) return -12; // HCS link not ready
+    gUfsState.ie = rd32(gUfsHcVa, 0x24u);
+    gUfsState.ahit = rd32(gUfsHcVa, 0x18u);
+    wr32(gUfsHcVa, 0x24u, 0u);
+    if (gUfsState.ahit != 0u) {
+        wr32(gUfsHcVa, 0x18u, 0u);
+        const uint64_t t0 = qtimerTicks();
+        while (rd32(gUfsHcVa, 0x2700u) != rd32(gUfsHcVa, 0x270cu) &&
+               (qtimerTicks() - t0) < 19200ull * 20ull) {}
+        spinUs(50u);
+    }
+    const int rc = ufsHibernate(0x17u /* DME_HIBERNATE_ENTER */, 1u << 6);
+    if (rc != 0) {
+        if (rc <= -4) (void)ufsHibernate(0x18u, 1u << 5);
+        wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
+        wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+        return rc;
+    }
+    gUfsState.clksGated = false;
+    if (mode >= 2 && gUfsGccVa) {
+        spinUs(110u);
+        wr32(gUfsHcVa, 0xdcu, rd32(gUfsHcVa, 0xdcu) & ~(1u << 26)); // CFG1.DEV_REF_CLK_EN = 0
+        (void)rd32(gUfsHcVa, 0xdcu);
+        for (uint32_t i = 0u; i < kUfsBranchCount; ++i) {
+            const auto &b = kSm8650UfsBranches[i];
+            gUfsState.cbcr[i] = rd32(gUfsGccVa, b.cbcr);
+            if (b.mux) {
+                gUfsState.mux[i] = rd32(gUfsGccVa, b.mux);
+                wr32(gUfsGccVa, b.mux, (gUfsState.mux[i] & ~3u) | 2u);
+            }
+            wr32(gUfsGccVa, b.cbcr, gUfsState.cbcr[i] & ~1u);
+        }
+        (void)rd32(gUfsGccVa, 0x024u);
+        gUfsState.clksGated = true;
+    }
+    gUfsState.parked = true;
+    return 0;
+}
+
+int ufsUnpark() {
+    if (!gUfsState.parked) return 1;
+    if (gUfsState.clksGated && gUfsGccVa) {
+        for (uint32_t i = kUfsBranchCount; i-- > 0u;) {
+            const auto &b = kSm8650UfsBranches[i];
+            wr32(gUfsGccVa, b.cbcr, gUfsState.cbcr[i]);
+            if (b.mux) {
+                wr32(gUfsGccVa, b.mux, gUfsState.mux[i]);
+            } else if (gUfsState.cbcr[i] & 1u) {
+                const uint64_t t0 = qtimerTicks();
+                while ((rd32(gUfsGccVa, b.cbcr) >> 31) != 0u &&
+                       (qtimerTicks() - t0) < 19200ull) {}
+            }
+        }
+        spinUs(5u);
+        wr32(gUfsHcVa, 0xdcu, rd32(gUfsHcVa, 0xdcu) | (1u << 26));
+        (void)rd32(gUfsHcVa, 0xdcu);
+        spinUs(60u);
+    }
+    gUfsState.parked = false;
+    gUfsState.clksGated = false;
+    int rc = 0;
+    for (uint32_t n = 0u; n < 3u; ++n) {
+        if (n) spinUs(1000u);
+        rc = ufsHibernate(0x18u /* DME_HIBERNATE_EXIT */, 1u << 5);
+        if (rc == 0) break;
+    }
+    wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
+    wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+    gUfsLinkAfter = rd32(gUfsHcVa, 0x30u);
+    if (rc == 0 && (gUfsLinkAfter & 0xbu) != 0xbu) rc = -6;
+    return rc;
+}
+
+void tcsSetsOff() {
+    if (!gRpmhReady || !gRscVa) return;
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
+        wr32(gRscVa, kRscTcs + l.tcs_stride * t + l.cmd_enable, 0u);
+    }
+}
+
+int tcsSetsWrite(const SleepVoteTable &table) {
+    if (!gRpmhReady || !gRscVa || table.count == 0u) return 0;
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t t = 0u; t < kActiveSets; ++t) {
+        const uint32_t at = kRscTcs + l.tcs_stride * t;
+        if (rd32(gRscVa, at + l.cmd_enable) != 0u && (rd32(gRscVa, at + l.status) & 1u) == 0u) {
+            return -16; // active TCS busy
+        }
+    }
+    tcsSetsOff();
+    for (uint32_t t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
+        wr32(gRscVa, kRscTcs + l.tcs_stride * t + l.wait_for_cmpl, 0u);
+    }
+    for (uint32_t i = 0u; i < table.count; ++i) {
+        for (uint32_t wake = 0u; wake < 2u; ++wake) {
+            const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (i / kPerSet);
+            const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (i % kPerSet);
+            wr32(gRscVa, cmd + l.cmd_msgid, kMsgWrite | (wake ? kMsgAnswer : 0u));
+            wr32(gRscVa, cmd + l.cmd_addr, table.v[i].addr);
+            wr32(gRscVa, cmd + l.cmd_data, wake ? table.v[i].wakeVal : table.v[i].sleepVal);
+        }
+    }
+    for (uint32_t t = 0u; t < kSetsEach; ++t) {
+        const uint32_t have = table.count > kPerSet * t ? table.count - kPerSet * t : 0u;
+        const uint32_t mask = have >= kPerSet ? 0xffffu : (have ? ((1u << have) - 1u) : 0u);
+        wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.wait_for_cmpl, mask);
+        wr32(gRscVa, kRscTcs + l.tcs_stride * (kSleepSet + t) + l.cmd_enable, mask);
+        wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.cmd_enable, mask);
+    }
+    return static_cast<int>(table.count);
+}
+
+int sleepDepthSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gSleepDepth, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3) return EINVAL;
+    if (val >= 1) {
+        // Depth 1..3 powers down cpu0 (local-timer-stop), so arm PMIC0 PON hardware wake IRQ 513.
+        if (!ensurePmicIrqInited()) return ENODEV;
+        (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
+        __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
+    }
+    const int rc = armcpu_sleep_psci_control(1, kSleepStates[val]);
+    if (rc < 0) return EIO;
+    __atomic_store_n(&gSleepDepth, val, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int sleepWakeAfterSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = static_cast<int>(armcpu_sleep_wake_after(0, 0u));
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 86400) return EINVAL;
+    (void)armcpu_sleep_wake_after(1, static_cast<uint32_t>(val));
+    return 0;
+}
+
+int sleepWakeIrqSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gSleepWakeIrq, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    const uint32_t spi = (val == 1) ? kWakeSpiPmic : ((val == 2) ? kWakeSpiTlmm : 0u);
+    (void)armcpu_sleep_force_wake_spi(1, spi);
+    __atomic_store_n(&gSleepWakeIrq, val, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int sleepRpmhSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return EINVAL; // the higher tiers stop the Pogo keyboard (QUP1) and the cx/mx regulators
+    __atomic_store_n(&gSleepRpmhMode, val, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int sleepUfsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gSleepUfsMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&gSleepUfsMode, val, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int lpmSubsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    static constexpr struct { const char *name; uint16_t host; uint16_t item; } kSubs[5] = {
+        {"wpss", 13u, 605u}, {"adsp", 2u, 606u}, {"adsp-isl", 2u, 613u}, {"soccp", 19u, 607u}, {"apss", 0xffffu, 631u},
+    };
+    char buf[512];
+    size_t pos = 0u;
+    const uint64_t rscWake = (gRpmhReady && gRscVa)
+        ? ((static_cast<uint64_t>(rd32(gRscVa, kRscCtlDataHi)) << 32) | rd32(gRscVa, kRscCtlDataLo))
+        : 0ull;
+    int n = snprintf(buf, sizeof(buf),
+                     "ufs=(mode=%d park=%d unpark=%d hcs=%#x) adsp_wait=%ums(m=%#x) wake_known=%u rsc_wake=%#llx",
+                     __atomic_load_n(&gSleepUfsMode, __ATOMIC_RELAXED),
+                     gUfsParkRc, gUfsUnparkRc, gUfsLinkAfter,
+                     gAdspWaitMs, gAdspAwakeMask, gWakeKnownCount,
+                     static_cast<unsigned long long>(rscWake));
+    if (n > 0) pos = static_cast<size_t>(n);
+    for (const auto &s : kSubs) {
+        uint32_t w[8] = {};
+        if (!tb710fu_adsp_smem_peek || tb710fu_adsp_smem_peek(s.host, s.item, w, 8u) <= 0) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, " %s=na", s.name);
+        } else {
+            const uint64_t in = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
+            const uint64_t out = static_cast<uint64_t>(w[4]) | (static_cast<uint64_t>(w[5]) << 32);
+            const uint64_t acc = static_cast<uint64_t>(w[6]) | (static_cast<uint64_t>(w[7]) << 32);
+            n = snprintf(buf + pos, sizeof(buf) - pos, " %s=%u(%llums,%s)",
+                         s.name, w[1], static_cast<unsigned long long>(acc / 19200ull),
+                         in > out ? "slp" : "up");
+        }
+        if (n <= 0 || pos + static_cast<size_t>(n) >= sizeof(buf)) break;
+        pos += static_cast<size_t>(n);
+    }
+    return SYSCTL_OUT(req, buf, pos + 1u);
+}
+
+int pmicAlarmTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gAlarmTestRc, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3600) return EINVAL;
+    if (!ensurePmicIrqInited()) return ENODEV;
+    const int rc = spmiAlarmSet(static_cast<uint32_t>(val));
+    __atomic_store_n(&gAlarmTestRc, rc, __ATOMIC_RELEASE);
+    return rc == 0 ? 0 : EIO;
+}
+
+int sleepPsciRawSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    uint32_t val = armcpu_sleep_deep[0];
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0u) {
+        if (!ensurePmicIrqInited()) return ENODEV;
+        (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
+        __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
+    }
+    const int rc = armcpu_sleep_psci_control(1, val);
+    return rc < 0 ? EIO : 0;
+}
+
+int usbProbeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char buf[160];
+    if (!req->newptr) {
+        if (tb710fu_battery_usb_probe_status) {
+            const size_t n = tb710fu_battery_usb_probe_status(buf, sizeof(buf));
+            return SYSCTL_OUT(req, buf, n + 1u);
+        }
+        snprintf(buf, sizeof(buf), "no-battery");
+        return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+    }
+    if (!tb710fu_battery_usb_probe) return ENODEV;
+    if (req->newlen == 0u || req->newlen >= sizeof(buf)) return EINVAL;
+    const int err = SYSCTL_IN(req, buf, req->newlen);
+    if (err) return err;
+    buf[req->newlen] = '\0';
+    char *p = buf, *end = nullptr;
+    const unsigned long op = strtoul(p, &end, 0);
+    if (end == p) return EINVAL;
+    p = end;
+    const unsigned long prop = strtoul(p, &end, 0);
+    if (end == p) return EINVAL;
+    p = end;
+    const unsigned long val = strtoul(p, &end, 0);
+    const int rc = tb710fu_battery_usb_probe(static_cast<uint32_t>(op),
+                                             static_cast<uint32_t>(prop),
+                                             static_cast<uint32_t>(val));
+    return rc == 0 ? 0 : EIO;
+}
+
+int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    SocMode now[3] = {};
+    readSocModes(now);
+    const bool ready = ensureRpmhInited();
+    const bool pmicRdy = ensurePmicIrqInited();
+    const uint32_t st513 = armcpu_gic_spi_status(kWakeSpiPmic);
+    const uint32_t st240 = armcpu_gic_spi_status(kWakeSpiTlmm);
+    char buf[768];
+    const int len = snprintf(
+        buf, sizeof(buf),
+        "depth=%d psci=%#x wake_s=%u wirq=%d rpmh=%d(rdy=%u bus=%u rail=%u rc=%d osi=%d) "
+        "pmic=(rdy=%u att=%d rb=%#x irqs=%u k=%u a=%u f=%u/%u st=%u key=%d/%d alm=%d/%u/%d w=%u pdc=%#x) "
+        "spi513=%u spi240=%u deep=(att=%u pd=%u inl=%u err=%u rc=%#x tickref=%u src=%u) "
+        "aosd=%u(%llums) cxsd=%u(%llums) ddr=%u(%llums) "
+        "delta=(aosd+%u cxsd+%u ddr+%u)",
+        __atomic_load_n(&gSleepDepth, __ATOMIC_RELAXED),
+        armcpu_sleep_deep[0],
+        armcpu_sleep_wake_after(0, 0u),
+        __atomic_load_n(&gSleepWakeIrq, __ATOMIC_RELAXED),
+        __atomic_load_n(&gSleepRpmhMode, __ATOMIC_RELAXED),
+        ready ? 1u : 0u, gCmdDbFoundBus, gCmdDbFoundRail,
+        __atomic_load_n(&gLastVotesRc, __ATOMIC_RELAXED),
+        __atomic_load_n(&gLastOsiRc, __ATOMIC_RELAXED),
+        pmicRdy ? 1u : 0u, static_cast<int>(gPmicAttachRc), gPmicSpiRb,
+        gPmicIrqs, gPmicKeyHits, gPmicAlarmHits, gPmicForeign, gPmicForeignLast, gPmicStorm,
+        gPmicKey.apid, gPmicKey.rc, gPmicAlarm.apid, gPmicAlarm.owner, gPmicAlarm.rc,
+        __atomic_load_n(&gPmicWakeReason, __ATOMIC_RELAXED), gPdcVer,
+        st513, st240,
+        armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3],
+        armcpu_sleep_deep[4], armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7],
+        now[0].count, static_cast<unsigned long long>(now[0].accum / 19200ull),
+        now[1].count, static_cast<unsigned long long>(now[1].accum / 19200ull),
+        now[2].count, static_cast<unsigned long long>(now[2].accum / 19200ull),
+        gHaveDelta ? (gAfter[0].count - gBefore[0].count) : 0u,
+        gHaveDelta ? (gAfter[1].count - gBefore[1].count) : 0u,
+        gHaveDelta ? (gAfter[2].count - gBefore[2].count) : 0u);
+    if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, static_cast<size_t>(len) + 1u);
+}
+
+int ddrStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    if (!ensureStatsMapped()) return ENODEV;
+    char buf[512];
+    size_t pos = 0u;
+    for (uint32_t off = 0x100u; off < 0x200u && pos + 36u < sizeof(buf); off += 0x10u) {
+        const uint32_t w0 = rd32(gStatsVa, off);
+        const uint32_t cnt = rd32(gStatsVa, off + 4u);
+        if (w0 == 0u && cnt == 0u) continue;
+        const uint64_t acc = static_cast<uint64_t>(rd32(gStatsVa, off + 8u)) |
+                             (static_cast<uint64_t>(rd32(gStatsVa, off + 12u)) << 32);
+        const int n = snprintf(buf + pos, sizeof(buf) - pos, "%uMHz:%u(%llums) ",
+                               w0 >> 16, cnt, static_cast<unsigned long long>(acc / 19200ull));
+        if (n <= 0) break;
+        pos += static_cast<size_t>(n);
+    }
+    if (pos == 0u) {
+        snprintf(buf, sizeof(buf), "empty");
+        pos = 5u;
+    }
+    return SYSCTL_OUT(req, buf, pos + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_depth,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepDepthSysctl, "I", "SM8650 sleep depth: 0=WFI 1=C4 2=CL-D4 3=CL-E3+RPMh");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_wake_after,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepWakeAfterSysctl, "I", "Auto-wake timer seconds for sleep testing (0=off)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_wake_irq,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepWakeIrqSysctl, "I", "Hardware wake SPI: 0=off 1=PMIC(513) 2=TLMM(240)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_rpmh,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepRpmhSysctl, "I", "RPMh sleep TCS tier: 0=off 1=DDR");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_ufs,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepUfsSysctl, "I", "UFS sleep park: 0=off 1=Hibern8 2=Hibern8+GCC-clocks");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_subs,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, lpmSubsSysctl, "A", "SM8650 SMEM subsystem sleep stats, UFS park and RSC wakeup");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pmic_alarm_test,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, pmicAlarmTestSysctl, "I", "Arm PMK8550 RTC alarm for N seconds while awake (0=off)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_psci_raw,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepPsciRawSysctl, "IU", "Raw PSCI CPU_SUSPEND power_state override");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_usb_probe,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, usbProbeSysctl, "A", "Send/read PMIC-GLINK battmgr property (op prop val)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, lpmStatsSysctl, "A", "SM8650 rpmh-stats aosd/cxsd/ddr and deep sleep state");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, ddrStatsSysctl, "A", "SM8650 live DDR frequency residency from rpmh-stats");
+
+} // namespace
+
+// Called once from registerStandby() after ArmCpu platform sleep is registered.
+// Arms PMIC0 SPI 513 and enables default Cluster-E3 (0x0100c344) deep sleep out of the box.
+extern "C" void tb710fu_lpm_init_boot(void) {
+    int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
+    (void)PE_parse_boot_argn("tb710fu-sleep-depth", &depth, sizeof(depth));
+    if (depth < 0) depth = 0;
+    if (depth > 3) depth = 3;
+    __atomic_store_n(&gSleepDepth, depth, __ATOMIC_RELEASE);
+    if (depth >= 1) {
+        if (ensurePmicIrqInited()) {
+            (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
+            __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
+            (void)armcpu_sleep_psci_control(1, kSleepStates[depth]);
+        } else {
+            __atomic_store_n(&gSleepDepth, 0, __ATOMIC_RELEASE);
+            (void)armcpu_sleep_psci_control(1, 0u);
+        }
+    }
+}
+
+// Blocking PM context (before secondary cores power off): map MMIO windows & cmd-db.
+extern "C" void tb710fu_lpm_before_sleep(void) {
+    (void)ensureStatsMapped();
+    const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
+    if (depth >= 1 || __atomic_load_n(&gSleepWakeIrq, __ATOMIC_ACQUIRE) == 1) {
+        (void)ensurePmicIrqInited();
+    }
+    if (depth >= 3) {
+        (void)ensureRpmhInited();
+    }
+    if (__atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE) >= 1) {
+        (void)ensureUfsMapped();
+    }
+    gAlarmRc = 1;
+    const uint32_t wakeS = armcpu_sleep_wake_after(0, 0u);
+    if (depth >= 1 && wakeS > 0u && gPmicAlarm.rc == 0) {
+        // SM8650 C4/D4/E3 stops the local CNTV timer; use PMK8550 always-on RTC alarm for timed wake.
+        gAlarmRc = spmiAlarmSet(wakeS);
+    }
+    readSocModes(gBefore);
+    gHaveDelta = false;
+}
+
+// Masked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
+extern "C" void tb710fu_lpm_enter_masked(void) {
+    const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
+    const int rpmhMode = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_ACQUIRE);
+    const int ufsMode = __atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE);
+    gLastOsiRc = 0;
+    gLastVotesRc = 0;
+    gVotesActive = 0u;
+    gPmicWakeReason = 0u;
+    gUfsParkRc = 1;
+    gUfsUnparkRc = 1;
+    if (gPmicArmed && gPmicKey.chn) {
+        wr32(gPmicKey.chn, kSpmiIrqClear, 0xffu);
+        (void)spmiWrite8(gPmicKey.chn, 0x14u, gPmicKey.bit);
+    }
+    readSocModes(gBefore);
+    if (ufsMode >= 1) {
+        gUfsParkRc = ufsPark(ufsMode);
+    }
+    bool osiOk = false;
+    if (depth >= 2) {
+        // Match Opd2515SleepPlan.h: toggle 0 -> 1 with bounded retry so Gunyah confirms all
+        // secondary vCPUs are OFF before entering cluster/SoC sleep.
+        int32_t rc = -1;
+        for (uint32_t tries = 0u; tries < 60u; ++tries) {
+            rc = armcpu_sleep_set_osi(0u);
+            if (rc == 0) rc = armcpu_sleep_set_osi(1u);
+            if (rc == 0) break;
+            spinUs(50u);
+        }
+        gLastOsiRc = rc;
+        osiOk = (rc == 0);
+    }
+    if (depth >= 3 && gRpmhReady) {
+        // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
+        rscWriteNextWake(~0ULL);
+        if (rpmhMode >= 1 && osiOk) {
+            // Wait briefly for ADSP to rest before dropping bus/rail votes (prevents ADSP hang).
+            const bool adspRest = (rpmhMode >= 2) ? waitAdspRest() : true;
+            // Never drop main CX/MX rails if UFS park was requested and failed.
+            const bool ufsOk = (rpmhMode < 3) || (ufsMode == 0) || (gUfsParkRc == 0);
+            if (!tb710fu_deep_ddr_idle()) {
+                gLastVotesRc = -112; // the GPU or an external display still reads the DDR
+            } else if (adspRest && ufsOk) {
+                SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
+                                    : (rpmhMode == 2 ? gBusTable : gDdrTable);
+                snapshotWakeVotes(tbl);
+                const int rc = tcsSetsWrite(tbl);
+                gLastVotesRc = rc;
+                if (rc > 0) gVotesActive = 1u;
+            } else {
+                gLastVotesRc = !adspRest ? -110 : -111;
+            }
+        }
+    }
+}
+
+// Called from checkStandbyPower(513) on PMIC0 SPMI arbiter wake IRQ.
+// Returns 1=power key, 2=RTC alarm, 0=spurious/foreign.
+extern "C" int tb710fu_lpm_pmic_should_wake(void) {
+    if (!gPmicArmed) return 0;
+    if (gPmicKey.chn) {
+        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        if (st & gPmicKey.bit) {
+            wr32(gPmicKey.chn, kSpmiIrqClear, st);
+            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
+            gPmicWakeReason = 1u;
+            return 1;
+        }
+        if (st) {
+            wr32(gPmicKey.chn, kSpmiIrqClear, st);
+            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
+        }
+    }
+    if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
+        const uint32_t st = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
+        if (st & gPmicAlarm.bit) {
+            spmiAlarmOff();
+            gPmicWakeReason = 2u;
+            return 2;
+        }
+    }
+    dropForeign();
+    return 0;
+}
+
+// Masked boot-core context right after wake (inline or reset-vector sleepDeepFinish).
+extern "C" void tb710fu_lpm_exit_masked(void) {
+    if (gAlarmRc == 0) {
+        spmiAlarmOff();
+        gAlarmRc = 1;
+    }
+    if (gPmicArmed && gPmicKey.chn) {
+        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        if (st) {
+            wr32(gPmicKey.chn, kSpmiIrqClear, st);
+            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
+        }
+    }
+    if (gVotesActive) {
+        tcsSetsOff();
+        gVotesActive = 0u;
+    }
+    if (gUfsState.parked) {
+        gUfsUnparkRc = ufsUnpark();
+    }
+    readSocModes(gAfter);
+    gHaveDelta = true;
+}
+
+// Clear one-shot wake_after timer on resume so test timers never loop dark-wake forever.
+extern "C" void tb710fu_lpm_after_wake(void) {
+    if (armcpu_sleep_wake_after(0, 0u) != 0u) {
+        (void)armcpu_sleep_wake_after(1, 0u);
+    }
+}

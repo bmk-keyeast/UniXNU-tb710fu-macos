@@ -2,8 +2,6 @@
 #ifndef TB710FU_GOP_PANEL_POWER_H
 #define TB710FU_GOP_PANEL_POWER_H
 
-#include <stdint.h>
-
 // All operations are serialized with the refresh-rate path by the DSI lock.
 // A timeout may follow a successful transfer. Always send Display On after
 // attempting Display Off and only commit a resume after acknowledgement.
@@ -12,6 +10,7 @@ struct Tb710fuPanelPower {
     bool pendingOn;
 
     bool canSwitch() const { return !sleeping && !pendingOn; }
+    bool needsWakeRetry() const { return !sleeping && pendingOn; }
 
     template <typename Send, typename Quiet>
     unsigned suspend(Send send, Quiet quiet) {
@@ -21,15 +20,16 @@ struct Tb710fuPanelPower {
         return send(0x28u);
     }
 
-    template <typename Send, typename Quiet>
-    unsigned resume(Send send, Quiet quiet) {
+    template <typename Send, typename Quiet, typename Start>
+    unsigned resume(Send send, Quiet quiet, Start start) {
         if (!pendingOn) return 0u;
-        // Calls can come from both the power notifier and the key thread.
-        // Retry a timeout once. The next caller can still retry a failed wake.
+        // The DSI sender bounds its own retries. If the timing engines
+        // needed Display On to start, verify them once more afterwards.
         if (!sleeping) quiet(true);
-        unsigned rc = send(0x29u);
-        if (rc == 5u) rc = send(0x29u);
-        pendingOn = rc != 1u;
+        bool running = start();
+        const unsigned rc = send(0x29u);
+        if (!running && rc == 1u) running = start();
+        pendingOn = !running || rc != 1u;
         sleeping = false;
         quiet(false);
         return rc;
@@ -85,5 +85,4 @@ struct Tb710fuDarkFetch {
         active = false;
     }
 };
-
 #endif

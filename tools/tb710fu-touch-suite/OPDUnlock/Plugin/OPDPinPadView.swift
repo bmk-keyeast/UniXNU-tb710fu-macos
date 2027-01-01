@@ -5,11 +5,12 @@
 // Visual spec aligned with OPDLiquidGlassUI.swift (Boot #117):
 //   - NSAppearance(named: .darkAqua) + .glassEffect(.clear.tint(.black.opacity(0.18)).interactive())
 //   - Zero Emoji, 100% native macOS SF Symbols
-//   - Adaptive physical key diameter >= 13.5 mm across 2.0x / 2.5x / 2.625x HiDPI scales
+//   - Adaptive HiDPI controls with a reserved action bar and compact-size fallback
 //   - Zero-latency Touch Down digit input + auto-verify on pinLength
 //   - One-handed bias (center / left / right), 120 Hz spring shake, live cooldown timer
 //   - Built-in Native Password + Touch QWERTY fallback (zero external keyboard required)
 
+import Accelerate
 import AppKit
 import Combine
 import ImageIO
@@ -21,23 +22,11 @@ enum OPDUnlockMode: String {
     case nativePassword
 }
 
-enum OPDHandedness: String, CaseIterable {
-    case left
-    case center
-    case right
-
-    var symbolName: String {
-        switch self {
-        case .left:   return "arrow.left.to.line"
-        case .center: return "align.horizontal.center.fill"
-        case .right:  return "arrow.right.to.line"
-        }
-    }
-}
-
-struct OPDUnlockStatusModel {
-    var username: String = "macos"
-    var pinEnabled: Bool = true
+struct OPDUnlockStatusModel: Decodable {
+    var ok = false
+    var vaultPresent = false
+    var username: String = ""
+    var pinEnabled: Bool = false
     var pinLength: Int = 4
     var patternEnabled: Bool = false
     var defaultMode: String = "pin"
@@ -49,27 +38,27 @@ struct OPDUnlockStatusModel {
     var forceNativePassword: Bool = false
     var vaultCorrupt: Bool = false
 
-    static func parse(json: String) -> OPDUnlockStatusModel {
-        var m = OPDUnlockStatusModel()
-        guard let data = json.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            m.forceNativePassword = true
-            m.vaultCorrupt = true
-            return m
+    private struct NameHint: Decodable { let username: String }
+
+    static func parse(json: String) -> Self {
+        // Both daemon versions supply the complete status. A framed reply
+        // can still be an error object or lack the current attempt limits.
+        let decoder = JSONDecoder()
+        let data = Data(json.utf8)
+        if !data.contains(0), let status = try? decoder.decode(Self.self, from: data),
+           status.ok, (4...8).contains(status.pinLength),
+           status.failCount >= 0, status.cooldownRemaining >= 0, status.triesUntilNextLock >= 0,
+           !(status.pinEnabled || status.patternEnabled)
+               || (status.vaultPresent && !status.vaultCorrupt && !status.username.isEmpty) {
+            return status
         }
-        if let u = dict["username"] as? String, !u.isEmpty { m.username = u }
-        if let v = dict["pinEnabled"] as? Bool { m.pinEnabled = v }
-        if let v = dict["pinLength"] as? Int, v >= 4 && v <= 8 { m.pinLength = v }
-        if let v = dict["patternEnabled"] as? Bool { m.patternEnabled = v }
-        if let v = dict["defaultMode"] as? String { m.defaultMode = v }
-        if let v = dict["handedness"] as? String { m.handedness = v }
-        if let v = dict["hidePattern"] as? Bool { m.hidePattern = v }
-        if let v = dict["failCount"] as? Int { m.failCount = v }
-        if let v = dict["cooldownRemaining"] as? Int { m.cooldownRemaining = v }
-        if let v = dict["triesUntilNextLock"] as? Int { m.triesUntilNextLock = v }
-        if let v = dict["forceNativePassword"] as? Bool { m.forceNativePassword = v }
-        if let v = dict["vaultCorrupt"] as? Bool { m.vaultCorrupt = v }
-        return m
+        // The existing transport fallback includes a name for the editable
+        // system login form. Do not infer enabled pads from a partial reply.
+        var fallback = Self()
+        fallback.username = (try? decoder.decode(NameHint.self, from: data).username) ?? ""
+        fallback.forceNativePassword = true
+        fallback.vaultCorrupt = true
+        return fallback
     }
 }
 
@@ -100,9 +89,9 @@ private func loadLockscreenBackdrop(_ candidates: [String] = [
         let url = URL(fileURLWithPath: path)
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { continue }
         let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceThumbnailMaxPixelSize: 320,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
@@ -112,7 +101,66 @@ private func loadLockscreenBackdrop(_ candidates: [String] = [
     return nil
 }
 
-// MARK: - 120 Hz Spring Shake Modifier
+// MARK: - 120 Hz interaction path
+
+// Filter the small immutable thumbnail once, away from AppKit. Three 5x5 box
+// passes approximate a 12 pt blur at 1600 pt. Never blur a full-screen layer
+// during unlock, a pad switch, or a drag. Keep the gradient on allocation failure.
+func filteredLockBackdrop(_ image: CGImage) -> CGImage? {
+    let w = image.width, h = image.height
+    guard w >= 5, h >= 5, max(w, h) <= 320 else { return nil }
+    let space = CGColorSpaceCreateDeviceRGB()
+    func bitmap() -> CGContext? {
+        CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    }
+    guard let src = bitmap(), let dst = bitmap(), let a = src.data, let b = dst.data else { return nil }
+    src.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return withExtendedLifetime((src, dst)) {
+        var from = vImage_Buffer(data: a, height: UInt(h), width: UInt(w), rowBytes: src.bytesPerRow)
+        var to = vImage_Buffer(data: b, height: UInt(h), width: UInt(w), rowBytes: dst.bytesPerRow)
+        for _ in 0..<3 {
+            guard vImageBoxConvolve_ARGB8888(&from, &to, nil, 0, 0, 5, 5, nil,
+                                             vImage_Flags(kvImageEdgeExtend)) == kvImageNoError else { return nil }
+            swap(&from, &to)
+        }
+        return dst.makeImage()
+    }
+}
+
+private struct OPDLockBackdrop: View {
+    @State private var image: CGImage?
+
+    var body: some View {
+        GeometryReader { geo in
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .overlay(Color.black.opacity(0.34))
+            } else {
+                LinearGradient(
+                    colors: [Color(red: 0.06, green: 0.09, blue: 0.16), Color(red: 0.02, green: 0.03, blue: 0.07)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+        }
+        .allowsHitTesting(false)
+        .task(priority: .utility) {
+            guard image == nil else { return }
+            let decoded = await SystemBackdrop.shared.image {
+                guard !Task.isCancelled, let thumbnail = loadLockscreenBackdrop() else { return nil }
+                return filteredLockBackdrop(thumbnail)
+            }
+            if !Task.isCancelled { image = decoded }
+        }
+    }
+}
+
+// MARK: - Spring Shake Modifier
 
 struct OPDShakeEffect: GeometryEffect {
     var animatableData: CGFloat
@@ -120,59 +168,6 @@ struct OPDShakeEffect: GeometryEffect {
     func effectValue(size: CGSize) -> ProjectionTransform {
         let dx = sin(animatableData * .pi * 6.0) * 14.0 * (1.0 - min(animatableData, 1.0) * 0.25)
         return ProjectionTransform(CGAffineTransform(translationX: dx, y: 0))
-    }
-}
-
-// MARK: - Zero-Latency Touch-Down Circular Liquid Glass Digit Key
-
-struct OPDPinDigitKey: View {
-    let digit: String
-    let letters: String
-    let diameter: CGFloat
-    let disabled: Bool
-    let onTouchDown: () -> Void
-
-    @State private var isPressed = false
-
-    var body: some View {
-        VStack(spacing: 1) {
-            Text(digit)
-                .font(.system(size: diameter * 0.40, weight: .regular, design: .rounded))
-                .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
-            if !letters.isEmpty {
-                Text(letters)
-                    .font(.system(size: max(9, diameter * 0.125), weight: .semibold, design: .rounded))
-                    .tracking(1.2)
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-        }
-        .frame(width: diameter, height: diameter)
-        .background(
-            Circle().fill(isPressed ? Color.white.opacity(0.28) : Color.clear)
-        )
-        .contentShape(Circle())
-        .glassEffect(.clear.tint(.black.opacity(0.18)).interactive(), in: Circle())
-        .overlay(
-            Circle()
-                .strokeBorder(
-                    Color.white.opacity(isPressed ? 0.65 : 0.22),
-                    lineWidth: isPressed ? 1.5 : 0.75
-                )
-        )
-        .scaleEffect(isPressed ? 0.94 : 1.0)
-        .animation(.easeOut(duration: 0.08), value: isPressed)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !disabled, !isPressed else { return }
-                    isPressed = true
-                    onTouchDown()
-                }
-                .onEnded { _ in
-                    isPressed = false
-                }
-        )
     }
 }
 
@@ -244,7 +239,7 @@ struct OPDLockTouchKeyboard: View {
             }
         }
         .padding(12)
-        .glassEffect(.clear.tint(.black.opacity(0.22)), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .opdLockMaterial(RoundedRectangle(cornerRadius: 22, style: .continuous), tint: .black.opacity(0.22))
     }
 
     @ViewBuilder
@@ -286,15 +281,15 @@ struct OPDUnlockRootView: View {
     let onUpdatePrefs: (String, String, Bool) -> Void
     let onFetchStatus: (@escaping (String) -> Void) -> Void
 
-    @State private var backdrop: NSImage?
-    @State private var now: Date = Date()
     @State private var status: OPDUnlockStatusModel
     @State private var mode: OPDUnlockMode
     @State private var handedness: OPDHandedness
     @State private var hidePattern: Bool
 
     @State private var enteredPin: String = ""
+    @State private var nativeUsername: String = ""
     @State private var nativePassword: String = ""
+    @State private var editingUsername: Bool = false
     @State private var isVerifying: Bool = false
     @State private var isUnlocked: Bool = false
     @State private var isErrorState: Bool = false
@@ -303,7 +298,6 @@ struct OPDUnlockRootView: View {
     @State private var cooldownSec: Int = 0
     @State private var forceNative: Bool = false
 
-    private let clockTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     init(initialStatus: OPDUnlockStatusModel,
          onVerifyPin: @escaping (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void,
@@ -319,6 +313,8 @@ struct OPDUnlockRootView: View {
         self.onFetchStatus = onFetchStatus
 
         _status = State(initialValue: initialStatus)
+        _nativeUsername = State(initialValue: initialStatus.username)
+        _editingUsername = State(initialValue: initialStatus.username.isEmpty)
         _handedness = State(initialValue: OPDHandedness(rawValue: initialStatus.handedness) ?? .center)
         _hidePattern = State(initialValue: initialStatus.hidePattern)
         _cooldownSec = State(initialValue: initialStatus.cooldownRemaining)
@@ -344,35 +340,9 @@ struct OPDUnlockRootView: View {
         _bannerMessage = State(initialValue: initBanner)
     }
 
-    // Effective HiDPI scale (2000 px native short edge / logical short edge pt):
-    // macOS HiDPI 2.0x / 2.5x / 2.625x all report backingScaleFactor == 2.0, so compute from geo.size.
-    private func effectiveScale(for size: CGSize) -> CGFloat {
-        let shortSide = min(size.width, size.height)
-        guard shortSide > 1.0 else { return 2.5 }
-        return max(1.0, min(3.5, 2000.0 / shortSide))
-    }
-
-    // Physical button diameter >= 13.5 mm across 2.0x (92pt), 2.5x (76pt), 2.625x (74pt)
-    private func keyDiameter(for size: CGSize) -> CGFloat {
-        let isLandscape = size.width > size.height
-        let physicalTarget = max(74.0, min(94.0, 188.0 / effectiveScale(for: size)))
-        if isLandscape {
-            return min(physicalTarget, max(72.0, (size.height - 230.0) / 4.8))
-        }
-        return min(physicalTarget, max(74.0, (size.width - 120.0) / 3.9))
-    }
-
-    private var dateFormatter: DateFormatter {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 EEEE"
-        return f
-    }
-
-    private var timeFormatter: DateFormatter {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
+    private func clearPartialInput() {
+        enteredPin = ""
+        nativePassword = ""
     }
 
     private func triggerErrorShake(_ msg: String) {
@@ -431,10 +401,17 @@ struct OPDUnlockRootView: View {
     }
 
     private func submitNativePassword() {
+        let trimmedUser = nativeUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetUser = trimmedUser.isEmpty ? status.username : trimmedUser
+        if targetUser.isEmpty {
+            editingUsername = true
+            triggerErrorShake("请先输入 macOS 用户名")
+            return
+        }
         guard !isVerifying, !nativePassword.isEmpty else { return }
         isVerifying = true
         let pw = nativePassword
-        onVerifyNative(status.username, pw) { ok, _, _, _, _, _ in
+        onVerifyNative(targetUser, pw) { ok, _, _, _, _, _ in
             isVerifying = false
             if ok {
                 isUnlocked = true
@@ -482,145 +459,48 @@ struct OPDUnlockRootView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
-            let btnDia = keyDiameter(for: geo.size)
-            let keyGap: CGFloat = isLandscape ? 16 : 20
+            let layout = OPDLockLayout(size: geo.size, hand: handedness, keyboard: mode == .nativePassword)
 
             ZStack {
-                // Backdrop wallpaper + dark scrim for 1:1 clear Liquid Glass contrast
-                if let img = backdrop {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                        .blur(radius: 14)
-                        .overlay(Color.black.opacity(0.34))
-                } else {
-                    LinearGradient(
-                        colors: [Color(red: 0.06, green: 0.09, blue: 0.16), Color(red: 0.02, green: 0.03, blue: 0.07)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                }
+                OPDLockBackdrop()
 
-                // Foreground content
-                if isLandscape {
-                    landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                } else {
-                    portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                OPDLockFace(layout: layout) {
+                    OPDLockClock(compact: layout.twoColumns,
+                                 caption: nativeUsername.isEmpty ? status.username : nativeUsername,
+                                 symbol: isUnlocked ? "lock.open.fill" : "lock.fill")
+                } pad: {
+                    unlockCluster(layout: layout)
+                        .id(geo.size)
+                        .disabled(isVerifying || isUnlocked)
+                } actions: {
+                    bottomActionBar.disabled(isVerifying || isUnlocked)
+                }
+                .onChange(of: geo.size) { old, new in
+                    if old.width != new.width || old.height != new.height { clearPartialInput() }
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
-        .task {
-            guard backdrop == nil else { return }
-            let image = await Task.detached(priority: .utility) {
-                await SystemBackdrop.shared.image { loadLockscreenBackdrop() }
-            }.value
-            if !Task.isCancelled, let image {
-                backdrop = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-            }
+        .environment(\.opdLockStaticMaterial, true)
+        .onChange(of: mode) { _, _ in clearPartialInput() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            clearPartialInput()
         }
-        .onReceive(clockTimer) { t in
-            now = t
-            if cooldownSec > 0 {
+        .onDisappear { clearPartialInput() }
+        // The service owns attempt limits. Only update countdown text while needed.
+        .task(id: cooldownSec > 0) {
+            while cooldownSec > 0 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled, cooldownSec > 0 else { return }
                 cooldownSec -= 1
-                if cooldownSec > 0 {
-                    bannerMessage = "已锁定，请 \(cooldownSec) 秒后重试"
-                } else {
-                    bannerMessage = ""
-                }
+                if cooldownSec == 0 { bannerMessage = "" }
             }
         }
     }
 
     @ViewBuilder
-    private func portraitLayout(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            clockHeader(compact: false)
-                .padding(.top, max(44, geo.size.height * 0.055))
-
-            Spacer(minLength: 14)
-
-            HStack(spacing: 0) {
-                if handedness == .right { Spacer(minLength: 0) }
-                if handedness == .center { Spacer(minLength: 0) }
-
-                unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
-
-                if handedness == .center { Spacer(minLength: 0) }
-                if handedness == .left { Spacer(minLength: 0) }
-            }
-            .padding(.horizontal, handedness == .center ? 24 : 30)
-
-            Spacer(minLength: 18)
-
-            bottomActionBar
-                .padding(.bottom, max(28, geo.size.height * 0.035))
-        }
-    }
-
-    @ViewBuilder
-    private func landscapeLayout(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 16)
-            HStack(alignment: .center, spacing: 28) {
-                if handedness == .right {
-                    clockHeader(compact: true)
-                        .frame(maxWidth: geo.size.width * 0.42)
-                    Spacer(minLength: 12)
-                    unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                        .padding(.trailing, 32)
-                } else if handedness == .left {
-                    unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                        .padding(.leading, 32)
-                    Spacer(minLength: 12)
-                    clockHeader(compact: true)
-                        .frame(maxWidth: geo.size.width * 0.42)
-                } else {
-                    clockHeader(compact: true)
-                        .frame(maxWidth: geo.size.width * 0.36)
-                    unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                }
-            }
-            .padding(.horizontal, 28)
-            Spacer(minLength: 12)
-            bottomActionBar
-                .padding(.bottom, 22)
-        }
-    }
-
-    @ViewBuilder
-    private func clockHeader(compact: Bool) -> some View {
-        VStack(spacing: compact ? 6 : 8) {
-            Text(dateFormatter.string(from: now))
-                .font(.system(size: compact ? 18 : 20, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.92))
-                .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
-
-            Text(timeFormatter.string(from: now))
-                .font(.system(size: compact ? 68 : 82, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
-
-            HStack(spacing: 8) {
-                Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(status.username)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
-            }
-            .foregroundStyle(.white.opacity(0.92))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
-        }
-    }
-
-    @ViewBuilder
-    private func unlockCluster(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
+    private func unlockCluster(layout: OPDLockLayout) -> some View {
         VStack(spacing: 16) {
             // Status / Cooldown / Error Pill
             if !bannerMessage.isEmpty || cooldownSec > 0 {
@@ -635,7 +515,7 @@ struct OPDUnlockRootView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .glassEffect(.clear.tint(Color.red.opacity(0.32)), in: Capsule())
+                .opdLockMaterial(Capsule(), tint: .red.opacity(0.32), base: .red.opacity(0.26))
                 .transition(.opacity)
             }
 
@@ -653,14 +533,14 @@ struct OPDUnlockRootView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 24)
-                .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .opdLockMaterial(RoundedRectangle(cornerRadius: 24, style: .continuous), tint: .black.opacity(0.18))
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
             } else if mode == .pin {
-                pinPadContent(btnDia: btnDia, keyGap: keyGap)
+                pinPadContent(btnDia: layout.diameter, keyGap: layout.gap)
             } else if mode == .pattern {
-                patternContent(geo: geo)
+                patternContent(gridSz: layout.grid)
             } else {
-                nativePasswordContent(geo: geo)
+                nativePasswordContent(cardW: layout.keyboardWidth)
             }
         }
         .modifier(OPDShakeEffect(animatableData: shakeTrigger))
@@ -692,78 +572,44 @@ struct OPDUnlockRootView: View {
             }
             .padding(.bottom, 4)
 
-            let rows: [[(String, String)]] = [
-                [("1", ""), ("2", "ABC"), ("3", "DEF")],
-                [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
-                [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
-            ]
-
-            VStack(spacing: keyGap) {
-                ForEach(0..<3, id: \.self) { r in
-                    HStack(spacing: keyGap) {
-                        ForEach(0..<3, id: \.self) { c in
-                            let item = rows[r][c]
-                            OPDPinDigitKey(
-                                digit: item.0,
-                                letters: item.1,
-                                diameter: btnDia,
-                                disabled: isVerifying || cooldownSec > 0 || forceNative
-                            ) {
-                                handleDigit(item.0)
-                            }
-                        }
+            OPDPinSurface(diameter: btnDia, gap: keyGap,
+                          disabled: isVerifying || cooldownSec > 0 || forceNative,
+                          onDigit: { handleDigit($0) }) {
+                if status.patternEnabled {
+                    iconCircleKey(symbol: "point.3.connected.trianglepath.dotted", label: "手势解锁", diameter: btnDia) {
+                        enteredPin = ""
+                        mode = .pattern
                     }
+                } else {
+                    Color.clear.frame(width: btnDia, height: btnDia)
                 }
-                // Bottom row: [Switch Pattern / Clear] [0] [Delete]
-                HStack(spacing: keyGap) {
-                    if status.patternEnabled {
-                        iconCircleKey(symbol: "point.3.connected.trianglepath.dotted", diameter: btnDia) {
-                            enteredPin = ""
-                            mode = .pattern
-                        }
-                    } else {
-                        Color.clear.frame(width: btnDia, height: btnDia)
-                    }
-
-                    OPDPinDigitKey(
-                        digit: "0",
-                        letters: "",
-                        diameter: btnDia,
-                        disabled: isVerifying || cooldownSec > 0 || forceNative
-                    ) {
-                        handleDigit("0")
-                    }
-
-                    iconCircleKey(symbol: "delete.left", diameter: btnDia) {
-                        if !enteredPin.isEmpty { enteredPin.removeLast() }
-                    }
-                    .opacity(enteredPin.isEmpty ? 0.45 : 1.0)
+            } trailing: {
+                iconCircleKey(symbol: "delete.left", label: "退格", diameter: btnDia) {
+                    if !enteredPin.isEmpty { enteredPin.removeLast() }
                 }
+                .opacity(enteredPin.isEmpty ? 0.45 : 1.0)
             }
         }
     }
 
     @ViewBuilder
-    private func iconCircleKey(symbol: String, diameter: CGFloat, action: @escaping () -> Void) -> some View {
+    private func iconCircleKey(symbol: String, label: String, diameter: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: diameter * 0.28, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: diameter, height: diameter)
                 .contentShape(Circle())
-                .glassEffect(.clear.tint(.black.opacity(0.18)).interactive(), in: Circle())
+                .opdLockMaterial(Circle(), interactive: true)
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .accessibilityLabel(label)
     }
 
     @ViewBuilder
-    private func patternContent(geo: GeometryProxy) -> some View {
-        let isLandscape = geo.size.width > geo.size.height
-        let physicalGrid = max(280.0, min(336.0, 670.0 / effectiveScale(for: geo.size)))
-        let gridSz = isLandscape ? min(physicalGrid, geo.size.height - 230.0) : min(physicalGrid, geo.size.width - 76.0)
-
+    private func patternContent(gridSz: CGFloat) -> some View {
         VStack(spacing: 14) {
             Text(hidePattern ? "绘制手势（隐私模式）" : "绘制手势解锁")
                 .font(.system(size: 16, weight: .medium, design: .rounded))
@@ -777,41 +623,68 @@ struct OPDUnlockRootView: View {
             ) { nodes in
                 submitPattern(nodes)
             }
+            .id(handedness)
             .padding(14)
-            .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 32, style: .continuous))
+            .opdLockMaterial(RoundedRectangle(cornerRadius: 32, style: .continuous))
         }
     }
 
     @ViewBuilder
-    private func nativePasswordContent(geo: GeometryProxy) -> some View {
-        let cardW = min(geo.size.width - 48, 520.0)
+    private func nativePasswordContent(cardW: CGFloat) -> some View {
         VStack(spacing: 14) {
             HStack(spacing: 10) {
-                Image(systemName: "key.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                SecureField("输入 macOS 登录密码", text: $nativePassword)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.white)
-                    .onSubmit { submitNativePassword() }
-                Button(action: submitNativePassword) {
-                    Image(systemName: "arrow.right.circle.fill")
+                Button {
+                    editingUsername.toggle()
+                } label: {
+                    Image(systemName: editingUsername ? "person.fill" : "key.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .accessibilityLabel(editingUsername ? "切换输入密码" : "切换编辑用户名")
+                if editingUsername {
+                    TextField("输入 macOS 用户名", text: $nativeUsername)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.white)
+                        .onSubmit { editingUsername = false }
+                } else {
+                    SecureField("输入 macOS 登录密码", text: $nativePassword)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.white)
+                        .onSubmit { submitNativePassword() }
+                }
+                Button(action: {
+                    if editingUsername {
+                        editingUsername = false
+                    } else {
+                        submitNativePassword()
+                    }
+                }) {
+                    Image(systemName: editingUsername ? "checkmark.circle.fill" : "arrow.right.circle.fill")
                         .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .disabled(nativePassword.isEmpty || isVerifying)
+                .disabled(editingUsername ? nativeUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : (nativePassword.isEmpty || isVerifying))
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
             .frame(width: min(cardW, 380))
-            .glassEffect(.clear.tint(.black.opacity(0.22)), in: Capsule())
+            .opdLockMaterial(Capsule(), tint: .black.opacity(0.22))
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1.0))
 
-            OPDLockTouchKeyboard(text: $nativePassword) {
-                submitNativePassword()
+            OPDLockTouchKeyboard(text: editingUsername ? $nativeUsername : $nativePassword) {
+                if editingUsername {
+                    editingUsername = false
+                } else {
+                    submitNativePassword()
+                }
             }
             .frame(width: cardW)
         }
@@ -836,29 +709,10 @@ struct OPDUnlockRootView: View {
 
             // One-handed bias switcher (only for PIN / Pattern)
             if mode != .nativePassword {
-                HStack(spacing: 2) {
-                    ForEach(OPDHandedness.allCases, id: \.self) { h in
-                        Button(action: {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                handedness = h
-                            }
-                            onUpdatePrefs(mode == .pattern ? "pattern" : "pin", h.rawValue, hidePattern)
-                        }) {
-                            Image(systemName: h.symbolName)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(handedness == h ? .black : .white.opacity(0.88))
-                                .frame(width: 36, height: 32)
-                                .background(
-                                    Capsule().fill(handedness == h ? Color.white.opacity(0.92) : Color.clear)
-                                )
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                    }
+                OPDHandSelector(selection: handedness) { hand in
+                    handedness = hand
+                    onUpdatePrefs(mode == .pattern ? "pattern" : "pin", hand.rawValue, hidePattern)
                 }
-                .padding(4)
-                .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
             }
 
             // Always-available "使用系统密码" / return button
@@ -890,9 +744,9 @@ struct OPDUnlockRootView: View {
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(minHeight: 44)
             .contentShape(Capsule())
-            .glassEffect(.clear.tint(.black.opacity(0.18)).interactive(), in: Capsule())
+            .opdLockMaterial(Capsule(), interactive: true, tint: .black.opacity(0.18))
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
         }
         .buttonStyle(.plain)
@@ -902,8 +756,27 @@ struct OPDUnlockRootView: View {
 
 // MARK: - C Entrypoint for OPDUnlockMechanism.mm
 
+// Allocate only the SwiftUI host while the daemon reads the current status.
+// A fresh host per invocation has no view, input handlers or cached account state.
+private typealias OPDUnlockHost = NSHostingView<OPDUnlockRootView?>
+
+private func makeUnlockHost() -> OPDUnlockHost {
+    let host = OPDUnlockHost(rootView: nil)
+    // The borderless window always sets the frame. Intrinsic size and min/max
+    // constraints would cause extra measurements on each change of input page.
+    host.sizingOptions = []
+    host.appearance = NSAppearance(named: .darkAqua)
+    return host
+}
+
+@_cdecl("OPDPrepareUnlockHost")
+public func OPDPrepareUnlockHost() -> Unmanaged<NSView> {
+    Unmanaged.passRetained(makeUnlockHost())
+}
+
 @_cdecl("OPDCreateUnlockRootView")
 public func OPDCreateUnlockRootView(
+    _ preparedHost: NSView?,
     _ initialStatusJson: NSString,
     _ onVerifyPin: @escaping @convention(block) (NSString, @escaping @convention(block) (ObjCBool, NSString?, UInt32, UInt32, UInt32, ObjCBool) -> Void) -> Void,
     _ onVerifyPattern: @escaping @convention(block) (NSString, @escaping @convention(block) (ObjCBool, NSString?, UInt32, UInt32, UInt32, ObjCBool) -> Void) -> Void,
@@ -938,7 +811,7 @@ public func OPDCreateUnlockRootView(
             }
         }
     )
-    let hv = NSHostingView(rootView: root)
-    hv.appearance = NSAppearance(named: .darkAqua)
+    let hv = (preparedHost as? OPDUnlockHost) ?? makeUnlockHost()
+    hv.rootView = root
     return Unmanaged.passRetained(hv)
 }

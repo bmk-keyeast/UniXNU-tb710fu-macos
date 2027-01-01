@@ -14,7 +14,45 @@ static uint32_t take(uint8_t *out, uint32_t n) {
     return n;
 }
 
+static void reopenMidFrame() {
+    Tb710fuBtVscShim s = {};
+    using Bytes = std::vector<uint8_t>;
+    const Bytes next{4, 14, 4, 1, 5, 0x20, 0};
+    // Include all three IBS control bytes and an event-shaped payload.
+    const Bytes body{0xfe, 0xfd, 0xfc, 4, 14, 4, 1, 5, 0x20, 0};
+    const auto len = uint8_t(body.size());
+    for (Bytes old : {Bytes{4, 0xff, len}, Bytes{2, 1, 0, len, 0},
+                      Bytes{3, 1, 0, len}, Bytes{5, 1, 0, len, 0xc0}, next}) {
+        if (old != next) old.insert(old.end(), body.begin(), body.end());
+        for (size_t cut = 1; cut < old.size(); ++cut) {
+            s.reset();
+            for (size_t i = 0; i < cut; ++i) (void)s.filterRxByte(s.rxFramer, old[i], true);
+            assert(s.rxFramer.pos && s.enqueueRx(old.data(), cut));
+            s.changeTtySession();
+            assert(!s.rxLen && !s.evCapLen && !s.hasRandomAddress);
+            for (size_t i = cut; i < old.size(); ++i) {
+                if (i == cut + 1) s.changeTtySession(); // rapid second reopen
+                assert(s.discardPreviousByte(old[i]));
+            }
+            assert(!s.rxFramer.pos && !s.hasRandomAddress);
+            for (auto b : next) {
+                assert(!s.discardPreviousByte(b));
+                assert(s.filterRxByte(s.rxFramer, b, true) == b);
+            }
+            assert(!s.rxFramer.pos && s.hasRandomAddress);
+        }
+    }
+}
+
+#include "tb710fu_bt_extended.inc"
+
 int main() {
+    extendedDiscovery();
+    reopenMidFrame();
+    assert(Tb710fuBtVscShim::commandWritten(4, 4));
+    assert(!Tb710fuBtVscShim::commandWritten(0, 4));
+    assert(!Tb710fuBtVscShim::commandWritten(-1, 4));
+    assert(!Tb710fuBtVscShim::commandWritten(3, 4));
     Tb710fuBtVscShim shim = {};
     shim.reset();
     auto complete = [&](uint16_t op, uint8_t status) {
@@ -74,10 +112,13 @@ int main() {
             assert(shim.filterRxByte(shim.rxFramer, featEv[i], true) == featEv[i]);
     }
     {
-        // 2. LE_Set_Event_Mask (0x2001) ensures bit 11 (LE PHY Update Complete) is enabled.
-        uint8_t evMask[8] = {0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        // 2. LE_Set_Event_Mask (0x2001) ensures bit 11 (LE PHY Update Complete) and bit 6 (DLE)
+        //    are enabled and masks unsupported BT 5.4 PAwR bit 40.
+        uint8_t evMask[8] = {0xff, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
         shim.sanitizeStandardCmd(0x2001, evMask, sizeof(evMask));
+        assert((evMask[0] & 0x40u) == 0x40u);
         assert((evMask[1] & 0x08u) == 0x08u);
+        assert((evMask[5] & 0x01u) == 0x00u);
 
         // LE_Set_Default_PHY (0x2031) passes through intact.
         uint8_t defPhy[3] = {0x00, 0x03, 0x02};
@@ -86,12 +127,22 @@ int main() {
     }
     {
         // 3. Peer supporting 2M PHY (handle 0x0002, f1=0xd1): 0x2032 passes 2M through intact,
+        //    deferred DLE/PHY link-ready events stay out of rxBuf until flushDeferredRx(),
         //    and real LE_PHY_Update_Complete cancels the watchdog.
         const uint8_t remFeat2m[] = {
             0x04, 0x3e, 0x0c, 0x04, 0x00, 0x02, 0x00,
             0xeb, 0xd1, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
         };
         for (auto b : remFeat2m) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(shim.rxLen == 0u);
+        assert(shim.deferredRxLen == 23u);
+        // Must not flush mid-frame.
+        shim.rxFramer.pos = 1;
+        assert(!shim.flushDeferredRx());
+        shim.rxFramer.pos = 0;
+        assert(shim.flushDeferredRx());
+        assert(shim.deferredRxLen == 0u && shim.rxLen == 23u);
+        shim.rxHead = shim.rxLen = 0;
 
         uint8_t setPhy[7] = {0x02, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00};
         shim.sanitizeStandardCmd(0x2032, setPhy, sizeof(setPhy));
@@ -109,6 +160,10 @@ int main() {
             0xeb, 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
         };
         for (auto b : remFeat1m) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+        assert(shim.deferredRxLen == 14u); // DLE only (no 2M)
+        assert(shim.flushDeferredRx());
+        assert(shim.rxLen == 14u);
+        shim.rxHead = shim.rxLen = 0;
 
         shim.curTimeNs = 10000000000ull;
         uint8_t setPhy[7] = {0x03, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00};
@@ -140,6 +195,37 @@ int main() {
         const uint8_t disc[] = {0x04, 0x05, 0x04, 0x00, 0x04, 0x00, 0x13};
         for (auto b : disc) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
         assert(!shim.tickPhyTimeouts(25000000000ull));
+    }
+    {
+        // 6. LE ACL TX PB=0b10 normalized to PB=0b00 for known LE handles only;
+        //    Classic handles and PB=0b01 continuation packets remain untouched.
+        shim.reset();
+        const uint8_t leConn[] = {
+            0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00, 0x00, 0x01,
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+        };
+        for (auto b : leConn) assert(shim.filterRxByte(shim.rxFramer, b, true) == b);
+
+        // LE handle 0x0040 with PB=0b10 (0x20) -> PB=0b00 (0x00)
+        wire = {0x02, 0x40, 0x20, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04};
+        pos = 0; limit = wire.size();
+        assert(shim.pullFrame(take) == 1);
+        assert(shim.txBuf[2] == 0x00u && shim.leAclPbFixed == 1u);
+        shim.consumeForwarded();
+
+        // LE handle 0x0040 with PB=0b01 (0x10) -> untouched
+        wire = {0x02, 0x40, 0x10, 0x02, 0x00, 0xaa, 0xbb};
+        pos = 0; limit = wire.size();
+        assert(shim.pullFrame(take) == 1);
+        assert(shim.txBuf[2] == 0x10u && shim.leAclPbFixed == 1u);
+        shim.consumeForwarded();
+
+        // Classic handle 0x000b with PB=0b10 (0x20) -> untouched
+        wire = {0x02, 0x0b, 0x20, 0x02, 0x00, 0xcc, 0xdd};
+        pos = 0; limit = wire.size();
+        assert(shim.pullFrame(take) == 1);
+        assert(shim.txBuf[2] == 0x20u && shim.leAclPbFixed == 1u);
+        shim.consumeForwarded();
     }
     puts("BT shim PASS");
 }

@@ -137,10 +137,12 @@ def transform_armcpu(text):
          '    }\n'
          '    if (count >= 2) { --count; }\n'
          '  }'),
-        # Allow idle SM8650 APC1 peer cores (d1 A720-low, Aff1 5/6) to enter PSCI CPU_SUSPEND
-        # under bright-screen adaptive mode (mode 2) even during active GPU rendering, subject
-        # to the existing short_streak backoff (<3), timer migration, and debugger-rendezvous
-        # guards. Non-APC1 cores (cpu1/2/5) keep GPU-render PSCI suppression untouched.
+        # Allow idle secondary cores (cpu1..cpu5) to enter PSCI CPU_SUSPEND (C4) under
+        # bright-screen adaptive mode (mode 2) whenever GPU is not under heavy 3D load,
+        # bypassing the 8 ms bright-streak gate (unreachable on a 144 Hz / 6.94 ms panel)
+        # while retaining short_streak backoff (<3), timer migration, and debugger-rendezvous
+        # guards. SM8650 APC1 peer cores (Aff1 5/6, cpu3/4) also bypass activeGpu so X4
+        # keeps 3302.4 MHz single-core boost during gaming.
         ('  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
          '  const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
@@ -153,8 +155,9 @@ def transform_armcpu(text):
          '  const bool apc1Peer = (aff1 == 5U || aff1 == 6U);\n'
          '  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
-         '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && apc1Peer);\n'
-         '  const bool activeGpu = !apc1Peer && (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
+         '  const bool rawGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
+         '  const bool activeGpu = !apc1Peer && rawGpu;\n'
+         '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && (apc1Peer || !rawGpu));\n'
          '  const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);\n'
          '  const bool debugSync = debuggerRendezvous ();\n'
          '\n'
@@ -174,9 +177,85 @@ def transform_armcpu(text):
         # after reading IAR1 so active priority drops and does not block timer/wake IRQs.
         ('  if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }',
          '  if (id < 1020 || id >= 8192) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }'),
-        # Allow board->should_wake timer ticks (50 ms / 20 Hz) to arm sleep even when
-        # wake_spi_count == 0 and gSleepWakeAfterS == 0. Cuts sleep timer wakeups 2.5x
-        # vs 50 Hz while keeping Tb710fuWakeFilter's 2-sample debounce at 100 ms.
+        # Export runtime deep-sleep controls (wake-after timer, PSCI OSI mode, forced wake SPI,
+        # and read-only GICD SPI status) alongside ArmCpu's existing armcpu_sleep_psci_control.
+        ('extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)\n'
+         '{\n'
+         '  if (!gSleepEnabled) { return -1; }\n'
+         '  if (!set) { return static_cast<int> (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE)); }\n'
+         '  if (value != 0 && gSleepDeep == nullptr) {\n'
+         '    struct ArmcpuSleepDeepContext *context =\n'
+         '      static_cast<struct ArmcpuSleepDeepContext *> (IOMallocZero (sizeof (struct ArmcpuSleepDeepContext)));\n'
+         '    if (context == nullptr) { return -12; }\n'
+         '    gSleepDeep = context;\n'
+         '  }\n'
+         '  if (gSleepResetEntry == 0) {\n'
+         '    gSleepResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));\n'
+         '  }\n'
+         '  __atomic_store_n (&gSleepPsciState, value, __ATOMIC_RELEASE);\n'
+         '  armcpu_sleep_deep[ArmcpuDeepState] = value;\n'
+         '  return 0;\n'
+         '}',
+         'static volatile uint32_t gSleepForceWakeSpi = 0;\n'
+         'extern "C" uint32_t armcpu_sleep_wake_after (int set, uint32_t seconds)\n'
+         '{\n'
+         '  if (set) { __atomic_store_n (&gSleepWakeAfterS, seconds <= 86400u ? seconds : 0u, __ATOMIC_RELEASE); }\n'
+         '  return __atomic_load_n (&gSleepWakeAfterS, __ATOMIC_ACQUIRE);\n'
+         '}\n'
+         'extern "C" int32_t armcpu_sleep_set_osi (uint32_t mode)\n'
+         '{\n'
+         '  if (!gSleepEnabled) { return -1; }\n'
+         '  return static_cast<int32_t> (psciCall (gSleepHvc, 0x8400000fULL, mode, 0, 0));\n'
+         '}\n'
+         'extern "C" uint32_t armcpu_sleep_force_wake_spi (int set, uint32_t intid)\n'
+         '{\n'
+         '  if (set) { __atomic_store_n (&gSleepForceWakeSpi, (intid >= 32u && intid < 1020u) ? intid : 0u, __ATOMIC_RELEASE); }\n'
+         '  return __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
+         '}\n'
+         'extern "C" uint32_t armcpu_gic_spi_status (uint32_t intid)\n'
+         '{\n'
+         '  if (gDist == 0 || intid < 32u || intid >= 1020u) { return 0u; }\n'
+         '  const uint32_t w = intid / 32u, bit = 1u << (intid % 32u);\n'
+         '  const uint32_t en = (read32 (gDist, 0x100u + 4u * w) & bit) != 0u ? 2u : 0u;\n'
+         '  const uint32_t pend = (read32 (gDist, 0x200u + 4u * w) & bit) != 0u ? 1u : 0u;\n'
+         '  return en | pend;\n'
+         '}\n'
+         'extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)\n'
+         '{\n'
+         '  if (!gSleepEnabled) { return -1; }\n'
+         '  if (!set) { return static_cast<int> (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE)); }\n'
+         '  if (value != 0 && gSleepDeep == nullptr) {\n'
+         '    struct ArmcpuSleepDeepContext *context =\n'
+         '      static_cast<struct ArmcpuSleepDeepContext *> (IOMallocZero (sizeof (struct ArmcpuSleepDeepContext)));\n'
+         '    if (context == nullptr) { return -12; }\n'
+         '    gSleepDeep = context;\n'
+         '  }\n'
+         '  if (gSleepResetEntry == 0) {\n'
+         '    gSleepResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));\n'
+         '  }\n'
+         '  __atomic_store_n (&gSleepPsciState, value, __ATOMIC_RELEASE);\n'
+         '  armcpu_sleep_deep[ArmcpuDeepState] = value;\n'
+         '  return 0;\n'
+         '}'),
+        ('static bool sleepIsWakeSource (const struct armcpu_sleep_board *board, uint32_t intid)\n'
+         '{\n'
+         '  for (uint32_t i = 0; board != nullptr && i < board->wake_spi_count; i++) {\n'
+         '    if (board->wake_spis[i] == intid) { return true; }\n'
+         '  }\n'
+         '  return false;\n'
+         '}',
+         'static bool sleepIsWakeSource (const struct armcpu_sleep_board *board, uint32_t intid)\n'
+         '{\n'
+         '  const uint32_t forced = __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
+         '  if (forced != 0u && intid == forced) { return true; }\n'
+         '  for (uint32_t i = 0; board != nullptr && i < board->wake_spi_count; i++) {\n'
+         '    if (board->wake_spis[i] == intid) { return true; }\n'
+         '  }\n'
+         '  return false;\n'
+         '}'),
+        # Allow optional forced wake SPI and disable periodic virtual timer polling when
+        # deep PSCI sleep (gSleepPsciState != 0) is armed with a wake SPI or wake-after timer.
+        # In shallow WFI fallback, poll PON/Hall at 5 Hz (200 ms) instead of 10 Hz.
         ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -184,7 +263,14 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint64_t tickTicks = board && board->should_wake && gSleepPsciState == 0 ? gCounterHz / 10u : 0;\n'
+         '  const uint32_t forcedSpi = __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
+         '  if (forcedSpi >= 32u && forcedSpi < 1020u && (forcedSpi / 32u) < words) {\n'
+         '    keep[forcedSpi / 32u] |= 1U << (forcedSpi % 32u);\n'
+         '    write64 (gDist, 0x6000 + 8 * forcedSpi, gBootAffinity);\n'
+         '  }\n'
+         '  const bool deepArmed = (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE) != 0u) &&\n'
+         '                         (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER);\n'
+         '  const uint64_t tickTicks = (!deepArmed && board && board->should_wake) ? (gCounterHz / 5u) : 0;\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'

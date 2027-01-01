@@ -34,6 +34,13 @@ static u8 anonce[32], gtk[32], group2[32], message3[512];
 static size_t message3_length;
 static struct wpa_supplicant *supplicant;
 static int passed, open_network, wrong_password, autoselect, boot_radio_on, boot_radio_off;
+static int late_boot, late_wake, cancel_pending, boot_scan;
+static unsigned menu_scans;
+static int named_scan;
+static u8 menu_names[10][33];
+static int empty_scan, reject_scan, abort_scan, cycle_scan;
+static unsigned scan_failures;
+static unsigned policy_reads;
 
 /* The host has no airportd, no preferences plist and no keychain, so the
  * autoselect test supplies the two system answers through the seams the
@@ -44,6 +51,8 @@ static const char *test_preferred_ssid(void)
 }
 static const char *test_passphrase(const char *ssid_name)
 {
+  ++policy_reads;
+  if ((late_boot || late_wake || cancel_pending) && policy_reads <= 2) return NULL;
   return os_strcmp(ssid_name, (const char *)ssid) ? NULL : (const char *)password;
 }
 
@@ -209,20 +218,24 @@ static void *kernel(void *unused)
       assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 16));
       if (boot_radio_on || boot_radio_off)
         assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_OPERSTATE, 1));
-      if (boot_radio_off) {
-        /* Queue an OFF newer than the INFO snapshot while the client awaits its reply. */
+      if (boot_radio_off || late_wake) {
+        /* Queue a real power transition while the client awaits its reply. */
         struct nw_control_builder event; u8 event_bytes[96];
         generation++;
         event_begin(&event, event_bytes, sizeof(event_bytes), NW_CONTROL_POWER_REQUEST);
-        assert(!nw_control_put_u32(&event, NW_CONTROL_ATTR_OPERSTATE, 0));
+        assert(!nw_control_put_u32(&event, NW_CONTROL_ATTR_OPERSTATE, late_wake ? 1 : 0));
         send_packet(&event);
       }
       break;
     }
-    case NW_CONTROL_SCAN: assert(!boot_radio_off); break;
+    case NW_CONTROL_SCAN:
+      assert(!boot_radio_off && !cancel_pending);
+      if (reject_scan && !menu_scans)
+        nw_control_reply_state(&reply, generation, NW_CONTROL_INVALID);
+      break;
     case NW_CONTROL_GET_BSS: {
       uint32_t index; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, &index));
-      if (index) { nw_control_reply_state(&reply, generation, NW_CONTROL_NOT_FOUND); break; }
+      if (index || empty_scan) { nw_control_reply_state(&reply, generation, NW_CONTROL_NOT_FOUND); break; }
       u8 ies[128] = {0, sizeof(ssid) - 1}; size_t count = 2;
       os_memcpy(ies + count, ssid, sizeof(ssid) - 1); count += sizeof(ssid) - 1;
       u8 rates[] = {1,8,0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c};
@@ -247,6 +260,12 @@ static void *kernel(void *unused)
       assert(bssid && bssid_length == ETH_ALEN && !os_memcmp(bssid, ap, ETH_ALEN));
       assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, &cipher));
       assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_AKM, &akm));
+      if (gtk_len == 32) {
+        uint32_t group, versions;
+        assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_GROUP_CIPHER, &group));
+        assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_WPA_VERSIONS, &versions));
+        assert(versions == 2 && group == RSN_CIPHER_SUITE_TKIP);
+      }
       assert(open_network ? (cipher == 0 && akm == 0) :
         (cipher == RSN_CIPHER_SUITE_CCMP && akm == RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X)); break;
     }
@@ -260,6 +279,14 @@ static void *kernel(void *unused)
     case NW_CONTROL_TX_EAPOL: transmitted(&request); break;
     case NW_CONTROL_REPORT_RESULT: {
       uint32_t status;
+      if (reject_scan) {
+        uint32_t reason;
+        assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_REASON, &reason));
+        assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_STATUS_CODE, &status));
+        assert(reason == NW_CONTROL_SCAN_REQUEST && status == NW_CONTROL_INVALID);
+        assert(++scan_failures == 1);
+        break;
+      }
       assert(wrong_password && !nw_control_get_u32(&request, NW_CONTROL_ATTR_STATUS_CODE, &status) && status == NW_CONTROL_AUTH_FAILED);
       wrong_key_reports++; __atomic_store_n(&finished, 1, __ATOMIC_RELEASE); break;
     }
@@ -287,10 +314,47 @@ static void *kernel(void *unused)
         /* A Settings join pins the frequency the kernel chose; the profile
          * autoselect installs has no such hint, so upstream scans every
          * channel, which is the behaviour that lets it find the AP after boot. */
-        if (autoselect) assert(bytes == 0);
-        else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
+        if (autoselect) {
+          if (named_scan && !menu_scans) {
+            assert(frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5745);
+          } else assert(bytes == 0);
+          const u8 *probes = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_SSIDS, &bytes);
+          int directed = 0;
+          assert(probes && bytes % 33 == 0);
+          for (size_t i = 0; i < bytes; i += 33)
+            if (probes[i] == sizeof(ssid) - 1 &&
+                !os_memcmp(probes + i + 1, ssid, sizeof(ssid) - 1)) directed = 1;
+          if (boot_scan && !menu_scans) {
+            if (named_scan) {
+              assert(directed && bytes == sizeof(menu_names));
+              assert(!os_memcmp(probes, menu_names, sizeof(menu_names)));
+            } else assert(!directed && bytes == 33 && !probes[0]);
+            menu_scans++;
+            if (reject_scan) break; /* The radio will never send SCAN_DONE. */
+            empty_scan = 1;
+            event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_STARTED);
+            send_packet(&b);
+            if (cycle_scan) {
+              /* No old scan completion after the interface closes. */
+              for (unsigned on = 0; on < 2; ++on) {
+                generation++;
+                event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_POWER_REQUEST);
+                assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_OPERSTATE, on));
+                send_packet(&b);
+              }
+              break;
+            }
+            /* A real multi-channel scan can outlive the first policy timer. */
+            usleep(1400000);
+          } else {
+            assert(directed); /* A hidden AP needs its name in the probe list. */
+            empty_scan = 0;
+          }
+        } else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
       }
-      event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE); send_packet(&b); break;
+      event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE);
+      if (empty_scan && abort_scan) nw_control_reply_state(&b, generation, NW_CONTROL_DRIVER_FAILED);
+      send_packet(&b); break;
     case NW_CONTROL_AUTHENTICATE: {
       u8 frame[30] = {0xb0};
       os_memcpy(frame + 4, station, 6); os_memcpy(frame + 10, ap, 6); os_memcpy(frame + 16, ap, 6); frame[26] = 2;
@@ -382,6 +446,46 @@ static void power_on_keeps_the_link(void)
   /* Turning the radio off still has to release the association. */
   power_request(0);
   assert(supplicant->disconnected && supplicant->wpa_state == WPA_DISCONNECTED);
+  if (autoselect) {
+    /* On wake the selected pointer may be gone even though the one
+     * enabled profile survived. Resume without another store lookup. */
+    unsigned reads = policy_reads;
+    assert(!installed->disabled);
+    supplicant->current_ssid = NULL;
+    power_request(1);
+    assert(!supplicant->disconnected && policy_reads == reads);
+    assert(installed == wpa_config_get_network(supplicant->conf, 0) && !installed->next);
+    power_request(0);
+    if (cycle_scan) {
+      /* A cancelled survey can leave only the WPA_SCANNING state. */
+      assert(supplicant->disconnected);
+      supplicant->wpa_state = WPA_SCANNING;
+      power_request(1);
+      assert(!supplicant->disconnected && policy_reads == reads);
+      assert(installed == wpa_config_get_network(supplicant->conf, 0) && !installed->next);
+      power_request(0);
+    }
+  }
+}
+static void early_scan(void *unused, void *unused2)
+{
+  (void)unused; (void)unused2;
+  assert(policy_reads == 1);
+  u8 bytes[512]; struct nw_control_builder event;
+  event_begin(&event, bytes, sizeof(bytes), NW_CONTROL_SCAN_REQUEST);
+  if (named_scan) {
+    assert(!nw_control_put(&event, NW_CONTROL_ATTR_SCAN_SSIDS, menu_names, sizeof(menu_names)));
+    assert(!nw_control_put_u32(&event, NW_CONTROL_ATTR_SCAN_FREQUENCIES, 5745));
+  }
+  send_packet(&event);
+}
+static void cancel_policy(void *unused, void *unused2)
+{
+  (void)unused; (void)unused2;
+  assert(policy_reads == 1);
+  u8 bytes[96]; struct nw_control_builder event;
+  event_begin(&event, bytes, sizeof(bytes), NW_CONTROL_DISCONNECT_REQUEST);
+  send_packet(&event);
 }
 static void check_startup_off(void *unused, void *unused2)
 {
@@ -389,6 +493,7 @@ static void check_startup_off(void *unused, void *unused2)
   assert(supplicant->disconnected);
   assert(!wpa_config_get_network(supplicant->conf, 0));
   assert(!authorized && !ptk_installs && !gtk_installs);
+  if (cancel_pending) assert(policy_reads == 1);
   passed = 1;
   eloop_terminate();
 }
@@ -419,6 +524,7 @@ static void check(void *unused, void *unused2)
       power_on_keeps_the_link();
       passed = 1; eloop_terminate(); return;
     }
+    assert(!(supplicant->current_ssid->pairwise_cipher & WPA_CIPHER_TKIP));
     assert(ptk_installs == 1 && gtk_installs == 2 && m2_seen == 1 && m4_seen == 2 && rekey_seen == 1);
     assert(!wrong_key_reports);
     power_on_keeps_the_link();
@@ -437,10 +543,28 @@ int main(int argc, char **argv)
 {
   assert(argc == 3); open_network = !strcmp(argv[2], "open"); wrong_password = !strcmp(argv[2], "wrong");
   if (!strcmp(argv[2], "mixed")) { rsn[7] = 2; gtk_len = 32; }
-  boot_radio_on = !strcmp(argv[2], "boot-radio-on");
+  reject_scan = !strcmp(argv[2], "reject-scan");
+  abort_scan = !strcmp(argv[2], "abort-scan");
+  cycle_scan = !strcmp(argv[2], "cycle-scan");
+  named_scan = !strcmp(argv[2], "named-scan");
+  if (named_scan) {
+    /* Nine distinct names, including embedded NULs, and a wildcard. */
+    menu_names[0][0] = sizeof(ssid) - 1;
+    os_memcpy(menu_names[0] + 1, ssid, sizeof(ssid) - 1);
+    for (unsigned i = 1; i < 9; ++i) {
+      menu_names[i][0] = 32;
+      menu_names[i][1] = i;
+      menu_names[i][32] = 0xff;
+    }
+  }
+  boot_scan = !strcmp(argv[2], "boot-scan") || named_scan || reject_scan || abort_scan || cycle_scan;
+  late_boot = !strcmp(argv[2], "late-boot") || boot_scan;
+  late_wake = !strcmp(argv[2], "late-wake");
+  cancel_pending = !strcmp(argv[2], "cancel-pending");
+  boot_radio_on = !strcmp(argv[2], "boot-radio-on") || late_boot || cancel_pending;
   boot_radio_off = !strcmp(argv[2], "boot-radio-off");
   int power_event_autoselect = !strcmp(argv[2], "autoselect");
-  autoselect = power_event_autoselect || boot_radio_on || boot_radio_off;
+  autoselect = power_event_autoselect || boot_radio_on || boot_radio_off || late_wake;
   if (autoselect) {
     nw_supplicant_preferred_ssid = test_preferred_ssid;
     nw_supplicant_passphrase_source = test_passphrase;
@@ -456,8 +580,12 @@ int main(int argc, char **argv)
   struct wpa_interface interface; os_memset(&interface, 0, sizeof(interface));
   interface.ifname = "en0"; interface.driver = "sheng"; interface.confname = argv[1];
   supplicant = wpa_supplicant_add_iface(global, &interface, NULL); assert(supplicant);
-  if (boot_radio_off) eloop_register_timeout(0, 200000, check_startup_off, NULL, NULL);
+  if (cancel_pending) {
+    eloop_register_timeout(0, 100000, cancel_policy, NULL, NULL);
+    eloop_register_timeout(1, 500000, check_startup_off, NULL, NULL);
+  } else if (boot_radio_off) eloop_register_timeout(0, 200000, check_startup_off, NULL, NULL);
   else eloop_register_timeout(0, 1000, check, NULL, NULL);
+  if (boot_scan) eloop_register_timeout(0, 100000, early_scan, NULL, NULL);
   if (power_event_autoselect) eloop_register_timeout(0, 100000, autoselect_start, NULL, NULL);
   eloop_register_timeout(12, 0, timeout, NULL, NULL);
   wpa_supplicant_run(global);
@@ -468,6 +596,14 @@ int main(int argc, char **argv)
   pthread_join(thread, NULL); close(kernel_fd); close(wake_fd);
   assert(passed);
   if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
+  else if (cancel_pending) puts("supplicant: disconnect cancels pending policy lookup passed");
+  else if (late_boot || late_wake) {
+    assert(policy_reads == 3);
+    if (boot_scan) assert(menu_scans == 1);
+    if (named_scan) puts("supplicant: nine names, wildcard and channel filter survived one menu scan");
+    assert(scan_failures == (unsigned)reject_scan);
+    puts("supplicant: two delayed policy reads, directed scan and profile resume passed");
+  }
   else if (boot_radio_off) puts("supplicant: queued radio-off takes precedence over startup INFO, with no profile or scan passed");
   else if (boot_radio_on) puts("supplicant: startup INFO with radio on and no power event selects the preferred network and completes the four-way handshake passed");
   else if (power_event_autoselect) puts("supplicant: radio-on event selects the system preferred network and completes the four-way handshake passed");

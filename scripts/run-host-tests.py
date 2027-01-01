@@ -24,6 +24,41 @@ ROOT = Path(__file__).resolve().parents[1]
 # Portable host C/C++ tests: (name, lang, sources, include_dirs, extra_flags)
 HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
     (
+        "tb710fu_audio_session",
+        "c++",
+        ["tests/tb710fu_audio_session.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_camera_uvc",
+        "c++",
+        ["tests/tb710fu_camera_uvc.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_iris_picture",
+        "c++",
+        ["scripts/tests/tb710fu_iris_picture_test.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_vt_rtvc",
+        "c++",
+        ["tests/tb710fu_vt_rtvc.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_vt_annexb",
+        "c++",
+        ["tests/tb710fu_vt_annexb.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_power_policy",
         "c++",
         ["tests/tb710fu-power-policy.cpp"],
@@ -45,6 +80,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17"],
     ),
     (
+        "tb710fu_pen_sleep",
+        "c++",
+        ["tests/tb710fu_pen_sleep.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_standby",
         "c++",
         ["tests/tb710fu_standby_test.cpp"],
@@ -64,6 +106,48 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["tests/tb710fu_bt_shim.cpp"],
         ["package/Tb710fuBluetooth"],
         ["-std=c++17", "-idirafter", "tests/stubs"],
+    ),
+    (
+        "tb710fu_input_keyboard",
+        "c++",
+        ["tests/tb710fu_input_keyboard.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_torch",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuTorchTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_pen_dock",
+        "c++",
+        ["tests/tb710fu_pen_dock.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_touch_routing",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuTouchRoutingTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_gesture",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuGestureTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_virtual_keyboard",
+        "c++",
+        ["package/Tb710fuInput/host/Tb710fuVirtualKeyboardTests.cpp"],
+        ["package/Tb710fuInput"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
         "tb710fu_opd_touch",
@@ -100,6 +184,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ],
         ["package/Tb710fuA750"],
         ["-std=c11", "-Wall", "-Wextra", "-Werror", "-DTB710FU_ADDON_HOST_TEST"],
+    ),
+    (
+        "tb710fu_pen_prompts",
+        "c",
+        ["tests/tb710fu_pen_prompts.c", "package/Tb710fuInput/Tb710fuHid.c"],
+        ["tools/tb710fu-field", "package/Tb710fuInput"],
+        ["-std=c11", "-Wall", "-Wextra", "-Werror"],
     ),
     (
         "tb710fu_battmgr",
@@ -213,6 +304,8 @@ def run_python_and_static_suite() -> list[CaseResult]:
     checks: list[tuple[str, str, list[str]]] = [
         ("python-unittest", "tests", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
         ("python-unittest", "tools", [py, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py", "-v"]),
+        ("host-c", "tb710fu_launchd_policy", [py, "scripts/check-tb710fu-launchd-host.py"]),
+        ("host-c", "tb710fu_input", [py, "scripts/check-tb710fu-input-host.py"]),
         ("static-verify", "verify_kernel_l1_series", [py, "tools/verify/verify_kernel_l1.py", "--check-series"]),
         ("static-verify", "check_refs", [py, "tools/verify/check_refs.py"]),
         ("static-verify", "tb710fu_bootargs_check", [py, "tools/tb710fu_bootargs.py", "--check"]),

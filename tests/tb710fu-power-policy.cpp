@@ -2,8 +2,53 @@
 #include "../package/Tb710fuPowerPolicy.h"
 #include <cassert>
 
+static void gpuVoteLimits() {
+    using namespace TbPower;
+    const unsigned normal = gpuTableTop(13, 14), startup = gpuTableTop(5, 14);
+    assert(normal == 12 && startup == 4);
+    assert(gpuTableTop(0, 14) == 1 && gpuTableTop(1, 14) == 1 && gpuTableTop(16, 14) == 1);
+    // Losing BCL after a successful handshake revokes the high vote immediately.
+    assert(gpuCeiling(normal, true) == 12 && gpuCeiling(normal, false) == 4);
+    assert(gpuCeiling(startup, true) == 4 && gpuCeiling(3, false) == 3);
+    assert(limitGpuVote(Balanced, 12, 12, normal, true, false, 840) == 12);
+    assert(limitGpuVote(Balanced, 12, 12, normal, true, false, 875) == 9);
+    assert(limitGpuVote(Balanced, 12, 12, normal, true, false, 909) == 6);
+    assert(limitGpuVote(Saver, 12, 12, normal, true, false, 700) == 8);
+    assert(limitGpuVote(Saver, 12, 12, normal, true, false, 840) == 6);
+    for (int mode = Balanced; mode <= Performance; ++mode) {
+        const auto &p = thermalPolicy(mode);
+        // A high diagnostic request follows the same limits as an automatic ramp.
+        for (unsigned request = 1; request <= normal; ++request) {
+            assert(limitGpuVote(mode, request, 12, normal, false, false, 600) == 1);
+            assert(limitGpuVote(mode, request, 12, normal, true, true, 935) == 1);
+            assert(limitGpuVote(mode, request, 12, startup, true, false, p.gpuCoolTemp - 1) <= 4);
+            assert(limitGpuVote(mode, request, 12, normal, true, true, p.gpuCoolTemp) <= p.gpuCoolCap);
+            assert(limitGpuVote(mode, request, 1, normal, true, true, p.gpuResumeTemp + 1) == 1);
+            assert(limitGpuVote(mode, request, 12, normal, true, false, 600) <= request);
+        }
+    }
+}
+
 int main() {
     using namespace TbPower;
+    gpuVoteLimits();
+    {
+        GpuSample sample{};
+        unsigned mhz = 0, pct = 0, dc = 0;
+        assert(!sample.read(100, 25, mhz, pct, dc));
+        sample.publish(100, 578, 95, 622, true);
+        assert(!sample.read(99, 25, mhz, pct, dc));
+        assert(sample.read(125, 25, mhz, pct, dc) && mhz == 578 && pct == 95 && dc == 622);
+        assert(!sample.read(126, 25, mhz, pct, dc));
+        sample.publish(130, 578, 0, 620, false);
+        assert(!sample.read(131, 25, mhz, pct, dc));
+        sample.publish(140, 1, 0, 1, true);
+        assert(sample.read(141, 1, mhz, pct, dc) && mhz == 1 && pct == 0 && dc == 1);
+        sample.publish(150, 4095, 100, 1499, true);
+        assert(sample.read(151, 25, mhz, pct, dc) && mhz == 4095 && pct == 100 && dc == 1499);
+        sample.publish(152, 1, 101, 550, true);
+        assert(!sample.read(153, 25, mhz, pct, dc));
+    }
     assert(!valid(-1) && valid(0) && valid(1) && valid(2) && !valid(3));
     const auto &low = policies[Saver], &normal = policies[Balanced], &high = policies[Performance];
     for (unsigned i = 0; i < 4; ++i) {
@@ -12,7 +57,7 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
+    assert(low.idleGpuMs == 64 && normal.idleGpuMs == 32 && high.idleGpuMs == 24);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor <= high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
@@ -61,25 +106,44 @@ int main() {
     for (unsigned i = 0; i < 36; ++i) {
         busy[1 + i % 3] = 1000;
         assert(load.update(busy) == (i >= 1));
+        assert(!load.peerReady());
         busy[1 + i % 3] = 0;
     }
-    assert(!load.update(busy)); // Idle sample resets anyPTicks and per-domain ticks.
+    assert(!load.update(busy) && !load.peerReady()); // A520 alone resets both histories.
     busy[2] = 800;
-    for (unsigned i = 1; i <= 12; ++i) assert(load.update(busy) == (i >= 2));
+    for (unsigned i = 1; i <= 12; ++i) {
+        assert(load.update(busy) == (i >= 2));
+        assert(load.peerReady() == (i >= 6));
+    }
     busy[2] = 799;
-    assert(!load.update(busy));
+    assert(!load.update(busy) && !load.peerReady());
 
-    // A520 activity alone cannot arm the load tracker; a P domain saturated for
-    // two consecutive samples arms it while d1 stays quiet and ready to borrow.
+    // A hand-off at sample six keeps bandwidth high but resets CPU eligibility.
+    busy[1] = 800;
+    for (unsigned i = 0; i < 5; ++i) {
+        assert(load.update(busy) == (i > 0));
+        assert(!load.peerReady());
+    }
+    busy[1] = 799;
+    busy[2] = 800;
+    for (unsigned i = 1; i <= 6; ++i) {
+        assert(load.update(busy));
+        assert(load.peerReady() == (i == 6));
+    }
+
+    // d3 arms the memory vote after two samples and the CPU vote after six.
     CpuDomainActivity d1 = {};
+    busy[1] = 0;
     busy[2] = 0;
     for (unsigned i = 0; i < 16; ++i) {
         busy[3] = i >= 11 ? 1000 : 0;
         assert(load.update(busy) == (i >= 12));
+        assert(!load.peerReady());
         assert(!d1.update(Balanced, 1, 249, false, true, false));
     }
     busy[1] = 300;
-    assert(d1.update(Balanced, 1, busy[1], load.update(busy), true, false) == normal.cpuFloorKHz[1]);
+    assert(load.update(busy) && load.peerReady());
+    assert(d1.update(Balanced, 1, busy[1], load.peerReady(), true, false) == normal.cpuFloorKHz[1]);
     assert(!d1.update(Balanced, 1, 300, true, true, false));
     for (unsigned i = 0; i < 15; ++i) assert(!d1.update(Balanced, 1, 0, true, true, false));
     assert(!d1.update(Balanced, 1, 300, true, true, false));
@@ -99,6 +163,22 @@ int main() {
     };
     assert(!edge(0, 300) && !edge(3, 249) && !edge(3, 720));
     assert(edge(3, 719) == normal.cpuFloorKHz[3]);
+    // Keep all lit-panel holds and background demand at or above 4%.
+    for (unsigned d = 0; d < 4; ++d) {
+        for (unsigned ticks = 0; ticks <= 16; ++ticks) {
+            const CpuDomainActivity sample = {ticks};
+            for (unsigned mask = 0; mask < 4; ++mask) {
+                const bool off = mask & 1, fast = mask & 2;
+                const bool hold = d && ticks < (fast ? 16u : 6u);
+                assert(sample.holdFloor(d, 39, off, fast) == (hold && !off && d != 1));
+                assert(sample.holdFloor(d, 40, off, fast) == hold);
+                for (int m = Balanced; m <= Performance; ++m) {
+                    const unsigned normalHold = fast ? (m == Performance ? 12u : 4u) : 3u;
+                    assert(cpuDownHold(m, off, fast, d == 1) == (off ? 1u : (d == 1 ? 2u : normalHold)));
+                }
+            }
+        }
+    }
     CpuPeerThermal thermal = {};
     assert(!thermal.ready(10, 128));
     thermal.update(10, true, true, false);

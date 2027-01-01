@@ -5,6 +5,8 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -12,6 +14,8 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "Tb710fuAudioAbi.h"
 
@@ -54,9 +58,21 @@ static uint64_t gAnchorHost = 0;
 static uint64_t gZeroSeed = 1;
 static uint32_t gStagingChunk = 0;
 static uint32_t gStagingFrames = 0;
-static UInt32 gCapChunk = 0;
-static UInt32 gCapFrames = 0;
-static int gCapActive = 0;
+typedef struct {
+    uint64_t host;
+    uint32_t request;
+    double nextSample;
+    int sampleValid;
+} Tb710fuPlaybackTail;
+static Tb710fuPlaybackTail gPlay;
+typedef struct {
+    uint32_t sequence, frames;  /* Full fetched sequence, not just the slot number. */
+    uint32_t request;
+    uint64_t host, refusedAt;
+    double sample;
+    int sampleValid, active, needsStop;
+} Tb710fuCaptureCursor;
+static Tb710fuCaptureCursor gCap;
 
 /* Real-time microphone DSP state (48 kHz stereo):
  *   1. 2nd-order Butterworth HPF @ 100 Hz (removes residual DC, rumble, breath pops)
@@ -236,30 +252,129 @@ static Float32 dbToScalar(Float32 db)
 }
 
 #define kOutputStateKey CFSTR(kDeviceUID ".output.v1")
+#ifndef TB710FU_OUTPUT_STATE_FILE
+#define TB710FU_OUTPUT_STATE_FILE "/Library/Preferences/Audio/com.tb710fu.speaker-state.plist"
+#endif
 
-/* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a
- * saved volume with a guessed mute flag. Access the host only outside gLock. */
-static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt32 *mute)
+static Float32 gLastSavedVolume = 0.0f;
+static UInt32 gLastSavedMute = 1u;
+static int gHaveLastSaved = 0;
+
+static int readPairFromDict(CFTypeRef obj, Float32 *volume, UInt32 *mute)
 {
-    CFPropertyListRef saved = NULL;
-    *volume = 0.0f;
-    *mute = 1;
-    if (!host || !host->CopyFromStorage) return;
-    OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
-    if (!saved) return;
-    if (rc == kAudioHardwareNoError && CFGetTypeID(saved) == CFDictionaryGetTypeID()) {
-        CFTypeRef v = CFDictionaryGetValue(saved, CFSTR("volume"));
-        CFTypeRef m = CFDictionaryGetValue(saved, CFSTR("muted"));
-        Float64 value;
-        if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
-            m && CFGetTypeID(m) == CFBooleanGetTypeID() &&
-            CFNumberGetValue(v, kCFNumberFloat64Type, &value) &&
-            isfinite(value) && value >= 0.0 && value <= 1.0) {
-            *volume = (Float32)value;
-            *mute = CFBooleanGetValue(m);
+    if (!obj || CFGetTypeID(obj) != CFDictionaryGetTypeID()) return 0;
+    CFDictionaryRef dict = (CFDictionaryRef)obj;
+    CFTypeRef v = CFDictionaryGetValue(dict, CFSTR("volume"));
+    CFTypeRef m = CFDictionaryGetValue(dict, CFSTR("muted"));
+    Float64 value = 0.0;
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID() ||
+        !m || CFGetTypeID(m) != CFBooleanGetTypeID() ||
+        !CFNumberGetValue(v, kCFNumberFloat64Type, &value) ||
+        !isfinite(value) || value < 0.0 || value > 1.0) return 0;
+    *volume = (Float32)value;
+    *mute = CFBooleanGetValue(m) ? 1u : 0u;
+    return 1;
+}
+
+/* Direct atomic file backup on the persistent Data volume. Unlike
+ * CFPreferencesAppSynchronize this does not depend on cfprefsd reachability or
+ * a per-user domain inside the coreaudiod sandbox. Caller holds gStorageLock. */
+static int readBackupState(Float32 *volume, UInt32 *mute)
+{
+    int fd = open(TB710FU_OUTPUT_STATE_FILE, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    uint8_t buf[4096];
+    size_t used = 0;
+    ssize_t n = 0;
+    while (used < sizeof(buf) &&
+           (n = read(fd, buf + used, sizeof(buf) - used)) > 0) {
+        used += (size_t)n;
+    }
+    close(fd);
+    if (n < 0 || used == 0 || used == sizeof(buf)) return 0;
+
+    int ok = 0;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)used);
+    if (data) {
+        CFPropertyListRef pl = CFPropertyListCreateWithData(
+            kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
+        if (pl) {
+            ok = readPairFromDict(pl, volume, mute);
+            CFRelease(pl);
+        }
+        CFRelease(data);
+    }
+    return ok;
+}
+
+static int writeBackupState(Float32 volume, UInt32 mute)
+{
+    int ok = 0;
+    CFNumberRef v = CFNumberCreate(NULL, kCFNumberFloat32Type, &volume);
+    if (!v) return 0;
+    const void *keys[] = {CFSTR("volume"), CFSTR("muted")};
+    const void *values[] = {v, mute ? kCFBooleanTrue : kCFBooleanFalse};
+    CFDictionaryRef pair = CFDictionaryCreate(NULL, keys, values, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(v);
+    if (!pair) return 0;
+    CFDataRef data = CFPropertyListCreateData(
+        kCFAllocatorDefault, pair, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    CFRelease(pair);
+    if (!data) return 0;
+
+    const char *tmpPath = TB710FU_OUTPUT_STATE_FILE ".tmp";
+    int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        const uint8_t *bytes = CFDataGetBytePtr(data);
+        const size_t size = (size_t)CFDataGetLength(data);
+        size_t written = 0;
+        while (written < size) {
+            ssize_t n = write(fd, bytes + written, size - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            written += (size_t)n;
+        }
+        if (written == size) (void)fsync(fd);
+        if (close(fd) == 0 && written == size && size > 0 &&
+            rename(tmpPath, TB710FU_OUTPUT_STATE_FILE) == 0) {
+            ok = 1;
+        } else {
+            (void)unlink(tmpPath);
         }
     }
-    CFRelease(saved);
+    CFRelease(data);
+    return ok;
+}
+
+/* Prefer CoreAudio host storage, then the atomic Data-volume backup when host
+ * storage is missing, fails, or has an incomplete pair. Reject partial pairs
+ * rather than combining a saved volume with a guessed mute flag. Host callbacks
+ * run outside gLock. */
+static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt32 *mute)
+{
+    Float32 loadedVolume = 0.0f;
+    UInt32 loadedMute = 1u;
+    int loaded = 0;
+    pthread_mutex_lock(&gStorageLock);
+    if (host && host->CopyFromStorage) {
+        CFPropertyListRef saved = NULL;
+        OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
+        if (rc == kAudioHardwareNoError && saved &&
+            readPairFromDict(saved, &loadedVolume, &loadedMute)) {
+            loaded = 1;
+        }
+        if (saved) CFRelease(saved);
+    }
+    if (!loaded) {
+        loaded = readBackupState(&loadedVolume, &loadedMute);
+    }
+    *volume = loadedVolume;
+    *mute = loadedMute;
+    gLastSavedVolume = loadedVolume;
+    gLastSavedMute = loadedMute;
+    gHaveLastSaved = loaded;
+    pthread_mutex_unlock(&gStorageLock);
 }
 
 static OSStatus saveOutputState(void)
@@ -281,11 +396,21 @@ static OSStatus saveOutputState(void)
         CFDictionaryRef pair = CFDictionaryCreate(NULL, keys, values, 2,
             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         if (pair) {
+            int backupOk = 0;
             if (host && host->WriteToStorage) {
                 rc = host->WriteToStorage(host, kOutputStateKey, pair);
                 if (rc != kAudioHardwareNoError)
                     rc = host->WriteToStorage(host, kOutputStateKey, pair);
             }
+            if (!gHaveLastSaved || gLastSavedVolume != volume || gLastSavedMute != mute) {
+                backupOk = writeBackupState(volume, mute);
+            }
+            if (backupOk || rc == kAudioHardwareNoError) {
+                gLastSavedVolume = volume;
+                gLastSavedMute = mute;
+                gHaveLastSaved = 1;
+            }
+            if (rc != kAudioHardwareNoError && backupOk) rc = kAudioHardwareNoError;
             CFRelease(pair);
         }
         CFRelease(v);
@@ -946,8 +1071,13 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
     int applied = !gShared || applyOutputStateLocked();
     if (!applied) gMuted = 1;
     pthread_mutex_unlock(&gLock);
-    OSStatus saved = saveOutputState();
-    return applied ? saved : kAudioHardwareUnspecifiedError;
+    /* Never report a storage write failure for an already applied change:
+     * CoreAudio volume keys treat a failed setter as a rollback trigger. A
+     * failed hardware apply is not persisted either, so the next boot keeps
+     * the last good pair rather than a transient forced-mute state. */
+    if (!applied) return kAudioHardwareUnspecifiedError;
+    (void)saveOutputState();
+    return kAudioHardwareNoError;
 }
 
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientId)
@@ -966,8 +1096,6 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         gZeroSeed++;
         gStagingChunk = gShared ? (gShared->produced % TB710FU_AUDIO_CHUNKS) : 0;
         gStagingFrames = 0;
-        gCapActive = 0;
-        gCapFrames = 0;
         micDspReset();
         if (!callScalar1(kTb710fuAudioStart, 1)) {
             /* The user client records the stream mask even on a failed start. */
@@ -990,9 +1118,10 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 c
     if (gIoUsers > 0) {
         gIoUsers--;
         if (gIoUsers == 0) {
-            callScalar1(kTb710fuAudioStop, 3);
-            gCapActive = 0;
-            gCapFrames = 0;
+            const int stopped = callScalar1(kTb710fuAudioStop, 3);
+            const int retry = !stopped && (gCap.active || gCap.needsStop);
+            gCap = (Tb710fuCaptureCursor){.needsStop = retry};
+            micDspReset();
         }
     }
     pthread_mutex_unlock(&gLock);
@@ -1027,12 +1156,53 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj
 { (void)d; (void)obj; (void)c; (void)op; (void)n; (void)i; return kAudioHardwareNoError; }
 
 
+/* CoreAudio can keep this duplex device open for playback while another
+ * input is selected. The capture producer drops NEW data on a full queue.
+ * Even the newest queued period may predate the switch. Retire outstanding
+ * reads and empty the queue using the service's capture-only stop/start.
+ * Prefer the input timeline. A continuous clock also catches sleep or a
+ * missing timeline, allowing a full ring of scheduling jitter. */
+static int prepareCapture(UInt32 frames, const AudioServerPlugInIOCycleInfo *info)
+{
+    const uint64_t now = mach_continuous_time();
+    const int valid = info && (info->mInputTime.mFlags & kAudioTimeStampSampleTimeValid) &&
+                      isfinite(info->mInputTime.mSampleTime);
+    const double sample = valid ? info->mInputTime.mSampleTime : 0.0;
+    if (gCap.active) {
+        const double limit = ((double)gCap.request + kRingFrames) * gHostTicksPerFrame;
+        if (now < gCap.host || (double)(now - gCap.host) > limit ||
+            (gCap.frames == kChunkFrames && (double)(now - gCap.refusedAt) > limit) ||
+            (valid && gCap.sampleValid &&
+             (sample < gCap.sample || sample > gCap.sample + gCap.request + 0.5)))
+            gCap.needsStop = 1;
+    }
+    if (gCap.needsStop) {
+        gCap = (Tb710fuCaptureCursor){.needsStop = 1};
+        micDspReset();
+        if (!callScalar1(kTb710fuAudioStop, 2)) return 0;
+        gCap.needsStop = 0;
+    }
+    if (!gCap.active) {
+        if (!callScalar1(kTb710fuAudioStart, 2)) {
+            /* A failed start can still set the service's capture mask. */
+            gCap.needsStop = !callScalar1(kTb710fuAudioStop, 2);
+            return 0;
+        }
+        gCap.active = 1;
+    }
+    gCap.request = frames;
+    gCap.host = now;
+    gCap.sample = sample;
+    gCap.sampleValid = valid;
+    return 1;
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, AudioObjectID stream, UInt32 clientId,
                               UInt32 opId, UInt32 frameCount, const AudioServerPlugInIOCycleInfo *info,
                               void *mainBuf, void *secBuf)
 {
-    (void)d; (void)obj; (void)stream; (void)clientId; (void)info; (void)secBuf;
-    if (!mainBuf) return kAudioHardwareNoError;
+    (void)d; (void)obj; (void)stream; (void)clientId; (void)secBuf;
+    if (!mainBuf || !frameCount) return kAudioHardwareNoError;
     if (!gShared || !gChunksBase) {
         if (opId == kAudioServerPlugInIOOperationReadInput)
             memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
@@ -1040,30 +1210,32 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
     }
 
     if (opId == kAudioServerPlugInIOOperationReadInput) {
-        if (!gCapActive) {
-            gCapActive = callScalar1(kTb710fuAudioStart, 2);
-            if (!gCapActive) {
-                memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
-                return kAudioHardwareNoError;
-            }
+        if (!prepareCapture(frameCount, info)) {
+            memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
+            return kAudioHardwareNoError;
         }
         Float32 *dst = (Float32 *)mainBuf;
         UInt32 done = 0;
         const uint8_t *capBase = gChunksBase + TB710FU_AUDIO_SHARED_BYTES;
         while (done < frameCount) {
-            if (gCapFrames == 0) {
-                const uint32_t tail = __atomic_load_n(&gShared->fetched, __ATOMIC_ACQUIRE);
-                const uint32_t head = __atomic_load_n(&gShared->captured, __ATOMIC_ACQUIRE);
-                if (head == tail || head - tail > TB710FU_AUDIO_CHUNKS) {
-                    memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
-                    break;
-                }
-                gCapChunk = tail % TB710FU_AUDIO_CHUNKS;
+            const uint32_t tail = __atomic_load_n(&gShared->fetched, __ATOMIC_ACQUIRE);
+            const uint32_t head = __atomic_load_n(&gShared->captured, __ATOMIC_ACQUIRE);
+            if (gCap.frames && (gCap.sequence != tail || head == tail)) {
+                /* A flush or a lost ACK can replace a partially read slot. */
+                gCap.frames = 0;
+                micDspReset();
             }
-            UInt32 avail = kChunkFrames - gCapFrames;
+            if (head == tail || head - tail > TB710FU_AUDIO_CHUNKS) {
+                if (head != tail) gCap.needsStop = 1;
+                memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
+                break;
+            }
+            gCap.sequence = tail;
+            const uint32_t chunk = tail % TB710FU_AUDIO_CHUNKS;
+            UInt32 avail = kChunkFrames - gCap.frames;
             UInt32 take = (frameCount - done < avail) ? (frameCount - done) : avail;
-            const volatile int16_t *src = (const volatile int16_t *)(capBase + gCapChunk * TB710FU_AUDIO_CHUNK_BYTES)
-                + gCapFrames * kChannels;
+            const volatile int16_t *src = (const volatile int16_t *)(capBase + chunk * TB710FU_AUDIO_CHUNK_BYTES)
+                + gCap.frames * kChannels;
 #ifdef TB710FU_HAL_RAW_TEST
             for (UInt32 i = 0; i < take * kChannels; ++i)
                 dst[done * kChannels + i] = (Float32)src[i] / 32768.0f;
@@ -1077,17 +1249,20 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
                                    inL, inR, makeupGain);
             }
 #endif
-            gCapFrames += take;
+            gCap.frames += take;
             done += take;
-            if (gCapFrames == kChunkFrames) {
+            if (gCap.frames == kChunkFrames) {
                 // Keep the full cursor on refusal so that the next callback
                 // retries the acknowledgement without replaying the period.
-                if (!callScalar1(kTb710fuAudioFetchCapture, gCapChunk)) {
+                if (!callScalar1(kTb710fuAudioFetchCapture, chunk)) {
+                    /* Timely callbacks can still leave the producer blocked.
+                     * Retrying a refused ACK must not refresh this deadline. */
+                    if (take) gCap.refusedAt = gCap.host;
                     if (done < frameCount)
                         memset(dst + done * kChannels, 0, (frameCount - done) * kChannels * sizeof(Float32));
                     break;
                 }
-                gCapFrames = 0;
+                gCap.frames = 0;
             }
         }
         return kAudioHardwareNoError;
@@ -1095,6 +1270,19 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
 
     if (opId != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
 
+    /* A recording client may keep this duplex device open while the
+     * default output switches to a USB DAC. Do not prepend the old partial
+     * 10 ms period to a new playback session. Never restart capture here. */
+    const uint64_t now = mach_continuous_time();
+    const int valid = info && (info->mOutputTime.mFlags & kAudioTimeStampSampleTimeValid) &&
+                      isfinite(info->mOutputTime.mSampleTime);
+    const double sample = valid ? info->mOutputTime.mSampleTime : 0.0;
+    if (gStagingFrames) {
+        const double limit = ((double)gPlay.request + kRingFrames) * gHostTicksPerFrame;
+        if (now < gPlay.host || (double)(now - gPlay.host) > limit ||
+            (valid && gPlay.sampleValid && fabs(sample - gPlay.nextSample) > 0.5))
+            gStagingFrames = 0;
+    }
     const Float32 *src = (const Float32 *)mainBuf;
     UInt32 done = 0;
     while (done < frameCount) {
@@ -1116,6 +1304,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
             gStagingFrames = 0;
         }
     }
+    if (gStagingFrames)
+        gPlay = (Tb710fuPlaybackTail){now, frameCount, sample + frameCount, valid};
     return kAudioHardwareNoError;
 }
 

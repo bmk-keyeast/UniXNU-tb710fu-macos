@@ -182,6 +182,29 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
     return 0;
 }
 
+int tb710fu_graph_mic_clocks_ready(Tb710fuAudioGraph *g, uint64_t now_us,
+                                   int queued, uint32_t ready_mask, uint32_t refusal)
+{
+    if (!g || !g->config.open_capture || g->step != Tb710fuGraphMicPrepare || g->waiting) return 0;
+    if (queued && !refusal) {
+        if (ready_mask == 7u) return 1;
+        /* No APM command is pending here, so graph_timeout cannot expire
+         * this wait. Allow the same total time as three setup attempts,
+         * starting when the missing replies first block graph progress. */
+        if (!g->mic_clock_deadline_us)
+            g->mic_clock_deadline_us = now_us + 3u * TB710FU_GRAPH_STEP_MS * 1000u;
+        if (now_us < g->mic_clock_deadline_us) return 0;
+        g->timeouts++;
+        g->last_error = Tb710fuAudioErrorTimeout;
+    } else {
+        g->last_error = Tb710fuAudioErrorGpr;
+    }
+    g->last_status = refusal;
+    g->step = Tb710fuGraphFailed;
+    g->failures++;
+    return 0;
+}
+
 int tb710fu_graph_pump(Tb710fuAudioGraph *graph, uint64_t now_us)
 {
     if (!graph) return -1;

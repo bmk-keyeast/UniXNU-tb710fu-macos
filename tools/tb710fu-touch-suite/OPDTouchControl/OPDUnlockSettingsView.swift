@@ -10,14 +10,60 @@ import Foundation
 import SwiftUI
 
 private let kUnlockBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
-private let kUnlockGlassTint = Color.black.opacity(0.18)
 
 // MARK: - Unix Domain Socket Client to opd-unlockd + Path 2B Lock Trigger
+
+// Read the same native policy as Lock Screen settings. A missing framework,
+// malformed value, delayed requirement or Never is not an immediate request.
+enum OPDNativeSleepPolicy {
+    private typealias GetGrace = @convention(c) (CFDictionary?) -> Unmanaged<CFDictionary>?
+    private static let getGrace: GetGrace? = {
+        guard let framework = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
+                                     RTLD_LAZY | RTLD_LOCAL),
+              let symbol = dlsym(framework, "MKBDeviceGetGracePeriod") else { return nil }
+        return unsafeBitCast(symbol, to: GetGrace.self)
+    }()
+
+    static func immediate() -> Bool? {
+        guard let data = getGrace?(nil)?.takeRetainedValue(),
+              CFGetTypeID(data) == CFDictionaryGetTypeID(),
+              let values = data as? [String: Any] else { return nil }
+        return OPDSleepLockCycle.immediate(values["GracePeriod"])
+    }
+
+    static func personalConsole() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let uid = session[kCGSessionUserIDKey as String] as? NSNumber else { return false }
+        return session[kCGSessionOnConsoleKey as String] as? Bool == true &&
+               session[kCGSessionLoginDoneKey as String] as? Bool == true &&
+               geteuid() != 0 && uid.uint32Value == geteuid()
+    }
+
+    static func panelLit() -> Bool? {
+        var bytes = [CChar](repeating: 0, count: 512)
+        var length = bytes.count
+        let rc = bytes.withUnsafeMutableBufferPointer { ptr in
+            sysctlbyname("kern.tb710fu_standby_status", ptr.baseAddress, &length, nil, 0)
+        }
+        guard rc == 0 else { return errno == ENOENT ? nil : false }
+        guard length > 0, length <= bytes.count, bytes[length - 1] == 0 else { return false }
+        return bytes.withUnsafeBufferPointer { String(cString: $0.baseAddress!).hasPrefix("v=1 off=0 ") }
+    }
+
+    static func locked() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+}
 
 final class OPDUnlockDaemonClient {
     static let sockPath = "/var/run/org.unixnu.opdunlock.sock"
 
     static func send(_ payload: [String: Any]) -> [String: Any]? {
+        // A slow status reply must not undo a newer settings change.
+        cacheLock.lock()
+        let revision = cacheRevision
+        cacheLock.unlock()
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
               var jsonStr = String(data: jsonData, encoding: .utf8) else {
             return nil
@@ -74,14 +120,23 @@ final class OPDUnlockDaemonClient {
               let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
             return nil
         }
-        if let enabled = obj["authdbEnabled"] as? Bool {
-            setCachedAuthDBEnabled(enabled)
+        if (obj["ok"] as? Bool) == true, let enabled = obj["authdbEnabled"] as? Bool {
+            let command = payload["cmd"] as? String
+            let changedAuth = command == "enable_authdb" || command == "disable_authdb"
+            cacheLock.lock()
+            if changedAuth || cacheRevision == revision {
+                if changedAuth { cacheRevision &+= 1 }
+                cachedAuthDBEnabled = enabled
+            }
+            cacheLock.unlock()
         }
         return obj
     }
 
     private static let cacheLock = NSLock()
     private static var cachedAuthDBEnabled: Bool?
+    private static var cacheRevision: UInt64 = 0
+    private static var statusQuery = OPDLockStatusQuery()
     /// Latched `true` once per lock cycle so `SACSwitchToLoginWindow()` can NEVER be
     /// re-entered while a prior 3–5 s Fast User Switching transition is still in flight.
     /// Cleared only on `com.apple.screenIsUnlocked` or `sessionDidBecomeActiveNotification`.
@@ -92,6 +147,7 @@ final class OPDUnlockDaemonClient {
     /// off-console BEFORE WindowServer's Display Wake can order-out the curtain window, permanently
     /// stranding an opaque black layer=2147483646 overlay over the desktop after unlock!
     private static var displayIsAsleep: Bool = false
+    private static var sleepCycle = OPDSleepLockCycle()
     private static var pendingSwitchOnDisplayWake: Bool = false
     private static var pendingSwitchSource: String = "display_wake"
     private static var wakeRetryGeneration: UInt64 = 0
@@ -108,12 +164,6 @@ final class OPDUnlockDaemonClient {
         return unsafeBitCast(ptr, to: SACVoidFn.self)
     }()
 
-    static func setCachedAuthDBEnabled(_ enabled: Bool) {
-        cacheLock.lock()
-        cachedAuthDBEnabled = enabled
-        cacheLock.unlock()
-    }
-
     static func getCachedAuthDBEnabled() -> Bool? {
         cacheLock.lock()
         let v = cachedAuthDBEnabled
@@ -125,7 +175,9 @@ final class OPDUnlockDaemonClient {
     /// `owner == "Window Server"`, onscreen, alpha > 0) so we never switch sessions while it is live.
     private static func hasActiveSleepCurtainWindow() -> Bool {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
-            return false
+            // Treat a temporarily unavailable window list like the curtain.
+            // The bounded wake check can retry without switching underneath it.
+            return true
         }
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int, layer == 2147483646 else { continue }
@@ -139,18 +191,111 @@ final class OPDUnlockDaemonClient {
         return false
     }
 
-    private static func displaySleepBlankState() -> (deferNeeded: Bool, asleepFlag: Bool, cgAsleep: Bool, curtain: Bool) {
+    private static func tabletDisplayIsAsleep() -> Bool {
+        let panel = OPDPanelDisplayID()
+        return CGDisplayIsAsleep(panel == kCGNullDirectDisplay ? CGMainDisplayID() : panel) != 0
+    }
+
+    private static func displayIsObscured() -> Bool {
         cacheLock.lock()
-        let flag = displayIsAsleep
+        let flag = displayIsAsleep || sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime)
         cacheLock.unlock()
-        let cgAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
-        let curtain = hasActiveSleepCurtainWindow()
-        return (flag || cgAsleep || curtain, flag, cgAsleep, curtain)
+        return flag || tabletDisplayIsAsleep() || OPDNativeSleepPolicy.panelLit() == false ||
+            hasActiveSleepCurtainWindow()
+    }
+
+    // During descent only remember eligibility. Even an explicit native lock
+    // can cause user activity while the display and keyboard are powering down.
+    static func noteSystemWillSleep() {
+        let eligible = OPDNativeSleepPolicy.personalConsole() && !OPDNativeSleepPolicy.locked() &&
+                       OPDNativeSleepPolicy.immediate() == true
+        cacheLock.lock()
+        guard sleepCycle.announce(now: ProcessInfo.processInfo.systemUptime, eligible: eligible) else {
+            cacheLock.unlock()
+            return
+        }
+        wakeRetryGeneration &+= 1
+        cacheLock.unlock()
+        NSLog("OPD sleep hold armed=%d", eligible ? 1 : 0)
+    }
+
+    static func noteSystemDidWake() {
+        cacheLock.lock()
+        let ticket = sleepCycle.systemWake(now: ProcessInfo.processInfo.systemUptime)
+        cacheLock.unlock()
+        if let ticket { reconcileSystemWake(ticket, attempt: 0) }
+    }
+
+    private static func reconcileSystemWake(_ ticket: UInt64, attempt: Int) {
+        cacheLock.lock()
+        let active = ticket == sleepCycle.generation && sleepCycle.resumed
+        cacheLock.unlock()
+        guard active else { return }
+        let lit = OPDNativeSleepPolicy.panelLit()
+        // Start the native lock before waiting for the WindowServer curtain
+        // or enumerating windows. The OPD handoff stays behind both gates.
+        if lit != false {
+            let ownSession = OPDNativeSleepPolicy.personalConsole()
+            let alreadyLocked = ownSession && OPDNativeSleepPolicy.locked()
+            let zeroGrace = ownSession && !alreadyLocked ? OPDNativeSleepPolicy.immediate() : nil
+            cacheLock.lock()
+            let start = sleepCycle.takeNativeRequest(ticket, now: ProcessInfo.processInfo.systemUptime,
+                panelLit: lit, owner: ownSession, locked: alreadyLocked, immediate: zeroGrace,
+                switching: switchedForCurrentLock)
+            cacheLock.unlock()
+            if start {
+                NSLog("OPD sleep resume native lock")
+                requestNativeLock()
+            }
+        }
+        let visible = lit != false && !tabletDisplayIsAsleep() && !hasActiveSleepCurtainWindow()
+        let owner = visible && OPDNativeSleepPolicy.personalConsole()
+        let locked = owner && OPDNativeSleepPolicy.locked()
+        let immediate = owner && !locked ? OPDNativeSleepPolicy.immediate() : nil
+        cacheLock.lock()
+        let result = sleepCycle.decide(ticket, now: ProcessInfo.processInfo.systemUptime,
+            panelLit: lit, visible: visible, owner: owner, locked: locked, immediate: immediate,
+            switching: switchedForCurrentLock, settled: attempt >= 2)
+        if result != .ignore && result != .wait {
+            displayIsAsleep = false
+            pendingSwitchOnDisplayWake = false
+            wakeRetryGeneration &+= 1
+        }
+        cacheLock.unlock()
+        switch result {
+        case .ignore, .finish: break
+        case .wait:
+            // Do not poll throughout dark wake. A subsequent screensDidWake
+            // can restart this bounded check, in either notification order.
+            if attempt < 15 {
+                let pause = [0.016, 0.032, 0.064, 0.096]
+                DispatchQueue.main.asyncAfter(deadline: .now() + (attempt < pause.count ? pause[attempt] : 0.15)) {
+                    reconcileSystemWake(ticket, attempt: attempt + 1)
+                }
+            }
+        case .lock:
+            NSLog("OPD sleep resume native lock")
+            requestNativeLock()
+        case .locked:
+            NSLog("OPD sleep resume confirmed lock")
+            switchToLoginWindowIfAuthDBEnabled(source: "system_wake")
+        }
+    }
+
+    static func noteSessionResigned() {
+        cacheLock.lock()
+        sleepCycle.end()
+        pendingSwitchOnDisplayWake = false
+        wakeRetryGeneration &+= 1
+        cacheRevision &+= 1
+        statusQuery.cancel()
+        cacheLock.unlock()
     }
 
     static func noteDisplayDidSleep() {
         cacheLock.lock()
         displayIsAsleep = true
+        sleepCycle.displayChanged(lit: false)
         wakeRetryGeneration &+= 1
         cacheLock.unlock()
     }
@@ -158,174 +303,192 @@ final class OPDUnlockDaemonClient {
     static func noteDisplayDidWake() {
         cacheLock.lock()
         displayIsAsleep = false
+        sleepCycle.displayChanged(lit: true)
+        if sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime) {
+            let ticket = sleepCycle.resumed ? sleepCycle.generation : nil
+            cacheLock.unlock()
+            if let ticket { reconcileSystemWake(ticket, attempt: 0) }
+            return
+        }
+        // Sleep can interrupt both the distributed notification and secure
+        // input polling. Check the real console lock at wake, without waiting
+        // for the next 0.5 s watcher tick. An unlocked wake never redirects.
+        if !pendingSwitchOnDisplayWake && !switchedForCurrentLock && cachedAuthDBEnabled == true {
+            pendingSwitchOnDisplayWake = true
+            pendingSwitchSource = "display_wake"
+        }
+        let needsStatus = !switchedForCurrentLock && cachedAuthDBEnabled == nil
         let shouldSwitch = pendingSwitchOnDisplayWake
         let src = pendingSwitchSource
         wakeRetryGeneration &+= 1
         let gen = wakeRetryGeneration
         cacheLock.unlock()
+        if needsStatus {
+            // A wake immediately after login can race the first status reply.
+            // Join its generation; an intervening unlock invalidates the ticket.
+            refreshStatusAsync(redirectFrom: "display_wake")
+            return
+        }
         guard shouldSwitch else { return }
         schedulePendingSwitchAfterWake(generation: gen, source: src, attempt: 0)
     }
 
-    private static func schedulePendingSwitchAfterWake(generation: UInt64, source: String, attempt: Int) {
-        let delay: TimeInterval = (attempt == 0) ? 0.18 : 0.15
+    private static func schedulePendingSwitchAfterWake(generation: UInt64, source: String, attempt: Int,
+                                                       delay: TimeInterval = 0) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             cacheLock.lock()
-            let valid = (wakeRetryGeneration == generation) && pendingSwitchOnDisplayWake && !displayIsAsleep
+            let valid = wakeRetryGeneration == generation && pendingSwitchOnDisplayWake && !displayIsAsleep
             cacheLock.unlock()
             guard valid else { return }
 
-            guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return }
-            let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool) ?? true
-            let screenLocked = (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
-            if !onConsole || !screenLocked {
-                cacheLock.lock()
-                if wakeRetryGeneration == generation {
-                    pendingSwitchOnDisplayWake = false
-                }
-                cacheLock.unlock()
-                print(String(format: "[%.3f] [kbd-lock] cancel deferred switch on wake onConsole=%d locked=%d",
-                             CACurrentMediaTime(), onConsole ? 1 : 0, screenLocked ? 1 : 0))
-                fflush(stdout)
-                return
-            }
-
-            let cgAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
-            let curtain = hasActiveSleepCurtainWindow()
-            if (cgAsleep || curtain) && attempt < 12 {
-                schedulePendingSwitchAfterWake(generation: generation, source: source, attempt: attempt + 1)
+            let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+            let onConsole = dict?[kCGSessionOnConsoleKey as String] as? Bool
+            let locked = (dict?["CGSSessionScreenIsLocked"] as? Bool) == true
+            let obscured = onConsole == true && locked && displayIsObscured()
+            let action = OPDLockWakeAction.decide(attempt: attempt, onConsole: onConsole,
+                                                  locked: locked, obscured: obscured)
+            if case .retry(let interval) = action {
+                schedulePendingSwitchAfterWake(generation: generation, source: source,
+                                               attempt: attempt + 1, delay: interval)
                 return
             }
 
             cacheLock.lock()
-            if wakeRetryGeneration == generation {
-                pendingSwitchOnDisplayWake = false
-            }
+            let current = wakeRetryGeneration == generation && pendingSwitchOnDisplayWake && !displayIsAsleep
+            if current { pendingSwitchOnDisplayWake = false }
             cacheLock.unlock()
-
-            if cgAsleep || curtain {
-                print(String(format: "[%.3f] [kbd-lock] abort deferred switch after wake timeout cgAsleep=%d curtain=%d",
-                             CACurrentMediaTime(), cgAsleep ? 1 : 0, curtain ? 1 : 0))
-                fflush(stdout)
-                return
-            }
-
-            switchToLoginWindowIfAuthDBEnabled(source: "wake_from_\(source)")
+            guard current, action == .redirect, getCachedAuthDBEnabled() == true else { return }
+            performLoginWindowSwitch(source: "wake_from_\(source)")
         }
     }
 
     static func resetLockSwitchLatch(source: String = "unlock") {
         cacheLock.lock()
-        let was = switchedForCurrentLock
-        let wasPending = pendingSwitchOnDisplayWake
         switchedForCurrentLock = false
         pendingSwitchOnDisplayWake = false
         wakeRetryGeneration &+= 1
+        cacheRevision &+= 1
+        statusQuery.cancel()
         cacheLock.unlock()
-        if was || wasPending {
-            print(String(format: "[%.3f] [kbd-lock] resetLockSwitchLatch src=%@ was=%d pending=%d",
-                         CACurrentMediaTime(), source, was ? 1 : 0, wasPending ? 1 : 0))
-            fflush(stdout)
-        }
+        primeCacheAsync()
     }
 
     private static func tryAcquireLockSwitchLatch() -> Bool {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        if switchedForCurrentLock { return false }
+        if switchedForCurrentLock || displayIsAsleep ||
+            sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime) { return false }
         switchedForCurrentLock = true
+        pendingSwitchOnDisplayWake = false
         return true
     }
 
-    /// Warms `authdbEnabled` cache and `login.framework` symbol off the main thread so
-    /// subsequent `com.apple.screenIsLocked` / Power-key lock triggers incur 0 ms I/O.
+    /// Keep the daemon's socket timeout and the first framework load off the event loop.
     static func primeCacheAsync() {
-        _ = sacSwitchToLoginWindowFn
-        DispatchQueue.global(qos: .utility).async {
+        refreshStatusAsync(redirectFrom: nil)
+    }
+
+    private static func refreshStatusAsync(redirectFrom source: String?) {
+        cacheLock.lock()
+        let token = statusQuery.request(redirectFrom: source)
+        cacheLock.unlock()
+        guard let token else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = sacSwitchToLoginWindowFn
+            _ = sacLockScreenImmediateFn
             _ = send(["cmd": "status"])
-        }
-    }
-
-    // Invoked by Power key (kGestKeyLockScreen) or "立即锁屏" button:
-    //   - If OPDUnlock AuthDB is active -> Path 2B SACSwitchToLoginWindow() (zero double-lock!)
-    //   - Otherwise -> stock SACLockScreenImmediate()
-    static func triggerLockScreen() {
-        // Guard: NEVER call SACSwitchToLoginWindow() if session is already off-console (prevents stacked loginwindows)
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-           let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
-           !onConsole {
-            return
-        }
-        let useSwitch: Bool
-        if let cached = getCachedAuthDBEnabled() {
-            useSwitch = cached
-        } else {
-            let status = send(["cmd": "status"])
-            useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
-        }
-        if useSwitch {
-            let sleepState = displaySleepBlankState()
-            if sleepState.deferNeeded {
+            DispatchQueue.main.async {
                 cacheLock.lock()
-                pendingSwitchOnDisplayWake = true
-                pendingSwitchSource = "trigger_lock"
+                let source = statusQuery.finish(token)
+                let enabled = cachedAuthDBEnabled == true && !switchedForCurrentLock
                 cacheLock.unlock()
-                print(String(format: "[%.3f] [kbd-lock] defer triggerLockScreen until display wake flag=%d cgAsleep=%d curtain=%d",
-                             CACurrentMediaTime(), sleepState.asleepFlag ? 1 : 0, sleepState.cgAsleep ? 1 : 0, sleepState.curtain ? 1 : 0))
-                fflush(stdout)
-                return
+                guard let source, enabled else { return }
+                switchToLoginWindowIfAuthDBEnabled(source: source)
             }
-            guard tryAcquireLockSwitchLatch() else { return }
-            sacSwitchToLoginWindowFn?()
-        } else {
-            sacLockScreenImmediateFn?()
         }
     }
 
-    // Invoked on `com.apple.screenIsLocked` (`.deliverImmediately`), `Ctrl+Cmd+Q`, or
-    // `CGSSessionScreenIsLocked` rising edge:
-    // macOS's native LockScreen shield blocks all Aqua-session virtual keyboard windows.
-    // Strictly latched ONCE per lock cycle (`tryAcquireLockSwitchLatch`) so we never
-    // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
-    // Crucially, if the lock originated from Display Sleep (or while WindowServer's
-    // layer=2147483646 sleep curtain is onscreen), defer until `screensDidWakeNotification`
-    // so WindowServer cleanly tears down the curtain in this session before FUS switch.
+    // Preserve the original keyboard shortcut if either lock entry is
+    // unavailable or the desktop cannot confirm the current configuration.
+    static var canRequestDirectLock: Bool {
+        getCachedAuthDBEnabled() == true && sacSwitchToLoginWindowFn != nil && sacLockScreenImmediateFn != nil
+    }
+
+    // Give a running key click a short head start on the native transition.
+    // Its wait counts against the same budget as a subsequent redirect.
+    private static func requestNativeLock() {
+        guard let lock = sacLockScreenImmediateFn else { return }
+        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.025)
+        lock()
+    }
+
+    // A direct request must lock now, even if the daemon has not answered yet.
+    // Native lock notifications can then redirect this same, still-locked session.
+    static func triggerLockScreen() {
+        let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let console = dict?[kCGSessionOnConsoleKey as String] as? Bool
+        if console == false { return }
+        let enabled = getCachedAuthDBEnabled()
+        guard console == true, enabled == true, sacSwitchToLoginWindowFn != nil else {
+            requestNativeLock()
+            if enabled == nil || console == nil { refreshStatusAsync(redirectFrom: "trigger_lock") }
+            return
+        }
+        if deferSwitchWhileObscured(source: "trigger_lock") {
+            requestNativeLock()
+            return
+        }
+        performLoginWindowSwitch(source: "trigger_lock", direct: true)
+    }
+
+    // A pending switch must survive display sleep, but not a later unlock or
+    // session change. A transient curtain may clear without a wake notification.
+    private static func deferSwitchWhileObscured(source: String, awaitingLock: Bool = false) -> Bool {
+        guard awaitingLock || displayIsObscured() else { return false }
+        cacheLock.lock()
+        let startRetry = !pendingSwitchOnDisplayWake && !displayIsAsleep &&
+            !sleepCycle.holdsSwitch(now: ProcessInfo.processInfo.systemUptime)
+        let generation = wakeRetryGeneration
+        pendingSwitchOnDisplayWake = true
+        pendingSwitchSource = source
+        cacheLock.unlock()
+        if startRetry {
+            schedulePendingSwitchAfterWake(generation: generation, source: source, attempt: 0)
+        }
+        return true
+    }
+
     static func switchToLoginWindowIfAuthDBEnabled(source: String = "unknown") {
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-           let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
-           !onConsole {
+        let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let onConsole = dict?[kCGSessionOnConsoleKey as String] as? Bool
+        guard onConsole != false else { return }
+        guard let enabled = getCachedAuthDBEnabled() else {
+            refreshStatusAsync(redirectFrom: source)
             return
         }
-        let wasCached = getCachedAuthDBEnabled() != nil
-        let enabled: Bool
-        if let cached = getCachedAuthDBEnabled() {
-            enabled = cached
-        } else {
-            let status = send(["cmd": "status"])
-            enabled = (status?["authdbEnabled"] as? Bool) ?? false
-        }
-        guard enabled else { return }
-        let sleepState = displaySleepBlankState()
-        if sleepState.deferNeeded {
+        // The distributed notification may precede the actual lock flag.
+        // The focus watcher has already latched the edge and will not resend
+        // it. Use the same bounded confirmation as wake, never the notification
+        // alone. Explicit desktop requests have their own immediate lock path.
+        let locked = dict?["CGSSessionScreenIsLocked"] as? Bool == true
+        guard enabled, !deferSwitchWhileObscured(source: source,
+                                                 awaitingLock: onConsole != true || !locked) else { return }
+        performLoginWindowSwitch(source: source)
+    }
+
+    private static func performLoginWindowSwitch(source: String, direct: Bool = false) {
+        guard let switchToLogin = sacSwitchToLoginWindowFn, tryAcquireLockSwitchLatch() else { return }
+        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.1)
+        // A queued unlock or a new curtain can arrive during audio drain.
+        guard OPDNativeSleepPolicy.personalConsole(), !displayIsObscured(),
+              direct || OPDNativeSleepPolicy.locked() else {
             cacheLock.lock()
-            let alreadyPending = pendingSwitchOnDisplayWake
-            pendingSwitchOnDisplayWake = true
-            pendingSwitchSource = source
+            switchedForCurrentLock = false
             cacheLock.unlock()
-            if !alreadyPending {
-                print(String(format: "[%.3f] [kbd-lock] defer switchToLoginWindow until display wake src=%@ flag=%d cgAsleep=%d curtain=%d",
-                             CACurrentMediaTime(), source, sleepState.asleepFlag ? 1 : 0, sleepState.cgAsleep ? 1 : 0, sleepState.curtain ? 1 : 0))
-                fflush(stdout)
-            }
+            if direct && OPDNativeSleepPolicy.personalConsole() { requestNativeLock() }
             return
         }
-        guard tryAcquireLockSwitchLatch() else { return }
-        let now = CACurrentMediaTime()
-        let wallMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        print(String(format: "[%.3f] [kbd-lock] switchToLoginWindow src=%@ wall_ms=%lld cached=%d",
-                     now, source, wallMs, wasCached ? 1 : 0))
-        fflush(stdout)
-        sacSwitchToLoginWindowFn?()
+        switchToLogin()
     }
 }
 
@@ -335,7 +498,7 @@ final class OPDUnlockDaemonClient {
 final class OPDUnlockSettingsStore: ObservableObject {
     @Published var daemonReachable: Bool = false
     @Published var authdbEnabled: Bool = false
-    @Published var autoLoginEnabled: Bool = false
+    @Published var loginStatus = OPDLoginStatus()
     @Published var username: String = NSUserName()
     @Published var pinEnabled: Bool = false
     @Published var pinLength: Int = 4
@@ -348,37 +511,59 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var forceNativePassword: Bool = false
     @Published var feedbackText: String = ""
     @Published var feedbackIsError: Bool = false
-    @Published var busy: Bool = false
+    @Published var busy: Bool = false {
+        didSet { if busy { revision &+= 1 } }
+    }
+
+    // Showing the window, selecting Power and inserting the card can all
+    // request status in one run-loop turn. Keep one read in flight, order
+    // preference writes, and discard replies predating a user edit.
+    private let settingsIO = DispatchQueue(label: "org.unixnu.opdtouch.settings", qos: .userInitiated)
+    private var refreshing = false
+    private var revision: UInt64 = 0
 
     func refresh() {
-        Task.detached(priority: .userInitiated) {
+        guard !refreshing, !busy else { return }
+        refreshing = true
+        let ticket = revision
+        settingsIO.async {
             let resp = OPDUnlockDaemonClient.send(["cmd": "status"])
-            await MainActor.run {
+            DispatchQueue.main.async {
+                self.refreshing = false
+                guard ticket == self.revision else { return }
                 self.apply(resp)
             }
         }
     }
 
+    private func setIfChanged<Value: Equatable>(
+        _ field: ReferenceWritableKeyPath<OPDUnlockSettingsStore, Value>, _ value: Value
+    ) {
+        if self[keyPath: field] != value { self[keyPath: field] = value }
+    }
+
     private func apply(_ resp: [String: Any]?) {
         guard let resp, (resp["ok"] as? Bool) == true else {
-            daemonReachable = false
+            setIfChanged(\.daemonReachable, false)
             return
         }
-        daemonReachable = true
-        authdbEnabled = (resp["authdbEnabled"] as? Bool) ?? false
-        autoLoginEnabled = (resp["autoLoginEnabled"] as? Bool) ?? false
+        setIfChanged(\.daemonReachable, true)
+        setIfChanged(\.authdbEnabled, (resp["authdbEnabled"] as? Bool) ?? false)
+        setIfChanged(\.loginStatus, OPDLoginStatus(system: resp["autoLoginEnabled"] as? Bool,
+                                                 boot: resp["devAutoLoginBootArg"] as? Bool,
+                                                 used: resp["bootAutoLoginDone"] as? Bool))
         let vaultPresent = (resp["vaultPresent"] as? Bool) ?? false
-        if vaultPresent, let u = resp["username"] as? String, !u.isEmpty { username = u }
+        if vaultPresent, let u = resp["username"] as? String, !u.isEmpty { setIfChanged(\.username, u) }
         else if username.isEmpty { username = NSUserName() }
-        pinEnabled = (resp["pinEnabled"] as? Bool) ?? false
-        pinLength = (resp["pinLength"] as? Int) ?? 4
-        patternEnabled = (resp["patternEnabled"] as? Bool) ?? false
-        defaultMode = (resp["defaultMode"] as? String) ?? "pin"
-        handedness = (resp["handedness"] as? String) ?? "center"
-        hidePattern = (resp["hidePattern"] as? Bool) ?? false
-        failCount = (resp["failCount"] as? Int) ?? 0
-        cooldownRemaining = (resp["cooldownRemaining"] as? Int) ?? 0
-        forceNativePassword = (resp["forceNativePassword"] as? Bool) ?? false
+        setIfChanged(\.pinEnabled, (resp["pinEnabled"] as? Bool) ?? false)
+        setIfChanged(\.pinLength, (resp["pinLength"] as? Int) ?? 4)
+        setIfChanged(\.patternEnabled, (resp["patternEnabled"] as? Bool) ?? false)
+        setIfChanged(\.defaultMode, (resp["defaultMode"] as? String) ?? "pin")
+        setIfChanged(\.handedness, (resp["handedness"] as? String) ?? "center")
+        setIfChanged(\.hidePattern, (resp["hidePattern"] as? Bool) ?? false)
+        setIfChanged(\.failCount, (resp["failCount"] as? Int) ?? 0)
+        setIfChanged(\.cooldownRemaining, (resp["cooldownRemaining"] as? Int) ?? 0)
+        setIfChanged(\.forceNativePassword, (resp["forceNativePassword"] as? Bool) ?? false)
     }
 
     func updatePrefs(defaultMode: String? = nil, handedness: String? = nil, hidePattern: Bool? = nil) {
@@ -386,9 +571,14 @@ final class OPDUnlockSettingsStore: ObservableObject {
         if let dm = defaultMode { req["defaultMode"] = dm; self.defaultMode = dm }
         if let h = handedness { req["handedness"] = h; self.handedness = h }
         if let hp = hidePattern { req["hidePattern"] = hp; self.hidePattern = hp }
-        Task.detached(priority: .userInitiated) {
+        revision &+= 1
+        let ticket = revision
+        settingsIO.async { [req] in
             let resp = OPDUnlockDaemonClient.send(req)
-            await MainActor.run { self.apply(resp) }
+            DispatchQueue.main.async {
+                guard ticket == self.revision else { return }
+                self.apply(resp)
+            }
         }
     }
 
@@ -406,8 +596,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     self.feedbackIsError = false
                     self.feedbackText = "已安全还原原生登录界面"
                 } else {
+                    let detail = (resp?["detail"] as? String) ?? (resp?["error"] as? String) ?? "服务未响应"
                     self.feedbackIsError = true
-                    self.feedbackText = "停用失败：\((resp?["error"] as? String) ?? "服务未响应")"
+                    self.feedbackText = "停用失败：\(detail)"
                 }
             }
         }
@@ -431,7 +622,8 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "启用失败：\(err)"
+                    let detail = (resp?["detail"] as? String) ?? err
+                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "启用失败：\(detail)"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -458,10 +650,19 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 ])
                 await MainActor.run {
                     self.busy = false
-                    self.apply(enResp ?? resp)
-                    self.feedbackIsError = false
-                    self.feedbackText = "已保存 \(pin.count) 位 PIN 并启用触控解锁"
-                    completion(true, self.feedbackText)
+                    if (enResp?["ok"] as? Bool) == true {
+                        self.apply(enResp)
+                        self.feedbackIsError = false
+                        self.feedbackText = "已保存 \(pin.count) 位 PIN 并启用触控解锁"
+                        completion(true, self.feedbackText)
+                    } else {
+                        self.apply(resp)
+                        let detail = (enResp?["detail"] as? String) ?? (enResp?["error"] as? String) ?? "daemon_unreachable"
+                        let msg = "PIN 已保存，但启用锁屏失败：\(detail)"
+                        self.feedbackIsError = true
+                        self.feedbackText = msg
+                        completion(false, msg)
+                    }
                 }
                 return
             }
@@ -502,10 +703,19 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 ])
                 await MainActor.run {
                     self.busy = false
-                    self.apply(enResp ?? resp)
-                    self.feedbackIsError = false
-                    self.feedbackText = "已保存手势并启用触控解锁"
-                    completion(true, self.feedbackText)
+                    if (enResp?["ok"] as? Bool) == true {
+                        self.apply(enResp)
+                        self.feedbackIsError = false
+                        self.feedbackText = "已保存手势并启用触控解锁"
+                        completion(true, self.feedbackText)
+                    } else {
+                        self.apply(resp)
+                        let detail = (enResp?["detail"] as? String) ?? (enResp?["error"] as? String) ?? "daemon_unreachable"
+                        let msg = "手势已保存，但启用锁屏失败：\(detail)"
+                        self.feedbackIsError = true
+                        self.feedbackText = msg
+                        completion(false, msg)
+                    }
                 }
                 return
             }
@@ -559,47 +769,26 @@ final class OPDUnlockSettingsStore: ObservableObject {
 @available(macOS 26.0, *)
 struct OPDMiniPatternRecorder: View {
     @Binding var recordedNodes: [Int]
-    @State private var currentPoint: CGPoint? = nil
-    @State private var dragging = false
+    @Environment(\.isEnabled) private var isEnabled
+    @GestureState private var touching = false
+    @State private var stroke = OPDPatternStroke()
 
-    private let size: CGFloat = 192
-    private var spacing: CGFloat { size / 3.0 }
-
-    private func center(for i: Int) -> CGPoint {
-        CGPoint(x: spacing * (CGFloat(i % 3) + 0.5), y: spacing * (CGFloat(i / 3) + 0.5))
-    }
-
-    private func midpoint(_ a: Int, _ b: Int) -> Int? {
-        let ar = a / 3, ac = a % 3, br = b / 3, bc = b % 3
-        let dr = ar - br, dc = ac - bc
-        if (dr == 0 && abs(dc) == 2) || (dc == 0 && abs(dr) == 2) || (abs(dr) == 2 && abs(dc) == 2) {
-            return ((ar + br) / 2) * 3 + ((ac + bc) / 2)
-        }
-        return nil
-    }
-
-    private func hit(_ pt: CGPoint) -> Int? {
-        for i in 0..<9 {
-            let c = center(for: i)
-            let dx = pt.x - c.x, dy = pt.y - c.y
-            if dx * dx + dy * dy <= 24 * 24 { return i }
-        }
-        return nil
-    }
+    private let geometry = OPDPatternGeometry(size: 192, radius: 24)
+    private var visibleNodes: [Int] { stroke.location == nil ? recordedNodes : stroke.nodes }
 
     var body: some View {
         ZStack {
             Canvas { ctx, _ in
-                guard !recordedNodes.isEmpty else { return }
+                guard !visibleNodes.isEmpty else { return }
                 var p = Path()
-                p.move(to: center(for: recordedNodes[0]))
-                for n in recordedNodes.dropFirst() { p.addLine(to: center(for: n)) }
-                if dragging, let cp = currentPoint { p.addLine(to: cp) }
+                p.move(to: geometry.center(for: visibleNodes[0]))
+                for n in visibleNodes.dropFirst() { p.addLine(to: geometry.center(for: n)) }
+                if let cp = stroke.location { p.addLine(to: cp) }
                 ctx.stroke(p, with: .color(kUnlockBlue.opacity(0.9)),
                            style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
             }
             ForEach(0..<9, id: \.self) { i in
-                let on = recordedNodes.contains(i)
+                let on = visibleNodes.contains(i)
                 Circle()
                     .fill(on ? Color.white : Color.white.opacity(0.18))
                     .frame(width: 34, height: 34)
@@ -608,32 +797,36 @@ struct OPDMiniPatternRecorder: View {
                             .fill(on ? kUnlockBlue : Color.white.opacity(0.75))
                             .frame(width: on ? 12 : 8, height: on ? 12 : 8)
                     )
-                    .position(center(for: i))
+                    .position(geometry.center(for: i))
             }
         }
-        .frame(width: size, height: size)
+        .frame(width: geometry.size, height: geometry.size)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { v in
-                    if !dragging {
-                        dragging = true
-                        recordedNodes = []
-                    }
-                    currentPoint = v.location
-                    if let h = hit(v.location), !recordedNodes.contains(h) {
-                        if let prev = recordedNodes.last, let m = midpoint(prev, h), !recordedNodes.contains(m) {
-                            recordedNodes.append(m)
-                        }
-                        recordedNodes.append(h)
-                    }
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .updating($touching) { _, active, _ in active = true }
+                .onChanged { value in
+                    guard isEnabled else { stroke.ignoreUntilLift(); return }
+                    stroke.move(from: value.startLocation, to: value.location, in: geometry)
                 }
-                .onEnded { _ in
-                    dragging = false
-                    currentPoint = nil
+                .onEnded { value in
+                    guard isEnabled else { stroke.reset(); return }
+                    let completed = stroke.finish(at: value.location, in: geometry)
+                    if !completed.isEmpty { recordedNodes = completed }
                 }
         )
+        .onChange(of: touching) { _, active in
+            // SwiftUI resets GestureState even if a cancelled drag has no onEnded.
+            if !active { stroke.reset() }
+        }
+        .onChange(of: isEnabled) { _, allowed in
+            if !allowed { stroke.interrupt() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            stroke.interrupt()
+        }
+        .onDisappear { stroke.reset() }
     }
 }
 
@@ -647,11 +840,85 @@ enum OPDUnlockEditorMode {
     case syncPassword
 }
 
+// MARK: - Native AppKit Secure Input Field (avoids macOS 27.3 grouped-Form SecureField quirks)
+
+private struct OPDSecureInputField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    var focusToken: Int
+    var onSubmit: () -> Void
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: OPDSecureInputField
+        var lastFocusToken: Int = 0
+
+        init(_ parent: OPDSecureInputField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            let val = tf.stringValue
+            if parent.text != val {
+                parent.text = val
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                parent.onSubmit()
+                return true
+            }
+            return false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSecureTextField {
+        let tf = NSSecureTextField()
+        tf.placeholderString = placeholder
+        tf.bezelStyle = .roundedBezel
+        tf.font = NSFont.systemFont(ofSize: 13)
+        tf.usesSingleLineMode = true
+        tf.lineBreakMode = .byTruncatingTail
+        tf.isEditable = true
+        tf.isSelectable = true
+        tf.focusRingType = .default
+        tf.appearance = NSAppearance(named: .darkAqua)
+        tf.delegate = context.coordinator
+        tf.stringValue = text
+        return tf
+    }
+
+    func updateNSView(_ nsView: NSSecureTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
+        }
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+            if let editor = nsView.currentEditor() {
+                let len = (text as NSString).length
+                editor.selectedRange = NSRange(location: len, length: 0)
+            }
+        }
+        if focusToken != context.coordinator.lastFocusToken {
+            context.coordinator.lastFocusToken = focusToken
+            if focusToken > 0 {
+                DispatchQueue.main.async {
+                    nsView.window?.makeFirstResponder(nsView)
+                }
+            }
+        }
+    }
+}
+
 @available(macOS 26.0, *)
 struct OPDUnlockControlCard: View {
     @ObservedObject var unlockStore: OPDUnlockSettingsStore
     @Binding var expanded: Bool
-    let onDismissPanel: () -> Void
+    let requestLock: () -> Void
 
     @State private var editor: OPDUnlockEditorMode = .none
     @State private var macosPassword: String = ""
@@ -659,12 +926,31 @@ struct OPDUnlockControlCard: View {
     @State private var recordedPattern: [Int] = []
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
+    @State private var passwordFocusToken: Int = 0
+    @State private var pinFocusToken: Int = 0
+
+    private func openEditor(_ next: OPDUnlockEditorMode) {
+        editor = next
+        macosPassword = ""
+        newPin = ""
+        recordedPattern = []
+        localMsg = ""
+        localErr = false
+        if next != .none {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                passwordFocusToken &+= 1
+                OPDTouchBridge.postRemoteCommand("org.unixnu.opdkbd.Command", object: "show")
+            }
+        } else {
+            NSApp?.keyWindow?.makeFirstResponder(nil)
+        }
+    }
 
     private var subtitleText: String {
         if !unlockStore.daemonReachable { return "后台服务未连接" }
         if !unlockStore.authdbEnabled {
             if unlockStore.pinEnabled || unlockStore.patternEnabled { return "已配置 · 未启用" }
-            return "未配置"
+            return "未配置 · 请先设 PIN 或录手势"
         }
         let modeName = unlockStore.defaultMode == "pattern" ? "九宫格手势" : "\(unlockStore.pinLength) 位 PIN"
         return "已启用 · \(modeName)"
@@ -706,10 +992,7 @@ struct OPDUnlockControlCard: View {
 
                 // Quick Lock Screen button
                 Button {
-                    onDismissPanel()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        OPDUnlockDaemonClient.triggerLockScreen()
-                    }
+                    DispatchQueue.main.async { requestLock() }
                 } label: {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 12, weight: .semibold))
@@ -757,14 +1040,9 @@ struct OPDUnlockControlCard: View {
                                 if !wantOn {
                                     unlockStore.disableUnlock(reenableAutoLogin: false)
                                 } else if unlockStore.pinEnabled || unlockStore.patternEnabled {
-                                    editor = .enableAuth
-                                    macosPassword = ""
-                                    localMsg = ""
+                                    openEditor(.enableAuth)
                                 } else {
-                                    editor = .pin
-                                    macosPassword = ""
-                                    newPin = ""
-                                    localMsg = ""
+                                    openEditor(.pin)
                                 }
                             }
                         ))
@@ -840,23 +1118,14 @@ struct OPDUnlockControlCard: View {
                     HStack(spacing: 6) {
                         actionPill(icon: "circle.grid.3x3.fill",
                                    label: unlockStore.pinEnabled ? "改 PIN" : "设 PIN") {
-                            editor = (editor == .pin) ? .none : .pin
-                            macosPassword = ""
-                            newPin = ""
-                            localMsg = ""
+                            openEditor(editor == .pin ? .none : .pin)
                         }
                         actionPill(icon: "point.3.connected.trianglepath.dotted",
                                    label: unlockStore.patternEnabled ? "改手势" : "录手势") {
-                            editor = (editor == .pattern) ? .none : .pattern
-                            macosPassword = ""
-                            recordedPattern = []
-                            localMsg = ""
+                            openEditor(editor == .pattern ? .none : .pattern)
                         }
                         actionPill(icon: "arrow.triangle.2.circlepath", label: "同步密码") {
-                            editor = (editor == .syncPassword) ? .none : .syncPassword
-                            macosPassword = ""
-                            newPin = ""
-                            localMsg = ""
+                            openEditor(editor == .syncPassword ? .none : .syncPassword)
                         }
                     }
 
@@ -880,10 +1149,8 @@ struct OPDUnlockControlCard: View {
                 .padding(.vertical, 10)
             }
         }
-        .glassEffect(.clear.tint(kUnlockGlassTint), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .onAppear {
-            unlockStore.refresh()
-        }
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
     }
 
     @ViewBuilder
@@ -893,22 +1160,58 @@ struct OPDUnlockControlCard: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
 
-            SecureField("输入当前 macOS 登录密码校验", text: $macosPassword)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            OPDSecureInputField(
+                placeholder: "输入当前 macOS 登录密码校验",
+                text: $macosPassword,
+                focusToken: passwordFocusToken
+            ) {
+                if editor == .pin || editor == .syncPassword {
+                    pinFocusToken &+= 1
+                } else {
+                    commitEditor()
+                }
+            }
+            .frame(height: 26)
+            .overlay(alignment: .trailing) {
+                Button {
+                    macosPassword = ""
+                    passwordFocusToken &+= 1
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .padding(.trailing, 6)
+                }
+                .buttonStyle(.plain)
+                .help("清空")
+                .opacity(macosPassword.isEmpty ? 0 : 1)
+                .allowsHitTesting(!macosPassword.isEmpty)
+            }
 
             if editor == .pin || editor == .syncPassword {
-                SecureField("输入 4 或 6 位数字 PIN", text: $newPin)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                OPDSecureInputField(
+                    placeholder: "输入 4–8 位数字 PIN",
+                    text: $newPin,
+                    focusToken: pinFocusToken
+                ) {
+                    commitEditor()
+                }
+                .frame(height: 26)
+                .overlay(alignment: .trailing) {
+                    Button {
+                        newPin = ""
+                        pinFocusToken &+= 1
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .padding(.trailing, 6)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空")
+                    .opacity(newPin.isEmpty ? 0 : 1)
+                    .allowsHitTesting(!newPin.isEmpty)
+                }
             }
 
             if editor == .pattern {
@@ -930,10 +1233,7 @@ struct OPDUnlockControlCard: View {
 
             HStack(spacing: 8) {
                 Button("取消") {
-                    editor = .none
-                    macosPassword = ""
-                    newPin = ""
-                    recordedPattern = []
+                    openEditor(.none)
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))

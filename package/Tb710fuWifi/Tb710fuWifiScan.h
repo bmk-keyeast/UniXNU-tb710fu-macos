@@ -5,6 +5,39 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "nw_abi.h"
+
+/* Request 86, IO80211 26C5035r. Read unaligned fields with memcpy and
+ * copy only the declared bytes. A zero-length entry requests a wildcard
+ * alongside the directed probes. Preserve its position, including first. */
+static inline int tb710fu_wifi_scan_names(const uint8_t *req, size_t bytes,
+                                         struct nw_wifi_scan_names *names)
+{
+    uint32_t count;
+    if (!names) return -1;
+    memset(names, 0, sizeof(*names));
+    if (!req || bytes < 0x204u) return -1;
+    memcpy(&count, req + 8, sizeof(count));
+    if (count > NW_WIFI_SCAN_NAMES_MAX) return -1;
+    uint8_t used = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = req + 0xcu + i * 40u;
+        uint32_t len;
+        memcpy(&len, entry + 4, sizeof(len));
+        if (len > 32) return -1;
+        uint8_t j = 0;
+        for (; j < used; ++j)
+            if (names->records[j][0] == len &&
+                !memcmp(names->records[j] + 1, entry + 8, len)) break;
+        if (j != used) continue;
+        names->records[used][0] = (uint8_t)len;
+        memcpy(names->records[used] + 1, entry + 8, len);
+        ++used;
+    }
+    /* Standalone wildcard requests retain the normal cache/TX policy. */
+    if (used > 1 || names->records[0][0]) names->count = used;
+    return 0;
+}
 
 /* Keep the channel list the device advertises and the scan filter in sync. */
 static const uint16_t tb710fu_wifi_channels[] = {

@@ -6,6 +6,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Explicit 30-second test on the frontmost settings page. No raw reports.
+@interface TBPenPressureTest : NSObject
+- (BOOL)start;
+- (void)stop;
+@property(nonatomic, readonly) BOOL running;
+@property(nonatomic, readonly) int32_t peak;
+@property(nonatomic, readonly) int32_t maximum;
+@property(nonatomic, readonly) int32_t contacts;
+@end
+
 @interface OPDSubsysKv : NSObject
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic, copy) NSString *val;
@@ -90,7 +100,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL tbPower;
 @property (nonatomic, assign) BOOL batteryPowerValid;
 @property (nonatomic, assign) BOOL usbInputPowerValid;
+@property (nonatomic, assign) BOOL usbBelowBattery;
 @property (nonatomic, assign) BOOL batteryCharging;
+@property (nonatomic, assign) BOOL tbBatTempValid;
+@property (nonatomic, assign) BOOL tbAccelValid;
+@property (nonatomic, copy) NSString *tbUsbType;
+@property (nonatomic, assign) BOOL tbContractValid;
+@property (nonatomic, assign) int32_t tbUsbMaxMa;
+@property (nonatomic, assign) int32_t tbRequestMv;
+@property (nonatomic, assign) int32_t tbRequestMa;
+@property (nonatomic, assign) int32_t tbRequestMw;
+@property (nonatomic, copy) NSString *tbPenText;
+@property (nonatomic, copy, nullable) NSString *tbPenStatus;
+@property (nonatomic, copy) NSString *tbModeText;
+@property (nonatomic, copy) NSArray<NSNumber *> *tbDomainVotes;
+@property (nonatomic, assign) int32_t tbGovernorDeciC;
+@property (nonatomic, assign) int32_t tbTaperPm;
+@property (nonatomic, assign) int32_t tbGpuDeciC;
+@property (nonatomic, assign) int32_t tbL3Mhz;
 
 @property (nonatomic, assign) int32_t accelX;
 @property (nonatomic, assign) int32_t accelY;
@@ -98,6 +125,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) int8_t imuOrient;
 @property (nonatomic, assign) BOOL hallClosed;
 @property (nonatomic, assign) BOOL hallEnable;
+@property (nonatomic, assign) BOOL tbTorchOn;
+@property (nonatomic, assign) BOOL tbDoubleTapOn;
+@property (nonatomic, assign) BOOL tbPenOn;
 @property (nonatomic, assign) BOOL rtcValid;
 
 @property (nonatomic, assign) uint32_t smmuErrCount;
@@ -130,6 +160,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) double gpuMhz;
 @end
 
+typedef void (^OPDTelemetryReportHandler)(NSString * _Nullable basePath, NSError * _Nullable error);
+
+// Schedule and consume samples on the main thread. Hardware reads and report
+// generation are serialized in the background. Callbacks run on the main queue.
 @interface OPDTelemetryBridge : NSObject
 
 @property (nonatomic, readonly, nullable) OPDCoreTelemetrySample *latestSample;
@@ -140,6 +174,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems;
 - (void)startPollingWithInterval:(NSTimeInterval)interval includeSubsystems:(BOOL)includeSubsystems;
+- (void)pauseScheduledPolling;
 - (void)stopPolling;
 - (NSArray<OPDTelemetryHistoryPoint *> *)historyForWindowSeconds:(NSInteger)seconds;
 
@@ -148,10 +183,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)readTorch;
 - (BOOL)readDoubleTap;
 - (BOOL)readPen;
+- (NSString *)readPenStatus;
 - (BOOL)setTorch:(BOOL)on;
 - (BOOL)setDoubleTap:(BOOL)on;
 - (BOOL)setPen:(BOOL)on;
 + (BOOL)setPenPairing:(BOOL)searching NS_SWIFT_NAME(setPenPairing(_:));
++ (BOOL)setPenProLink:(BOOL)connected NS_SWIFT_NAME(setPenProLink(_:));
+- (BOOL)setPenProfile:(BOOL)manual;
 - (BOOL)setAlsEnable:(BOOL)enable;
 - (int32_t)readChargeLimit;
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on
@@ -160,8 +198,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
 
-// Export sanitized desktop report (.json + .md), returns base path or nil on error.
-- (nullable NSString *)exportSanitizedReportWithError:(NSError *_Nullable *_Nullable)error;
+// Export a fresh sanitized desktop report (.json + .md).
+- (void)exportSanitizedReportWithCompletion:(OPDTelemetryReportHandler)completion
+    NS_SWIFT_NAME(exportReport(completion:));
 
 + (BOOL)smmuFsrIsFault:(uint32_t)fsr forCb:(int32_t)cb;
 + (BOOL)smmuFsrIsPresent:(uint32_t)fsr;

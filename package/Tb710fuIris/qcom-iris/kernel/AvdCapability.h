@@ -18,17 +18,17 @@ struct Capability {
     }
 };
 
-// Limit the experiment to the levels covered by the 1080p AVC and
-// 2160p HEVC clips. A profile ID alone never enables another codec.
+// Cover 4K60 AVC (Level 5.2) and 4K120 HEVC (Level 5.2, below Level 6).
+// A profile ID alone never enables another codec.
 constexpr Capability capabilities[] = {
-    {Codec::AVC, 66, 40}, {Codec::AVC, 77, 40}, {Codec::AVC, 100, 40},
-    {Codec::HEVC, 1, 150}, {Codec::HEVC, 2, 150}
+    {Codec::AVC, 66, 52}, {Codec::AVC, 77, 52}, {Codec::AVC, 100, 52},
+    {Codec::HEVC, 1, 156}, {Codec::HEVC, 2, 156}
 };
 inline bool canDecode(Codec codec, uint32_t id, unsigned bits, unsigned level,
                       uint32_t width, uint32_t height) {
     if (width < 96 || height < 96 || width > 4096 || height > 4096) return false;
     const uint64_t area = uint64_t((width + 15) & ~15u) * ((height + 15) & ~15u);
-    if (area > (codec == Codec::AVC ? 8192ull * 256 : 8912896ull)) return false;
+    if (area > 8912896ull) return false;
     for (const auto &cap : capabilities)
         if (cap.accepts(codec, id, bits, level)) return true;
     return false;

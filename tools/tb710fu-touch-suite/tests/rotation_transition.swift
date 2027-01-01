@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Inspect the actual animation objects on a hidden panel. Never rotate the Mac.
+import AppKit
+import QuartzCore
+
+@main
+struct TBRotationTransitionTests {
+    @MainActor static func main() throws {
+        var checks = 0
+        func trusted(_ result: Bool) -> Bool { checks += 1; return result }
+        for pid: pid_t in [-1, 0, 1, 2] {
+            for regular in [false, true] {
+                for ignored in [false, true] {
+                    for granted in [false, true] {
+                        let before = checks
+                        let source = TBRotationWindowSource.choose(pid: pid, ownPID: 1, regular: regular,
+                            ignored: ignored, trusted: trusted(granted))
+                        let eligible = pid > 0 && regular && !ignored
+                        precondition(checks - before == (eligible && pid == 2 ? 1 : 0))
+                        precondition((source == .external) == (eligible && pid == 2 && granted))
+                        precondition((source == .local) == (eligible && pid == 1))
+                    }
+                }
+            }
+        }
+        precondition(checks == 2)
+        let angles = [0, 90, 180, 270]
+        let turns = [[0,90,180,-90], [-90,0,90,180], [180,-90,0,90], [90,180,-90,0]]
+        for (i, from) in angles.enumerated() {
+            for (j, to) in angles.enumerated() {
+                let turn = TBRotationTurn(from: from, to: to, reduceMotion: false)
+                precondition((turn?.degrees ?? 0) == turns[i][j])
+                precondition(TBRotationTurn(from: from, to: to, reduceMotion: true) == nil)
+                guard let turn else { continue }
+                // Translate back into top-left window coordinates, as seen
+                // by the display server during a mode change.
+                for scale in [CGFloat(1), 1.25, 1.5, 2] {
+                    func frame(_ deg: Int) -> CGRect {
+                        let w: CGFloat = deg % 180 == 0 ? 3200 : 2000
+                        return CGRect(x: 0, y: 0, width: w / scale, height: (5200 - w) / scale)
+                    }
+                    let old = frame(from)
+                    let cover = turn.cover(old, singlePanel: true)
+                    let bounds = CGRect(x: cover.minX, y: old.maxY - cover.maxY,
+                                        width: cover.width, height: cover.height)
+                    precondition(bounds.contains(old) && bounds.contains(frame(to)))
+                    precondition(turn.cover(old, singlePanel: false) == old)
+                    precondition(abs(turn.degrees) == 90 || cover == old)
+                }
+            }
+        }
+        precondition(TBRotationTurn(from: 45, to: 90, reduceMotion: false) == nil)
+        precondition(TBRotationTurn(from: -90, to: 360, reduceMotion: false)?.degrees == 90)
+        _ = NSApplication.shared
+        var callbacks = [String]()
+        let controller = OPDRotationTransitionController()
+        controller.performTransition(displayID: kCGNullDirectDisplay, targetDegrees: 90,
+                                     screen: { _ in nil }, commit: { callbacks.append("commit"); return false },
+                                     finish: { callbacks.append("finish") })
+        precondition(callbacks == ["commit", "finish"])
+
+        let wide = CGRect(x: -1600, y: -200, width: 1600, height: 1000)
+        let tall = CGRect(x: -1000, y: -800, width: 1000, height: 1600)
+        let quarter = TBRotationTurn(from: 270, to: 0, reduceMotion: false)!
+        let half = TBRotationTurn(from: 270, to: 90, reduceMotion: false)!
+        precondition(quarter.cover(wide, singlePanel: true) == wide)
+        precondition(!quarter.ready(previous: wide.size, current: wide.size, display: wide.size))
+        precondition(!quarter.ready(previous: wide.size, current: tall.size, display: wide.size))
+        precondition(quarter.ready(previous: wide.size, current: tall.size, display: tall.size))
+        precondition(!half.ready(previous: wide.size, current: tall.size, display: tall.size))
+        precondition(half.ready(previous: wide.size, current: wide.size, display: wide.size))
+        let panel = TBRotationCurtain(frame: wide)
+        precondition(panel.ignoresMouseEvents && !panel.isVisible && !panel.canBecomeKey)
+        for target in [90, 270, 180] {
+            let turn = TBRotationTurn(from: 0, to: target, reduceMotion: false)!
+            for closing in [true, false] {
+                let frame = closing || target == 180 ? wide : tall
+                panel.animate(turn, in: frame, closing: closing)
+                let host = panel.contentView!.layer!
+                precondition(host.sublayers?.count == 2)
+                let shade = host.sublayers!.first!
+                let tablet = host.sublayers!.last!
+                let mark = tablet.sublayers!.first!
+                let fade = shade.animation(forKey: "opacity") as! CABasicAnimation
+                let rotation = tablet.animation(forKey: "transform.rotation.z") as? CABasicAnimation
+                precondition(tablet.opacity == 0)
+                precondition(fade.duration == (closing ? turn.closeDuration : turn.openDuration))
+                if closing {
+                    precondition(rotation == nil && tablet.animationKeys()?.isEmpty != false)
+                } else {
+                    let from = CGFloat((rotation!.fromValue as! NSNumber).doubleValue)
+                    let to = CGFloat((rotation!.toValue as! NSNumber).doubleValue)
+                    precondition(abs(from + turn.angle) < 1e-6 && to == 0)
+                    precondition(rotation!.duration == fade.duration)
+                    let presence = tablet.animation(forKey: "opacity") as! CAKeyframeAnimation
+                    precondition(presence.duration == fade.duration)
+                    precondition((presence.values as? [NSNumber]) == [0, 1, 1, 0])
+                }
+                precondition(shade.animationKeys() == ["opacity"] && shade.mask == nil)
+                precondition(CATransform3DIsIdentity(shade.transform))
+                precondition(shade.opacity == (closing ? 1 : 0))
+                precondition(shade.bounds.size == frame.size)
+                precondition(tablet.position == CGPoint(x: frame.width / 2, y: frame.height / 2))
+                precondition(tablet.bounds.width <= 80 && tablet.bounds.height <= 60)
+                precondition(tablet.bounds.contains(mark.frame) && mark.position.y != tablet.bounds.midY)
+                precondition(!panel.isVisible)
+            }
+        }
+        print("PASS rotation: 16 angle pairs, 48 window unions, reduced motion, absent panel, 6 hidden phases")
+    }
+}

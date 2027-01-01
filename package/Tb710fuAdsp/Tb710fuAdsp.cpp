@@ -936,6 +936,23 @@ extern "C" int tb710fu_adsp_trigger_als(int start) {
     return 1;
 }
 
+extern "C" int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) {
+    if (!words || !count || !gSmemW.va) return -22;
+    QcomSmemPartition part = {};
+    uint32_t off = 0u, size = 0u;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part) != QcomSmemOk ||
+        qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) {
+        if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) != QcomSmemOk)
+            return -2;
+        if (qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk)
+            return -3;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        words[i] = (i * 4u + 4u <= size) ? qcom_smem_read32(&gSmem, off + i * 4u) : 0u;
+    }
+    return static_cast<int>(count);
+}
+
 extern "C" void tb710fu_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_tb710fu_adsp_stats[0]) return;

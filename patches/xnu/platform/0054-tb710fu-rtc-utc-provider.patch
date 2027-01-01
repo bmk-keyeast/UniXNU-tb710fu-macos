@@ -1,0 +1,38 @@
+Subject: [PATCH] tb710fu: provide PMK8550 RTC time through PEGetUTCTimeOfDay
+
+The generic IOPlatformExpert returns 0 for getGMTTimeOfDay() because this
+port has no IORTC provider. clock_wakeup_calendar_legacy() therefore sees
+UTC time 0 at wake and defaults mach_absolutetime_last_sleep to 0, so the
+macOS wall clock does not advance across platform sleep (and pmset reports
+only the wake transition as sleep duration).
+
+Let a board RTC implementation override PEGetUTCTimeOfDay(). Tb710fuInput
+exports tb710fu_rtc_get_utctime() backed by the existing SPMI observer
+reader (PMK8550 RTC, PPID 0x061), and returns 0 when no valid RTC reading is
+available so boot-time callers keep the original behaviour.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1403,11 +1403,22 @@ PESetGMTTimeOfDay(long secs)
+ 	PESetUTCTimeOfDay(secs, 0);
+ }
+ 
++extern "C" int tb710fu_rtc_get_utctime(uint64_t * secs, uint32_t * usecs) __attribute__((weak));
++
+ void
+ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ {
++	uint64_t        rtc_secs = 0;
++	uint32_t        rtc_usecs = 0;
+ 	clock_nsec_t    nsecs = 0;
+ 
++	if (tb710fu_rtc_get_utctime != NULL &&
++	    tb710fu_rtc_get_utctime(&rtc_secs, &rtc_usecs) != 0) {
++		*secs = (clock_sec_t)rtc_secs;
++		*usecs = (clock_usec_t)rtc_usecs;
++		return;
++	}
++
+ 	*secs = 0;
+ 	if (gIOPlatform) {
+ 		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);

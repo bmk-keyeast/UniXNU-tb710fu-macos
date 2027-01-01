@@ -128,6 +128,71 @@ struct tb710fu_dwc3 {
     uint8_t yielded;
 };
 
+// After an OTG loan or system sleep, an armed SETUP with no bus traffic
+// can wait on the worker's normal timer. Control progress and endpoint
+// quarantine still need the original poll cadence during enumeration.
+static inline int tb710fu_cdc_reclaim_active(const struct tb710fu_dwc3 *d,
+                                            uint64_t events_before)
+{
+    if (d->connected || d->events != events_before || d->panic_mode ||
+        d->phase != TB710FU_DWC3_SETUP_PHASE || d->setup_pending || !d->busy[0])
+        return 1;
+    for (unsigned ep = 0; ep < 6; ++ep) {
+        if ((ep && d->busy[ep]) || d->cancel_pending[ep] ||
+            (d->stale[ep] && d->polls < d->stale_until[ep])) return 1;
+    }
+    return 0;
+}
+
+struct tb710fu_cdc_poll_state {
+    uint64_t reclaim_deadline; // Zero for cold boot and fault recovery.
+    uint64_t idle_events;
+    unsigned idle_ticks;
+};
+
+static inline int tb710fu_cdc_idle_ready(const struct tb710fu_dwc3 *d,
+        uint64_t events_before, int pending)
+{
+    return !pending && d->running &&
+        !d->failed && !d->configured && !d->dtr && !d->notification_pending &&
+        !d->pending_address_valid && !d->pending_configuration_valid && !d->pending_dtr_valid &&
+        !tb710fu_cdc_reclaim_active(d, events_before);
+}
+
+// A missed plug notification must add at most one extra 20 ms interval.
+// Apply this only after the original cold/recovery/SETUP decisions.
+static inline unsigned tb710fu_cdc_detached_ms(const struct tb710fu_dwc3 *d,
+        unsigned base_ms, uint64_t events_before, int detached, int dark, int pending)
+{
+    if (base_ms == 20u && detached && dark &&
+        tb710fu_cdc_idle_ready(d, events_before, pending)) return 40u;
+    return base_ms;
+}
+
+// Zero means the original 100 us enumeration delay. After reclaim, only
+// an armed, quiet port may back off to 20 ms. In particular, EP0 progress
+// and cancellation deadlines count polls even before CONNECT_DONE.
+static inline unsigned tb710fu_cdc_poll_ms(const struct tb710fu_dwc3 *d,
+        struct tb710fu_cdc_poll_state *state, unsigned rounds, uint64_t events_before,
+        uint64_t now, int pending, int yielded)
+{
+    const int reclaim = state->reclaim_deadline && !d->configured;
+    const int active = reclaim ? tb710fu_cdc_reclaim_active(d, events_before)
+                               : (d->connected && !d->configured);
+    if (!d->configured && rounds < 30000u &&
+        (!reclaim || (active && now < state->reclaim_deadline))) {
+        state->idle_ticks = 0;
+        return 0u;
+    }
+    if (!active && !pending && d->events == state->idle_events) {
+        if (state->idle_ticks < 25u) ++state->idle_ticks;
+    } else {
+        state->idle_events = d->events;
+        state->idle_ticks = 0u;
+    }
+    return (yielded && state->idle_ticks >= 25u) ? 20u : 2u;
+}
+
 // The XNU adapter must first validate live role/clocks/PHY/SMMU and permanent,
 // contiguous identity DMA. A failure after start never authorizes freeing DMA.
 // Context must initially be zeroed. Restarting an initialized context is refused.
@@ -140,6 +205,7 @@ int tb710fu_dwc3_start(struct tb710fu_dwc3 *, const struct tb710fu_dwc3_ops *,
                        uint8_t *dma, uint64_t dma_physical,
                        uint16_t vendor_id, uint16_t product_id, const char *serial);
 void tb710fu_dwc3_poll(struct tb710fu_dwc3 *);
+int tb710fu_dwc3_usb_active(struct tb710fu_dwc3 *);
 void tb710fu_dwc3_enable_event_irq(struct tb710fu_dwc3 *);
 void tb710fu_dwc3_stop(struct tb710fu_dwc3 *, const char *reason);
 int tb710fu_dwc3_yield(struct tb710fu_dwc3 *);

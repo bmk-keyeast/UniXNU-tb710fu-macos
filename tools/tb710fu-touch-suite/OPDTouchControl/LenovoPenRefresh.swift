@@ -16,6 +16,7 @@ final class LenovoPenRefresh: NSObject {
     }
 
     private var previous: Activity?
+    var onDockChange: (() -> Void)?
     private var loweredDisplay: CGDirectDisplayID?
     private var userOverride = false
     private var timer: Timer?
@@ -100,6 +101,8 @@ final class LenovoPenRefresh: NSObject {
         let activity = Activity(value: value)
         let last = previous
         previous = activity
+        if let last, (activity.removed || activity.docked),
+           (activity.value & 3) != (last.value & 3) { onDockChange?() }
         if activity.docked {
             guard last?.docked != true else { return }
             checkOwnership()

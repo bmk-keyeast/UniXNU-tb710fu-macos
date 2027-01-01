@@ -63,6 +63,10 @@ clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
 swiftc -parse-as-library -whole-module-optimization -target arm64-apple-macos26.0 -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -module-name OPDUnlockPlugin \
   -emit-object \
+  "$SCRIPT_DIR/../OPDPatternGeometry.swift" \
+  "$SCRIPT_DIR/../OPDLockLayout.swift" \
+  "$SCRIPT_DIR/../OPDLockFace.swift" \
+  "$SCRIPT_DIR/../OPDPinSurface.swift" \
   "$SCRIPT_DIR/Plugin/OPDPatternGridView.swift" \
   "$SCRIPT_DIR/Plugin/OPDPinPadView.swift" \
   -o "$OUT_DIR/OPDUnlockSwiftUI.o"
@@ -71,7 +75,7 @@ echo "==> [3/4] Linking OPDUnlockPlugin.bundle..."
 swiftc -target arm64-apple-macos26.0 -sdk "$SDK" \
   -Xlinker -bundle \
   "$OUT_DIR/OPDUnlockMechanism.o" "$OUT_DIR/OPDUnlockSwiftUI.o" \
-  -framework Cocoa -framework SwiftUI -framework Combine -framework ImageIO \
+  -framework Cocoa -framework SwiftUI -framework Combine -framework ImageIO -framework Accelerate \
   -framework Security -framework IOKit -framework CoreFoundation \
   -Xlinker -lc++ \
   -o "$BUNDLE/Contents/MacOS/OPDUnlockPlugin"
@@ -104,6 +108,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "==> [4/4] Signing binaries & AuthorizationPlugin bundle..."
+cp "$SCRIPT_DIR/../LICENSE.OPPO" "$BUNDLE/Contents/Resources/"
 SIGN_ID="${OPD_CODESIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
@@ -118,77 +123,15 @@ codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlock-ctl"
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlockd"
 codesign --force --sign "$SIGN_ID" "$BUNDLE"
 
+cp "$SCRIPT_DIR/org.unixnu.opd-unlockd.plist" "$OUT_DIR/"
+cp "$SCRIPT_DIR/install.sh" "$OUT_DIR/"
+cp "$SCRIPT_DIR/restore_authdb.sh" "$OUT_DIR/"
+cp "$SCRIPT_DIR/../LICENSE.OPPO" "$OUT_DIR/"
+chmod 0755 "$OUT_DIR/install.sh" "$OUT_DIR/restore_authdb.sh"
+
 echo "PASS: Built OPDUnlockPlugin.bundle ($(du -sh "$BUNDLE" | awk '{print $1}')), opd-unlockd, opd-unlock-ctl"
 
 if [ "$DEPLOY" -eq 1 ]; then
-  echo "==> Deploying OPDUnlock suite to tablet over USB-C en1 SSH..."
-  python3 - "$REPO_ROOT" "$OUT_DIR" "$SCRIPT_DIR" <<'PY'
-import io, subprocess, sys, tarfile
-from pathlib import Path
-repo_root, out_dir, script_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path.insert(0, str(Path(repo_root) / "scripts"))
-import ui_harness
-
-_, target = ui_harness.discover_en1_ssh_target(wait_sec=10.0)
-if not target:
-    print("FAIL: tablet en1 IPv6 SSH not found", file=sys.stderr)
-    sys.exit(1)
-ssh = ui_harness.TabletSsh(target)
-try:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tf:
-        tf.add(f"{out_dir}/OPDUnlockPlugin.bundle", arcname="OPDUnlockPlugin.bundle")
-        tf.add(f"{out_dir}/opd-unlockd", arcname="opd-unlockd")
-        tf.add(f"{out_dir}/opd-unlock-ctl", arcname="opd-unlock-ctl")
-        tf.add(f"{script_dir}/org.unixnu.opd-unlockd.plist", arcname="org.unixnu.opd-unlockd.plist")
-        tf.add(f"{script_dir}/restore_authdb.sh", arcname="restore_authdb.sh")
-    cmd = r'''
-rm -rf /tmp/opd_unlock_stage && mkdir -p /tmp/opd_unlock_stage && tar -xf - -C /tmp/opd_unlock_stage
-echo macos | sudo -S sh -c '
-  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock" /usr/local/bin /Library/Security/SecurityAgentPlugins
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
-
-  rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-  cp -R /tmp/opd_unlock_stage/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
-  chown -R root:wheel /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-  chmod -R 755 /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-
-  cp /tmp/opd_unlock_stage/opd-unlock-ctl /usr/local/bin/opd-unlock-ctl
-  chown root:wheel /usr/local/bin/opd-unlock-ctl
-  chmod 0755 /usr/local/bin/opd-unlock-ctl
-
-  cp /tmp/opd_unlock_stage/restore_authdb.sh "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
-
-  cp /tmp/opd_unlock_stage/opd-unlockd "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
-  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
-  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
-  mv -f "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new" "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd"
-
-  cp /tmp/opd_unlock_stage/org.unixnu.opd-unlockd.plist /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-  chown root:wheel /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-  chmod 0644 /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-
-  launchctl enable system/org.unixnu.opd-unlockd 2>/dev/null || true
-  if launchctl print system/org.unixnu.opd-unlockd >/dev/null 2>&1; then
-    launchctl kickstart -k system/org.unixnu.opd-unlockd
-  else
-    launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
-  fi
-  sleep 0.6
-  pgrep -x opd-unlockd >/dev/null || { echo "FAIL: opd-unlockd did not start" >&2; exit 1; }
-  ls -la /var/run/org.unixnu.opdunlock.sock /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
-'
-rm -rf /tmp/opd_unlock_stage
-'''
-    p = subprocess.run(ssh.base_args() + [cmd], input=buf.getvalue(), capture_output=True, timeout=30)
-    sys.stdout.write(p.stdout.decode(errors="replace"))
-    if p.stderr:
-        sys.stderr.write(p.stderr.decode(errors="replace"))
-    sys.exit(p.returncode)
-finally:
-    ssh.close()
-PY
+  echo "NOTE: Transfer $OUT_DIR to the tablet and run: sudo bash install.sh" >&2
+  exit 2
 fi

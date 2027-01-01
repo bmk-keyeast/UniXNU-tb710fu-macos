@@ -19,11 +19,21 @@ class LockKeyboard(unittest.TestCase):
     def test_only_main_app_after_prelogin_return(self):
         self.assertEqual(BUILD.count('"$SCRIPT_DIR/Keyboard/OPDLockKeyboard.swift"'), 1)
         self.assertIn('"$SCRIPT_DIR/Keyboard/OPDLockKeyboard.swift"',
-                      section(BUILD, "swiftc -parse-as-library", '-o "$APP/Contents/MacOS/OPDTouchControl"'))
+                      section(BUILD, "control_args=(-parse-as-library", 'swiftc "${control_args[@]}" -o "$APP/Contents/MacOS/OPDTouchControl"'))
+        self.assertNotIn("TBLockKeyboard.o", BUILD)
         self.assertNotIn("com.apple.private.accessibility.visuals", BUILD)
         startup = section(UI, "if Self.isLoginWindowSession {", "func applicationShouldHandleReopen")
         self.assertNotIn("lockKeyboard", startup.split("return\n        }", 1)[0])
-        self.assertRegex(startup, r"store\.start\(\)\s+lockKeyboard = OPDLockKeyboard\(bridge: store\.bridge\)\s+lockKeyboard\?\.start\(\)")
+        self.assertNotIn("TBLockKeyboard()", UI)
+        self.assertEqual(UI.count("OPDLockKeyboard("), 1)
+        settings = (APP / "OPDSettingsViews.swift").read_text(encoding="utf-8")
+        self.assertIn('@AppStorage("TBLockAccessibilityKeyboard") private var lockKeyboard = false', settings)
+        self.assertRegex(startup, r"store\.start\(\)\s+lockKeyboard = OPDLockKeyboard\(bridge: store\.bridge\) \{")
+        gate = section(startup, "lockKeyboard = OPDLockKeyboard(", "lockKeyboard?.start()")
+        self.assertRegex(gate, r'UserDefaults\.standard\.bool\(forKey: "TBLockAccessibilityKeyboard"\) &&\s+'
+                         r'OPDUnlockDaemonClient\.getCachedAuthDBEnabled\(\) == false\s+\}')
+        self.assertIn("private lazy var keyboard = SystemKeyboard()", LOCK)
+        self.assertIn("self.allowed = allowed", LOCK)
         self.assertIn("guard !running, geteuid() >= 500", LOCK)
 
     def test_notifications_are_hints_and_session_is_authoritative(self):
@@ -33,6 +43,7 @@ class LockKeyboard(unittest.TestCase):
             self.assertIn("lockKeyboard?.reconcile()", section(UI, start, end))
         guard = section(LOCK, "func reconcile() {", "guard !offered")
         for condition in ("running, !sleeping, !screensAsleep, !inactive",
+                          "allowed(),",
                           "CGSessionCopyCurrentDictionary()",
                           "session[kCGSessionOnConsoleKey as String] as? Bool == true",
                           "session[kCGSessionLoginDoneKey as String] as? Bool == true",

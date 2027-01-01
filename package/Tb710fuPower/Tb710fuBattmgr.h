@@ -18,8 +18,8 @@
  *    {owner, type, opcode, battery 0, property, value} and the same 28-byte notification-enable frame, and its
  *    SM8550 variant is what runs on this board's Linux port; its notification classes (0x80 status, 0x81 information,
  *    0x83 charging state) are used here to decide when the slow fields are re-read.
- *  - Property numbers: NOT sheng's. They are this device's own order, read from qti_battery_charger.ko's
- *    "battery_props" and "usb_props" string tables in .rodata (file offsets 113201..113631 and 115649..115892).
+ *  - Property numbers: this device's own order, read from qti_battery_charger.ko's .BTF enums
+ *    battery_property_id and usb_property_id (strings near offsets 113201 and 115649).
  *    sheng's list inserted thermal level / its max / charge current before temperature, shifting 10..21 by one;
  *    here BATT_CHG_CTRL_LIM(10) and BATT_CHG_CTRL_LIM_MAX(11) sit where sheng had thermal level and its max, so
  *    temperature is 12, not 13, and charge counter is 14, not 15. Reading sheng's numbers on this board would
@@ -28,8 +28,9 @@
  *    58bd0673d6f341967eeff74a66416be27f48c8018562de25a64ead85e41b956a:
  *    factory_property_id ends at 0x32. 0x18 denotes FG_1_CYCLE_COUNT and
  *    0x2a WLS_TX_CHARGE_STATE. Neither the old cross-device IDs nor the
- *    associated GET opcode are established for this firmware. Keep the
- *    previous diagnostic bit positions reserved without issuing those reads.
+ *    associated GET opcode are established for this firmware. The real type
+ *    is instead USB_GET/11 in this module's usb_property_id. See
+ *    docs/TB710FU_CHARGING.md for the two USB type tables and their units.
  *  - Charge limit: Lenovo's own driver for this family (Lenovo-SM8650-Development/kernel_lenovo_sm8650,
  *    qti_battery_charger.c) sets the charge current with BC_BATTERY_STATUS_SET 0x31 on property 10 and takes
  *    property 11, the firmware's maximum, as the unrestricted value. Holding with 0 uA while the tablet runs from
@@ -59,9 +60,8 @@ extern "C" {
 enum {
     BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge, BmUsbOnline, BmUsbType, BmUsbVoltage,
     BmUsbCurrent, BmTimeToEmpty, BmTimeToFull, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmFull,
-    BmDesign, BmCycles, BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmCtrlLimit, BmRealType, BmPowerMax,
-    BmPdVerified, BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmCtrlMax,
-    BmFields  /* 32: every bit of `valid` is taken */
+    BmDesign, BmCycles, BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmCtrlLimit, BmRealType, BmCtrlMax,
+    BmPdVerified, BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmUsbVoltageMax, BmFields
 };
 
 /* The charge limit: percent, 0 off. Charging resumes this far below it. */
@@ -76,11 +76,18 @@ typedef struct {
     uint32_t valid;               /* bit per field in the latest refresh */
     uint32_t charge_known;        /* last successful status/USB-online readings survive transient errors */
     uint8_t cursor, in_flight, enabled, slow_due;
+    uint8_t usb_changed;          /* the running measurements straddle a supply change */
+    uint8_t usb_source;           /* UCSI reports the tablet drives VBUS, independent of USB data role */
+    uint8_t usb_detached;         /* a known disconnect conflicts with a positive USB-online reading */
+    uint32_t usb_events;          /* USB-family notifications from the battery manager */
+    int32_t notify_send_result;   /* last local queue result, independent of any reply */
+    uint8_t notify_attempts, notify_reply_type, notify_last_code;
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
     int last_timeout;             /* the field the last timeout skipped, -1 none */
-    /* the input current limit on a computer's port: what a standard port (SDP) gets, 0 to leave the firmware's;
-     * the port type the tries count for; the value due to be sent, the one in flight, tries, sets, the last result */
+    /* A nonzero session enables automatic USB2 SDP budgeting. Explicit
+     * usb-sdp-ma instead uses the existing manual policy (0 disables both). */
+    uint32_t usb_session, sample_session;
     uint32_t sdp_limit_ua;
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
@@ -94,6 +101,13 @@ typedef struct {
     uint32_t charge_sets;
 } Tb710fuBattmgr;
 
+/* Tb710fuUsbInputStatus. A zero current reply is distinct from a missing
+ * field, but neither establishes the instantaneous power on this board. */
+enum {
+    BmInputUnknown = 0, BmInputOffline = 1, BmInputSource = 2, BmInputNoVoltage = 3,
+    BmInputNoCurrent = 4, BmInputZeroCurrent = 5, BmInputMeasured = 6
+};
+
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The
  * charge comes from BATT_CAPACITY. Firmware reports discharge positive, macOS charge positive. */
 typedef struct {
@@ -103,14 +117,19 @@ typedef struct {
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
-    int raw_mah, full_mah, design_mah, cycles;
+    int raw_mah, full_mah, design_mah, cycles, cycles_valid; /* raw_mah: -1 unknown, 0 measured empty */
     int time_to_empty_min, time_to_full_min;  /* -1 unknown */
+    int remaining_min; /* minutes for the active direction, -1 unknown */
     int adapter_type;             /* POWER_SUPPLY_USB_TYPE, 0 unknown */
+    int usb_real_type;            /* USB_REAL_TYPE incl. HVDCP, 0 unknown */
+    int usb_max_uv;               /* USB_VOLT_MAX, -1 unavailable, independent of USB_CURR_MAX */
     int adapter_mv, adapter_ma;
+    int usb_input_status;
     int battery_power_valid, usb_power_valid; /* fresh operands for each measurement */
     int usb_limit_ua, usb_max_ua, source_watts, pd_verified, input_suspended; /* -1 unavailable */
     int ctrl_limit_ua;            /* BATT_CHG_CTRL_LIM, the charger's charge current limit, 0 unknown */
     int charge_held;              /* on the charger, kept at the charge limit */
+    int charge_type; /* BATTERY_GET/3 raw mode for this supply, -1 if unavailable */
 } Tb710fuBatterySnapshot;
 
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
@@ -123,11 +142,17 @@ void tb710fu_battmgr_reset(Tb710fuBattmgr *b);
 int tb710fu_battmgr_set_charge_limit(Tb710fuBattmgr *b, uint32_t percent);
 /* The request that ends a hold at once (before a restart or power off), 0 when none is in force. */
 uint32_t tb710fu_battmgr_release_request(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES]);
-/* The notification enable request (sent once the channel is up). */
-uint32_t tb710fu_battmgr_enable_request(uint8_t out[TB710FU_BATTMGR_ENABLE_BYTES]);
+void tb710fu_battmgr_usb_session(Tb710fuBattmgr *b, uint32_t session);
+/* Invoke once on channel up and from the existing minute timer. Only a
+ * known queue refusal permits a second attempt. The owner records the
+ * synchronous send result before processing any incoming messages. */
+uint32_t tb710fu_battmgr_enable_request(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that
  * hardly change. */
 void tb710fu_battmgr_refresh(Tb710fuBattmgr *b, int slow);
+/* Connector or USB-family indication. Never combine the old voltage
+ * with a new adapter type or current during a supply handover. */
+void tb710fu_battmgr_usb_changed(Tb710fuBattmgr *b);
 /* The next request: a due input or charge current limit, or the running cycle's next field; 0 when nothing is to be sent now
  * (one in flight, or nothing due). */
 uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES]);

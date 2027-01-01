@@ -15,13 +15,34 @@ def section(source, start, end):
 
 
 class KeyboardLock(unittest.TestCase):
+    def test_tap_probes_route_before_ax_hit_testing(self):
+        # Checking a returned PID is too late if SwiftUI is already re-entered.
+        self.assertNotIn("AXUIElementCreateSystemWide(", FOCUS)
+        self.assertEqual(FOCUS.count("AXUIElementCopyElementAtPosition("), 2)
+        for start, end in (("func evaluateDoubleTapShowAsync(", "func scheduleEarlyMouseDownCheck("),
+                           ("func evaluateSystemFocusedElementAsync(", "func evaluateFocusedElementAsync(")):
+            probe = section(FOCUS, start, end)
+            order = ["NSApp.window(withWindowNumber:", "axQueue.async", "Self.externalTarget(",
+                     "AXUIElementCreateApplication(", "AXUIElementSetMessagingTimeout(app,",
+                     "Self.externalFocus(app)", "AXUIElementCopyElementAtPosition(app,",
+                     "Self.externalOwner(el)", "kAXParentAttribute"]
+            offsets = [probe.index(step) for step in order]
+            self.assertEqual(offsets, sorted(offsets))
+        target = section(FOCUS, "func externalTarget(", "func externalFocus(")
+        self.assertIn("pid > 0 && pid != getpid()", target)
+        local = section(FOCUS, "func showForLocalEditor(", "func evaluateDoubleTapShowAsync(")
+        self.assertIn("editor.isEditable", local)
+        self.assertIn("lastFocusedElement = nil", local)
+        self.assertNotIn("AXUIElement", local)
+        self.assertNotIn("editor.string", local)
+
     def test_missing_observer_retries_only_on_trusted_desktop_refresh(self):
         desktop = section(FOCUS, "private var isUnlockedDesktop:", "private func handleFrontAppChanged(")
         self.assertIn("geteuid() >= 500 && !isSessionScreenLocked()", desktop)
         front = section(FOCUS, "private func handleFrontAppChanged(", "private func attachObserver(")
         self.assertIn("guard AXIsProcessTrusted() else {\n            detachObserver()\n            return", front)
         self.assertIn("let switched = (pid != activePID)\n        if switched {\n            suppressedElementHash = 0", front)
-        retry = "if switched || (observer == nil && isUnlockedDesktop) {\n            attachObserver(to: pid)"
+        retry = "if switched || (observer == nil && observerInstall == nil && isUnlockedDesktop) {\n            attachObserver(to: pid)"
         self.assertLess(front.index("guard AXIsProcessTrusted()"), front.index(retry))
         up = section(FOCUS, "func reevaluateAfterExternalTap(", "func scheduleShortFollowupCheck(")
         self.assertIn("&& pid != activePID {", up)
@@ -30,16 +51,28 @@ class KeyboardLock(unittest.TestCase):
 
     def test_create_or_both_subscriptions_can_fail_without_losing_fallback_pid(self):
         attach = section(FOCUS, "private func attachObserver(", "private func detachObserver(")
-        ordered = ["detachObserver()", "activePID = pid", "AXObserverCreate(",
-                   "guard err == .success, let obs else { return }",
-                   "let focusStatus = AXObserverAddNotification(obs, appElem, kAXFocusedUIElementChangedNotification",
-                   "let windowStatus = AXObserverAddNotification(obs, appElem, kAXFocusedWindowChangedNotification",
-                   "if focusStatus != .success && windowStatus != .success && isUnlockedDesktop { return }",
-                   "CFRunLoopAddSource(", "observer = obs", "observedApp = appElem"]
+        ordered = ["detachObserver()", "activePID = pid", "let revision = observerRevision",
+                   "let install = DispatchWorkItem", "AXObserverCreate(",
+                   "guard err == .success, let obs = created else {",
+                   "guard self.observerRevision == revision else { return }",
+                   "self.observerInstall = nil",
+                   "let focusStatus = AXObserverAddNotification(obs, app, kAXFocusedUIElementChangedNotification",
+                   "let windowStatus = AXObserverAddNotification(obs, app, kAXFocusedWindowChangedNotification",
+                   "guard self.observerRevision == revision, self.isStarted else {",
+                   "if focusStatus != .success && windowStatus != .success { return }",
+                   "self.observer = obs", "self.observedApp = app", "CFRunLoopAddSource(",
+                   "observerInstall = install", "queue.async(execute: install)"]
         offsets = [attach.index(statement) for statement in ordered]
         self.assertEqual(offsets, sorted(offsets))
         self.assertEqual(attach.count("detachObserver()"), 1)
-        self.assertIn("observer = nil", section(FOCUS, "private func detachObserver(", "private func handleAXNotification("))
+        self.assertNotIn("activePID = 0", attach)
+        completion = section(attach, "let windowStatus =", "if focusStatus != .success")
+        self.assertIn("DispatchQueue.main.async", completion)
+        self.assertIn("Self.unregister(obs, from: app)", completion)
+        self.assertIn("self.observerInstall = nil", completion)
+        detach = section(FOCUS, "private func detachObserver(", "private func handleAXNotification(")
+        for statement in ("observerRevision &+= 1", "observerInstall?.cancel()", "observer = nil"):
+            self.assertIn(statement, detach)
 
     def test_secure_double_tap_and_async_completion(self):
         tap = section(FOCUS, "func evaluateDoubleTapShowAsync(", "func scheduleEarlyMouseDownCheck(")
@@ -96,7 +129,13 @@ class KeyboardLock(unittest.TestCase):
         self.assertIn("session[kCGSessionOnConsoleKey as String] as? Bool == true", reconcile)
         self.assertIn("if !locked { screenLockChanged(false) }", reconcile)
         self.assertIn("unlockWhileInactive && session[key] == nil", reconcile)
-        self.assertIn("if unlockWhileInactive { desktopSessionBecameActive() }", FOCUS)
+        self.assertIn("unlockWhileInactive = notifiedScreenLocked", FOCUS)
+        self.assertIn("if unlockWhileInactive { reconcileConsoleUnlock() }", FOCUS)
+        retry = section(FOCUS, "private func reconcileConsoleUnlock(", "func isSessionScreenLocked(")
+        self.assertNotIn("invalidateSessionRequests()", retry)
+        watch = section(FOCUS, "private func checkSecureInputTransition(", "onScreenLockedDetected?()")
+        self.assertIn("session[kCGSessionOnConsoleKey as String] as? Bool == true else { return }", watch)
+        self.assertIn('session["CGSSessionScreenIsLocked"]', watch)
 
 
 if __name__ == "__main__":

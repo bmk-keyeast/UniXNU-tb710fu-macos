@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -39,10 +40,15 @@ SOURCES = [PACKAGE / name for name in (
     'Tb710fuHid.c',
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
+    'Tb710fuPogoTrackpad.c',
+    'Tb710fuPogoLed.c',
 )]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
+    'Tb710fuPogoTrackpad.h', 'Tb710fuPogoLed.h', 'Tb710fuKeyboard.h', 'Tb710fuVirtualKeyboard.h',
+    'Tb710fuTouchRouting.h', 'Tb710fuTorch.h',
+    'Opd2515KbdProto.h', 'Opd2515TouchProto.h', 'Opd2515TouchGesture.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]
 KERNEL_IMAGE = DEVICE / '.local/prelink-kernel.macho'
@@ -158,6 +164,9 @@ def check_firmware(cc, image):
 def check_probe_contract():
     """Keep the IOKit report cache and runtime metaclass paths fail-closed."""
     text = PROBE.read_text()
+    routing = (PACKAGE / 'Tb710fuTouchRouting.h').read_text()
+    kinds = re.findall(r'^\s+kHid\w+\s*=\s*(\d+),', text, re.M)
+    worker = text.split('bool virtualSubmit(', 1)[-1].split('thread_terminate(current_thread());', 1)[0]
     checks = {
         'metaclass_registration_status': ('if (status != kOSReturnSuccess)' in text and
                                            'if (!modHandle)' in text),
@@ -167,6 +176,136 @@ def check_probe_contract():
             f'PE_parse_boot_argn("{name}"' in text for name in (
                 'tb710fu-touch-fuse', 'tb710fu-touch-irq',
                 'tb710fu-input-verbose', 'tb710fu-input-frames')),
+        # Pogo touchpad uses the native MTCompactV7 Apple embedded personality;
+        # the legacy relative-mouse Pogo simulation is not driven by the Pogo RX
+        # loop (upstream's OPD touch/gesture framework remains available for the
+        # display touch path).
+        'pogo_native_trackpad_only': (
+            'tb710fu_pogo_tp_feed(' in text and
+            'pogo_trackpad_submit(' in text and
+            'create_hid_device("Apple Internal Keyboard / Trackpad"' in text and
+            'TB710FU_POGO_EVT_TOUCH' in text and
+            'OSUnserializeXML(' in text and
+            'pogo_mouse_submit(' not in text[text.index('if (pogo_init(&gPogoState))'):] and
+            'pogo_gesture_action(' not in text[text.index('if (pogo_init(&gPogoState))'):]),
+        # These paths coexist with the physical native trackpad. Compiling
+        # the portable C packers alone did not catch the incomplete merge.
+        'opd_screen_dispatch': (
+            'OPD2515_VENDOR_CTRL_WITH_KBD_DESC' in text and
+            'opd2515_kbd::decodeKbdInjectReport(' in text and
+            'gBuf->routing.route(' in text and
+            'gBuf->requested.request(pkt)' in text and
+            'gTouchHistory.publish(' in text and
+            'opd2515_kbd::splitTrackpadTouchesForDirectRects(' in routing and
+            'opd2515_touch::processGestureFrame(' in routing and
+            'touch_dispatch_frame(points, clampedCount)' in text and
+            'kernel_thread_start(kbd_inject_thread_entry,' in text),
+        'independent_screen_keyboard': (
+            len(kinds) == len(set(kinds)) and 'kHidKeyboard = 3,' in text and
+            'kHidPogoTrackpad = 10,' in text and 'kHidVirtualKeyboard = 11,' in text and
+            'gBuf->virtualKeyboardVtable, kHidVirtualKeyboard' in text and
+            'descriptor = tb710fu_vk::descriptor;' in text and
+            'submit_report(gVirtualKeyboardDevice, gBuf->virtualKeyboardVtable' in worker and
+            'gVirtualKeyboardReport, report, length)' in worker and
+            'keyboard_submit(' not in worker and 'gKeyboardDevice' not in worker and
+            'kbd_enqueue_event(KbdAction::ConsumerTap, 0u, dec.consumerUsage)' in text and
+            'tb710fu_vk::consumerReport(item.usage, down);' in worker and
+            'kbdWatchdogCheckTimeout(' in worker and 'kbd_set_sleeping(true);' in text),
+        'native_only_touch_publish': (
+            'create_hid_device("TB710FU Touchscreen", 0x0Du, 0x04u, 0x17EFu, 0x0001u,' in text and
+            'kHidTouch' in text and
+            'gTouchReportFailures' in text and
+            'touch_hid=' in text),
+        'scroll_lease_removed': (
+            'tb710fu_pogo_scroll_snapshot' not in text and
+            'tb710fu_pogo_scroll_user_claim' not in text and
+            'pogo_scroll_sysctl' not in text and
+            'pogo_scroll_claim_sysctl' not in text and
+            'tb710fu_pogo_lease' not in text),
+        # Caps Lock feedback needs all three links: the LED output report in
+        # the keyboard descriptor, the setReport hook that receives it, and the
+        # Pogo firmware command that drives the physical indicator.
+        'pogo_caps_led_feedback': (
+            'kind == kHidKeyboard' in text and
+            'TB710FU_HID_KEYBOARD_LED_CAPS' in text and
+            'pogo_led_note_host(led)' in text and
+            '0x27u' in text and
+            'pogo_send_cmd(&gPogoState, ledCmd, sizeof(ledCmd))' in text and
+            'pogo_led_note_send(sent)' in text),
+        # Physical Caps key-down mirrors the indicator and opens a 1s window
+        # that suppresses macOS's immediate Caps=0 input-source echo. Host
+        # LED Output outside that window remains authoritative, and the old
+        # unsynchronised gPogoLedState / XOR state is never brought back.
+        'pogo_caps_led_edge_and_host_guard': (
+            'Tb710fuPogoLed.h' in text and
+            'tb710fu_pogo_led_note_host_caps' in text and
+            'pogo_led_note_local_toggle()' in text and
+            'capsDown && !capsWasDown' in text and
+            'tb710fu_pogo_led_note_host_caps_suppressed' in text and
+            'gPogoLedLocalToggleNs' in text and
+            'TB710FU_POGO_LED_LOCAL_WINDOW_NS 1000000000ull' in text and
+            'gPogoLedState' not in text and
+            '__atomic_fetch_xor' not in text),
+        # Detach/attach preserves the host value; attach, uplink sync, enable
+        # retry and wake each invalidate the old link epoch for a forced resend.
+        'pogo_caps_led_relink': (
+            'tb710fu_pogo_led_init(&gPogoLed)' in text and
+            'pogo_led_note_link_lost();' in text and
+            'pogo_led_note_link_refresh();' in text and
+            'gPogoLedResyncPending' in text and
+            'if (pogoLedWants)' not in text and
+            'pogo_led_wants_send(&wantLed)' in text and
+            'now + 250000000ull' in text),
+        # Native path: absolute Pogo frames must reach the MTCompactV7
+        # generator and the virtual built-in trackpad unconditionally.
+        'pogo_native_trackpad': (
+            'tb710fu_pogo_tp_feed(' in text and
+            'pogo_trackpad_submit(&reports[r])' in text and
+            'tb710fu_pogo_tp_cancel(&pogoTrackpad, at_ns, reports)' in text and
+            'tb710fu_pogo_tp_init(&pogoTrackpad);' in text and
+            text.count('auto resetSession =') == 1 and
+            'tb710fu_pogo_key_release_all(&gPogoState.keys)' in text and
+            'flushTrackpad(now_ns());' in text and
+            'gPogoState.kbModifiers' not in text),
+        'pogo_scroll_official_rate': (
+            'pogo_personality_set_number(personality, "HIDScrollResolution", 26214400u);' in text and
+            'pogo_personality_set_number(mp, "HIDScrollResolution", 26214400u);' in text and
+            'mp, "HIDScrollAccelCurves", 196608u, 113512u, 94519u, 86250u);' in text and
+            '3x scroll curve boost' in text and
+            '2097152u' not in text),
+        'pogo_native_identity': (
+            'kHidPogoTrackpad' in text and
+            'create_hid_device("Apple Internal Keyboard / Trackpad", 0x01u, 0x02u, 0x0u, 0x0u,' in text and
+            'device->setProperty("Product", "Apple Internal Keyboard / Trackpad");' in text and
+            'device->setProperty("Manufacturer", "Apple Inc.");' in text and
+            'device->setProperty("Transport", "FIFO");' in text and
+            'device->setProperty("ModelNumber", "Mac14,6");' in text and
+            'device->setProperty("TrackpadEmbedded", kOSBooleanTrue);' in text and
+            'device->setProperty("MTEventSource", kOSBooleanTrue);' in text and
+            'kind != kHidAls && kind != kHidPogoTrackpad' in text and
+            'device->setProperty("VersionNumber", 0x0804, 32);' in text and
+            'kHidSlotNewTransportString' in text and
+            'hid_new_transport_string' in text and
+            'kHidSlotNewSerialNumberString' in text and
+            'hid_new_location_id_number' in text and
+            'gPogoTrackpadDevice' in text),
+        'pogo_native_feature_reports': (
+            'tb710fu_pogo_tp_get_report(report_id,' in text and
+            'tb710fu_pogo_tp_make_reply(request' in text and
+            'gPogoTrackpadGetReply' in text and
+            'gPogoTrackpadGetReplyValid' in text),
+        'pogo_native_kext_load': (
+            'OSKext::loadKextWithIdentifier(' in text and
+            '"com.apple.driver.AppleMultitouchDriver"' in text and
+            '"com.apple.driver.AppleTopCaseHIDEventDriver"' in text and
+            'load_native_trackpad_kext();' in text and
+            'Tb710fuNativeKextLoad' in text and
+            'gIOCatalogue->addDrivers(array, true)' in text and
+            '"AppleMultitouchTrackpadHIDEventDriver"' in text and
+            '"IOProbeScore"' in text and
+            'Tb710fuTrackpadPersonality' in text),
+        # The old in-kernel wheel momentum must not duplicate the native stack
+        # or the userland daemon.
     }
     failed = [name for name, passed in checks.items() if not passed]
     if failed:

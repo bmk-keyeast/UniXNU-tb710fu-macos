@@ -308,6 +308,12 @@ int Tb710fuAudioDevice::setMute(uint32_t mute)
 int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
 {
     IOLockLock(stateLock);
+    // The user client only records a successful Start. A rejected Start
+    // may never be followed by a matching Stop, even on client close.
+    if (on && (graph.step != Tb710fuGraphRunning || !linkReady())) {
+        IOLockUnlock(stateLock);
+        return -1;
+    }
     if (on && (mask & 1u) && !(streamMask & 1u)) {
         ampEnableAttempts = 0;
         ampEnableAfterUs = 0;
@@ -321,11 +327,14 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
         // A failed initialisation may be retried once on the next new recording.
         if (on && !micHwOk) micHwInitDone = 0;
     }
-    streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
-    if (on && tick) tick->setTimeoutMS(kTickMs);
-    const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
+    if (on) startActiveTick();
+    // GLINK can change epoch while arming the timer. Publish the mask
+    // under stateLock only for accepted starts. Stop always releases it.
+    const bool ready = graph.step == Tb710fuGraphRunning && linkReady();
+    if (!on) streamMask &= ~mask;
+    else if (ready) streamMask |= mask;
     IOLockUnlock(stateLock);
-    return running;
+    return ready ? 0 : -1;
 }
 
 int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
@@ -363,6 +372,9 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     __asm__ volatile("dsb sy" ::: "memory");
     const int rc = tb710fu_graph_write(&graph, playbackOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs());
     if (!rc) {
+        // Direct clients may submit PCM without a preceding stream start.
+        // Rearm only the first outstanding write, never postpone a burst.
+        if (!streamMask && graph.data_count == 1u) startActiveTick();
         sharedHeader->produced = sharedHeader->produced + 1u;
         sharedHeader->consumed = sharedHeader->consumed + 1u;
     }
@@ -389,6 +401,20 @@ int Tb710fuAudioDevice::fetchCapture(uint32_t chunk)
 // other TB710FU subsystems do (package/Tb710fuPower/Tb710fuBattery.cpp).
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp");
 extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
+
+static Tb710fuAudioDevice *gAudioDevice = nullptr;
+
+extern "C" void tb710fu_audio_sleep_suspend(void)
+{
+    Tb710fuAudioDevice *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    if (dev) dev->sleepSuspend();
+}
+
+extern "C" void tb710fu_audio_sleep_resume(void)
+{
+    Tb710fuAudioDevice *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    if (dev) dev->sleepResume();
+}
 
 static void startStreamingAudio(void *context, wait_result_t)
 {
@@ -430,6 +456,7 @@ extern "C" void tb710fu_audio_start(void)
         printf("TB710FU audio: stage %u did not come up; see native_tb710fu_audio_stats and the text buffer\n", stage);
         return;
     }
+    __atomic_store_n(&gAudioDevice, device, __ATOMIC_RELEASE);
     if (device->options.stage == Tb710fuAudioStreaming) {
         // The ACF can come from the boot addon. Do amplifier setup above,
         // before launchd releases it, and leave the DSP DMA work to this thread.

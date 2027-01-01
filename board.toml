@@ -199,6 +199,9 @@ product-soc-name = "Qualcomm Snapdragon 8 Gen 3"
 partially-occluded-display = 0
 
 [payload.adt]
+# Data uses a packed seed with persistent UFS storage (data-persist=2).
+# Keep the seed mapping but omit /chosen/ephemeral-storage on macOS.
+persistent_data = true
 chip_id = "0x6050"
 # 8 GiB SKU: the largest contiguous free run is 0x8C0000000 + 5 GiB (docs/MEMORY_MAP_8GB.md; the
 # hardware-proven sidecar booted 4/4 with this window). scripts/check-tb710fu-memory-map.py requires

@@ -30,7 +30,8 @@ class ChannelInfo(unittest.TestCase):
 #include <cstdlib>
 #include <cerrno>
 #define _Static_assert static_assert
-using user_addr_t = uint8_t *;
+#define user_addr_t tb_test_user_addr_t
+using tb_test_user_addr_t = uint8_t *;
 static int copyout(const void *src, user_addr_t dst, size_t n) { memcpy(dst, src, n); return 0; }
 static void *IOMallocData(size_t n) { return malloc(n); }
 static void IOFreeData(void *p, size_t) { free(p); }
@@ -51,7 +52,7 @@ static nw_wifi_status status;
             part(driver, "static struct {\n  u64 pending, completed", "static u64 bss_clear_ms;").replace("u64 ", "uint64_t "),
             part((DRIVER / "src/nw_scan_policy.h").read_text(),
                  "static inline bool nw_scan_channel_usable", "/* WMI takes"),
-            part(driver, "static void update_channels(", "\n}").rstrip() + "\n}",
+            part(driver, "static unsigned published_domain;", "static void ready("),
             part(board, "struct apple80211req {", "// The scan request's type field"),
             part(board, "struct channel {", "struct scan_result {"),
             part(board, "void fill_channel(", "void fill_result("),
@@ -64,7 +65,8 @@ static nw_wifi_status status;
             r"""
 using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnNotPrivileged, kIOReturnVMError,
-       kIOReturnNoMemory, kKernelRequest, SIOCGA80211=TB_SIOCGA80211, SIOCSA80211=TB_SIOCSA80211 };
+       kIOReturnNoMemory, kKernelRequest };
+constexpr unsigned long SIOCGA80211=TB_SIOCGA80211, SIOCSA80211=TB_SIOCSA80211;
 static int if_ioctl(int, unsigned long op, apple80211req *rq) {
     assert(op==SIOCGA80211);
     return get(*rq);
@@ -87,7 +89,7 @@ struct IOExternalMethodArguments {
     uint32_t structureInputSize, structureOutputSize, structureOutputDescriptorSize;
 };
 """,
-            part(board, "int (*const kernelRequest)", "  bool attached = false;"),
+            part(board, "int (*const kernelRequest)", "  gIf = named;"),
             "auto gWifiKernelRequest = kernelRequest;",
             part(net, "enum { kInputSize", "public:"),
             part(net, "IOReturn request(IOExternalMethodArguments", "    IOReturn externalMethod("),
@@ -101,7 +103,7 @@ static void outer(bool descriptor, unsigned capacity, unsigned length, unsigned 
     apple80211req rq{};
     rq.req_type=207; rq.req_len=length;
     memcpy(input+kRequestAt,&rq,sizeof rq);
-    IOMemoryDescriptor in{input,kInputSize}, out{output,capacity,fail};
+    IOMemoryDescriptor in{input,kInputSize,false}, out{output,capacity,fail};
     IOExternalMethodArguments args{};
     if (descriptor) {
         args.structureInputDescriptor=&in; args.structureOutputDescriptor=&out;
@@ -122,6 +124,16 @@ int main() {
     wiphy w{nullptr,{&band,nullptr}};
     update_channels(&w);
     assert(!boundary_lock && status.channels == 3);
+    assert(published_domain == 0 && !memcmp(status.alpha2, "XX", 2));
+    ieee80211_regdomain world{{'0','0'}}, local{{'C','N'}};
+    scan_coverage.completed[1] = 10;
+    w.regd = &world;
+    assert(nw_mainline_refresh_channels(&w) == 0x3030 && !memcmp(status.alpha2, "XX", 2));
+    assert(!scan_coverage.completed[1]);
+    scan_coverage.completed[1] = 20;
+    w.regd = &local;
+    assert(nw_mainline_refresh_channels(&w) == 0x434e && !memcmp(status.alpha2, "CN", 2));
+    assert(!scan_coverage.completed[1]);
     for (bool desc : {true,false}) {
         outer(desc,0x3c00,0x3c00,0x2720);
         outer(desc,0x2720,0,0x2720);
@@ -171,7 +183,9 @@ using u32 = uint32_t;
 using u8 = uint8_t;
 #include <cerrno>
 static bool gPower=true, gParked, locked, boundary_lock, fail_post, pending;
-static int gLock, n, events[32], gDriverAvailableScans=3;
+static uint32_t gParked5GHz, preferredMHz, linkDowns;
+static nw_wifi_status linkBefore{};
+static int gLock=1, n, events[32], gDriverAvailableScans=3;
 static bool radio_parked() { return gParked; }
 static void lck_mtx_lock(int) { assert(!locked); locked = true; }
 static void lck_mtx_unlock(int) { assert(locked); locked = false; }
@@ -185,12 +199,36 @@ static int post_event(unsigned code, void *payload, size_t length) {
 }
 int nw_wifi_scan_pending() { return pending; }
 void nw_wifi_bss_rewind(int all) { assert(all && !locked && !boundary_lock); }
-void nw_wifi_status_get(nw_wifi_status *st) { *st={}; }
+void nw_wifi_status_get(nw_wifi_status *st) { *st=linkBefore; }
 """,
             part(board, "// events\nenum {", "// results of an association"),
             part(board, "enum MenuScanState", "bool gUserJoin;"),
             part(board, "void publish_scan_done(", "// A scan answered"),
             part(board, "bool cancel_scan_locked()", "void on_connect_done("),
+            r"""
+static bool gJoinPending, gUserJoin, gLinkSuppressed, gIf;
+static unsigned gPowerReads, gAssocResult;
+enum { kAssocFailed=2, kPower=19 };
+static void post_link_down(bool local,int reason) {
+    assert(!locked && !local && !reason && linkBefore.state>=NW_STA_AUTH);
+    linkDowns++;
+}
+static void post_association_result() { assert(false); }
+static void disconnect_user() { assert(false); }
+static void sheng_wifi_wake() { assert(!locked); }
+static void log(int, const char *, ...) {}
+void nw_wifi_power(int enabled) { assert(locked && enabled==(gPower && !gParked)); }
+void nw_wifi_prefer_resume_channel(uint32_t mhz) { assert(locked && gParked); preferredMHz=mhz; }
+int nw_wifi_step() { assert(!locked); return 0; }
+struct PowerReq { unsigned req_len=24; };
+static int copy_in(PowerReq,void *p,size_t len) { memset(p,0,len); return 0; }
+static int power_off() {
+    PowerReq rq;
+    switch(kPower) {
+""",
+            part(board, "    case kPower: {", "\n    case kScanReq:"),
+            "} return -1; }",
+            part(board, 'extern "C" void sheng_wifi_system_power(', "\n}") + "\n}",
             part(driver, "static struct {\n  u64 pending, completed", "static u64 bss_clear_ms;"),
             part(driver, "struct ui_request {", "static u64 join_deadline;"),
             r"""
@@ -221,7 +259,7 @@ static net_device *nw_cfg80211_primary() { return &net; }
 enum { NW_CONTROL_SCAN_STARTED=1, NW_CONTROL_SCAN_DONE, SCAN_ACK_CANCELLED,
        NW_CONTROL_SCAN_REQUEST, SCAN_ACK_DEFERRED };
 static void lx_log(int,const char *,...) {}
-static struct { unsigned scans; } stats;
+static struct nw_wifi_stats stats;
 #define nw_wifi_stats stats
 struct Row { unsigned long ts; } row{11};
 static bool scan_snapshot(net_device *) {
@@ -233,7 +271,8 @@ static bool scan_snapshot(net_device *) {
             "} return refreshed; }",
             part(driver, "static u64 wildcard_channels(", "static bool scan_snapshot("),
             part(driver, "static int request_scan(", "int nw_wifi_scan("),
-            event, "}",
+            # Only the omitted non-scan cases decode value and length.
+            event.replace("  uint32_t value; size_t length;", ""), "}",
             r"""
 static void check(int count) {
     assert(n==count && !locked && !boundary_lock);
@@ -277,22 +316,63 @@ int main() {
     gScanning=ScanCached; begin(); done(); check(0);
     assert(cancel_scan_locked()); publish_scan_done(); check(1);
     cached_scan_done(nullptr,ticket); check(0);
+    gDriverAvailableScans=0; gScanning=ScanCachedRefresh;
+    sheng_wifi_system_power(false); check(1);
+    cached_scan_done(nullptr,ticket); check(0);
+    sheng_wifi_system_power(true); assert(!preferredMHz && !gParked);
+    linkBefore.state=NW_STA_UP; linkBefore.freq_mhz=5785;
+    sheng_wifi_system_power(false); assert(gParked5GHz==5785 && linkDowns==1);
+    sheng_wifi_system_power(true); assert(preferredMHz==5785 && !gParked5GHz);
+    linkBefore.freq_mhz=2412;
+    sheng_wifi_system_power(false); sheng_wifi_system_power(true);
+    assert(!preferredMHz && linkDowns==2);
+    linkBefore.freq_mhz=5785; linkBefore.state=NW_STA_IDLE;
+    sheng_wifi_system_power(false); sheng_wifi_system_power(true);
+    assert(!preferredMHz && linkDowns==2);
+    linkBefore.state=NW_STA_UP;
+    sheng_wifi_system_power(false); assert(gParked5GHz==5785 && linkDowns==3);
+    linkBefore={}; gDriverAvailableScans=3; gScanning=ScanCached;
+    assert(power_off()==0 && n==2 && events[0]==10 && events[1]==1); n=0;
+    assert(gParked && !gParked5GHz && !gPower);
+    sheng_wifi_system_power(true); assert(!preferredMHz && !gParked && !gPower);
+    cached_scan_done(nullptr,ticket); check(0);
+    gPower=true;
     status.state = NW_STA_UP;
     status.channels = 2; status.channel_mhz[0] = 2412; status.channel_mhz[1] = 5180;
     u32 low = 2412, high = 5180;
-    auto ask = [&](const u32 *f) { return request_scan(nullptr,0,f,f ? 1 : 0,true); };
+    auto ask = [&](const u32 *f) { return request_scan(nullptr,0,f,f ? 1 : 0,true,nullptr); };
     auto startScan = [&] { assert(scan_waiting); ui = {}; begin(); };
     assert(!ask(&low)); startScan(); done(); check(2);
     assert(ask(&low) == NW_MENU_CACHED && !menu_scan_covered(nullptr,0,bss_snapshot_ms));
     assert(!ask(&high)); operation.req.channels[0] = &ch2;
     startScan(); done(); check(2);
     assert(ask(nullptr) == NW_MENU_CACHED);
+    nw_wifi_scan_names targets{};
+    targets.count = NW_WIFI_SCAN_NAMES_MAX + 1;
+    assert(request_scan(nullptr,0,nullptr,0,true,&targets) == -EINVAL);
+    targets.count = 2; targets.records[1][0] = 33;
+    assert(request_scan(nullptr,0,nullptr,0,true,&targets) == -EINVAL);
+    targets.records[1][0] = 3; memcpy(targets.records[1]+1,"abc",3);
+    assert(!request_scan(nullptr,0,nullptr,0,true,&targets));
+    assert(ui.scan_names.count == 2 && !ui.scan_names.records[0][0]);
+    assert(!ask(&low) && !ui.scan_frequency_count && ui.scan_names.count == 2);
+    assert(!memcmp(ui.scan_names.records[1]+1, "abc", 3));
+    auto named = [&] { return request_scan(nullptr,0,nullptr,0,true,&targets); };
+    assert(named()==NW_MENU_BUSY);
+    startScan(); done(); check(2);
+    status.state=NW_STA_IDLE;
+    assert(!ask(nullptr)); scan_dispatching=true;
+    assert(named()==NW_MENU_BUSY && !ui.scan_names.count);
+    scan_dispatching=false;
+    assert(!named() && ui.scan_names.count==2);
+    status.state=NW_STA_UP;
+    startScan(); done(); check(2);
     bss_snapshot_ms += MENU_SCAN_INTERVAL_MS;
     assert(!ask(nullptr)); startScan(); event(NW_CONTROL_SCAN_DONE,1,&a); check(1);
     assert(!menu_scan_covered(&high,1,bss_snapshot_ms) && ask(&high) == NW_MENU_CACHED);
     bss_snapshot_ms += MENU_SCAN_INTERVAL_MS;
     probe.ssid_len = 3;
-    assert(!request_scan((const u8 *)"abc",3,&high,1,true)); startScan(); done(); check(2);
+    assert(!request_scan((const u8 *)"abc",3,&high,1,true,nullptr)); startScan(); done(); check(2);
     assert(!menu_scan_covered(&high,1,bss_snapshot_ms));
     assert(!ask(&low));
     gScanning=ScanCached; begin(); done(); check(0);

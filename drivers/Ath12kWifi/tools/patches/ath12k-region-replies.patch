@@ -1,0 +1,91 @@
+--- a/wmi.c
++++ b/wmi.c
+@@ -5844,1 +5844,29 @@
+-	reg_info->num_2g_reg_rules = le32_to_cpu(ev->num_2g_reg_rules);
++	/* The TLV policy has checked sizeof(*ev). Rejections need not
++	 * include any rules. Return them to the normal validation path. */
++	reg_info->phy_id = le32_to_cpu(ev->phy_id);
++	switch (le32_to_cpu(ev->status_code)) {
++	case WMI_REG_SET_CC_STATUS_PASS:
++		reg_info->status_code = REG_SET_CC_STATUS_PASS;
++		break;
++	case WMI_REG_CURRENT_ALPHA2_NOT_FOUND:
++		reg_info->status_code = REG_CURRENT_ALPHA2_NOT_FOUND;
++		break;
++	case WMI_REG_INIT_ALPHA2_NOT_FOUND:
++		reg_info->status_code = REG_INIT_ALPHA2_NOT_FOUND;
++		break;
++	case WMI_REG_SET_CC_CHANGE_NOT_ALLOWED:
++		reg_info->status_code = REG_SET_CC_CHANGE_NOT_ALLOWED;
++		break;
++	case WMI_REG_SET_CC_STATUS_NO_MEMORY:
++		reg_info->status_code = REG_SET_CC_STATUS_NO_MEMORY;
++		break;
++	case WMI_REG_SET_CC_STATUS_FAIL:
++	default:
++		reg_info->status_code = REG_SET_CC_STATUS_FAIL;
++		break;
++	}
++	if (reg_info->status_code != REG_SET_CC_STATUS_PASS) {
++		kfree(tb);
++		return 0;
++	}
++	reg_info->num_2g_reg_rules = le32_to_cpu(ev->num_2g_reg_rules);
+@@ -5921,24 +5949,2 @@
+-	reg_info->phy_id = le32_to_cpu(ev->phy_id);
+-	reg_info->ctry_code = le32_to_cpu(ev->country_id);
+-	reg_info->reg_dmn_pair = le32_to_cpu(ev->domain_code);
+-
+-	switch (le32_to_cpu(ev->status_code)) {
+-	case WMI_REG_SET_CC_STATUS_PASS:
+-		reg_info->status_code = REG_SET_CC_STATUS_PASS;
+-		break;
+-	case WMI_REG_CURRENT_ALPHA2_NOT_FOUND:
+-		reg_info->status_code = REG_CURRENT_ALPHA2_NOT_FOUND;
+-		break;
+-	case WMI_REG_INIT_ALPHA2_NOT_FOUND:
+-		reg_info->status_code = REG_INIT_ALPHA2_NOT_FOUND;
+-		break;
+-	case WMI_REG_SET_CC_CHANGE_NOT_ALLOWED:
+-		reg_info->status_code = REG_SET_CC_CHANGE_NOT_ALLOWED;
+-		break;
+-	case WMI_REG_SET_CC_STATUS_NO_MEMORY:
+-		reg_info->status_code = REG_SET_CC_STATUS_NO_MEMORY;
+-		break;
+-	case WMI_REG_SET_CC_STATUS_FAIL:
+-		reg_info->status_code = REG_SET_CC_STATUS_FAIL;
+-		break;
+-	}
++	reg_info->ctry_code = le32_to_cpu(ev->country_id);
++	reg_info->reg_dmn_pair = le32_to_cpu(ev->domain_code);
+@@ -6905,1 +6911,9 @@
+-	ret = ath12k_reg_validate_reg_info(ab, reg_info);
++	ret = ath12k_reg_validate_reg_info(ab, reg_info);
++	if (!reg_info->phy_id && ret == ATH12K_REG_STATUS_DROP) {
++		extern void nw_wmi_region_rejected(unsigned int code);
++		if (reg_info->status_code != REG_SET_CC_STATUS_PASS)
++			nw_wmi_region_rejected(reg_info->status_code);
++		/* A duplicate boot table is not a new confirmation. */
++		if (ab->num_radios && ab->pdevs[0].ar)
++			complete_all(&ab->pdevs[0].ar->regd_update_completed);
++	}
+--- a/reg.c
++++ b/reg.c
+@@ -109,2 +109,1 @@
+-			memcpy(&ar->alpha2, &current_arg.alpha2, 2);
+-			ret = ath12k_wmi_send_set_current_country_cmd(ar, &current_arg);
++			ret = ath12k_wmi_send_set_current_country_cmd(ar, &current_arg);
+@@ -125,2 +124,11 @@
+-		wiphy_lock(wiphy);
+-		ath12k_mac_11d_scan_stop(ar);
++		if (ret) {
++			extern void nw_wmi_region_rejected(unsigned int code);
++
++			nw_wmi_region_rejected(6);
++			complete_all(&ar->regd_update_completed);
++			continue;
++		}
++		/* Cache only the country acknowledged by firmware, in the
++		 * board worker. A rejected request must not be replayed. */
++		wiphy_lock(wiphy);
++		ath12k_mac_11d_scan_stop(ar);

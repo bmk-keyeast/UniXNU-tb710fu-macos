@@ -37,6 +37,7 @@ enum : uint32_t {
 };
 /* Linux errno values, as the ioctls return them. */
 enum : int { Enoent = 2, Eio = 5, Enomem = 12, Ebusy = 16, Enodev = 19, Einval = 22, Enotty = 25 };
+constexpr uint32_t FourccAv1 = 0x31305641;   /* V4L2_PIX_FMT_AV1 'AV01' */
 
 struct V4l2Buffer {   /* struct v4l2_buffer, then one struct v4l2_plane */
     uint32_t index, type, bytesused, flags, field, pad0;
@@ -280,6 +281,7 @@ int setFormat(Media *m, V4l2Format *f) {
     if (f->pixelformat == FourccH264) m->codec = QcomIrisCodecH264;
     else if (f->pixelformat == FourccHevc) m->codec = QcomIrisCodecHevc;
     else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
+    else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;
     else return Einval;
     if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
     m->codecSet = true;
@@ -307,7 +309,9 @@ int getFormat(Media *m, V4l2Format *f) {
     if (type == TypeOutputMplane) {
         if (!m->codecSet) return Einval;
         f->width = m->width; f->height = m->height;
-        f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : m->codec == QcomIrisCodecHevc ? FourccHevc : FourccVp9;
+        f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264
+                       : m->codec == QcomIrisCodecHevc ? FourccHevc
+                       : m->codec == QcomIrisCodecVp9  ? FourccVp9 : FourccAv1;
         f->planes[0].sizeimage = m->inSize;
         return 0;
     }
@@ -415,7 +419,7 @@ int setControl(Media *m, uint32_t *control) {   /* struct v4l2_control: id, valu
 }
 int enumFramesizes(uint32_t *sizes) {   /* struct v4l2_frmsizeenum: index, pixel_format, type, stepwise (6), reserved */
     if (sizes[0]) return Einval;
-    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9) return Einval;
+    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9 && sizes[1] != FourccAv1) return Einval;
     sizes[2] = FrmsizeStepwise;
     sizes[3] = MinWidth; sizes[4] = MaxWidth; sizes[5] = 1;
     sizes[6] = MinHeight; sizes[7] = MaxHeight; sizes[8] = 1;

@@ -22,6 +22,7 @@ HARNESS = r"""
 #include <string.h>
 #define XNU_TARGET_OS_OSX 1
 #define EXECUTABLE_KEY "executable_path="
+#undef CAST_USER_ADDR_T
 #define CAST_USER_ADDR_T(s) (s)
 #define UIO_SYSSPACE 1
 #define TRUE 1

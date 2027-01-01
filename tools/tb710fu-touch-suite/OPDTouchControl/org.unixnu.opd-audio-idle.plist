@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.unixnu.opd-audio-idle</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/tb710fu-audiomxd-guard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>tb710fu-audiomxd-guard</string>
+        <string>--guard</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityBackgroundIO</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+    <!-- Let the recovery child read EOF and release our own pending pause
+         if the parent dies. The child exits on EOF or its bounded deadline. -->
+    <key>AbandonProcessGroup</key>
+    <true/>
+</dict>
+</plist>

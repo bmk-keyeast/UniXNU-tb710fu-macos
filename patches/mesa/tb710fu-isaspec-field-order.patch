@@ -1,0 +1,16 @@
+Subject: [PATCH] isaspec: preserve first use when deduplicating expression fields
+
+A set changed the order of IR3 generated C declarations and extractors
+across otherwise equivalent builds. Preserve the XML expression order.
+Based on Mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d.
+
+diff --git a/src/compiler/isaspec/isa.py b/src/compiler/isaspec/isa.py
+--- a/src/compiler/isaspec/isa.py
++++ b/src/compiler/isaspec/isa.py
+@@ -456,5 +456,5 @@
+             isa.anon_expression_count = isa.anon_expression_count + 1
+         expr = xml.text.strip()
+-        self.fieldnames = list(set(re.findall(r"{([a-zA-Z0-9_]+)}", expr)))
++        self.fieldnames = list(dict.fromkeys(re.findall(r"{([a-zA-Z0-9_]+)}", expr)))
+         self.expr = re.sub(r"{([a-zA-Z0-9_]+)}", r"\1", expr)
+         dbg("'{}' -> '{}'".format(expr, self.expr))

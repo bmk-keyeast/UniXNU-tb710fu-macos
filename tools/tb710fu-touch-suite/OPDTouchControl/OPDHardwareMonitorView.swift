@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase M4.2: Professional Hardware Monitor View ("硬件总览")
 // Native SwiftUI Gauge + Swift Charts + Canvas (zero 3rd-party deps, Metal-accelerated).
-// Adapts automatically to macOS Light and Dark Liquid Glass appearances.
+// The frequently updated cards use the system background in both appearances.
 
 import Charts
 import SwiftUI
+
+private extension View {
+    func monitorCard(radius: CGFloat = 16) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5))
+    }
+}
 
 @available(macOS 26.0, *)
 struct OPDHardwareMonitorView: View {
@@ -21,17 +29,23 @@ struct OPDHardwareMonitorView: View {
             VStack(spacing: 14) {
                 if !s.kernelAvailable {
                     kernelUnavailableBanner
+                    tbNetworkCard
+                } else if s.tbPower {
+                    tbOverview
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 316), spacing: 12, alignment: .top)], spacing: 12) {
+                        tbPowerCard
+                        tbClockCard
+                        tbNetworkCard
+                        tbInputCard
+                    }
+                    tbHardwareDetails
+                } else {
+                    row1Gauges
+                    row2CpuAndThermal
+                    row3FrameAndWireless
+                    row4SensorsAndMedia
+                    row5SmmuAndSubsystems
                 }
-                // Row 1: 4 Circular Capacity Gauges
-                row1Gauges
-                // Row 2: CPU 8-Core Matrix + PSCI | TSENS 49-Sensor Heatmap
-                row2CpuAndThermal
-                // Row 3: Frame Pacing Strip | Wi-Fi RX/TX & BT IBS
-                row3FrameAndWireless
-                // Row 4: ADSP Sensors + IMU Level | UFS / Iris 4 / Audio
-                row4SensorsAndMedia
-                // Row 5: SMMU 7-Channel LED Ledger + Dynamic Subsystem Auto-Discovery
-                row5SmmuAndSubsystems
             }
             .padding(16)
         }
@@ -47,7 +61,113 @@ struct OPDHardwareMonitorView: View {
             Spacer()
         }
         .padding(12)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .monitorCard(radius: 14)
+    }
+
+    // Show only the counters exposed by TB710FU.
+    private var tbOverview: some View {
+        let usage = s.cpuTotalUsage * 100
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 148), spacing: 12)], spacing: 12) {
+            gaugeCard(title: "骁龙 8 Gen 3", subtitle: "\(s.cpuCoreUsage.count) 核 · \(s.tbModeText)",
+                      value: usage, maxValue: 100, centerText: String(format: "%.0f%%", usage), tint: .blue)
+            gaugeCard(title: "Adreno 750", subtitle: s.gpuUp ? "请求 \(s.gpuMhz) MHz" : "等待调频样本",
+                      value: Double(s.gpuBusyPct), maxValue: 100,
+                      centerText: s.gpuUp ? "\(s.gpuBusyPct)%" : "—", tint: .mint)
+            gaugeCard(title: "电池", subtitle: s.batteryStateText, value: Double(s.socPct), maxValue: 100,
+                      centerText: s.batValid ? "\(s.socPct)%" : "—", tint: .green)
+            gaugeCard(title: "内屏亮度", subtitle: s.dpuRefreshHz > 0 ? "\(s.dpuRefreshHz) Hz · \(s.displayRotDeg)°" : "刷新率未知",
+                      value: Double(s.blPct), maxValue: 100, centerText: "\(s.blPct)%", tint: .orange)
+        }
+    }
+
+    private func tbCard<Content: View>(_ title: String, icon: String, detail: String,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            cardHeader(title, icon: icon, trailing: detail)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .monitorCard()
+    }
+
+    private var tbPowerCard: some View {
+        let values = history.suffix(90).map(\.powerW).filter(\.isFinite)
+        let peak = max(values.map { abs($0) }.max() ?? 0, 0.1)
+        return tbCard("电池净功率", icon: "bolt.batteryblock", detail: s.batteryNetText) {
+            if values.count >= 2 {
+                OPDSparklineView(values: values, color: .green, minVal: -peak, maxVal: peak)
+                    .frame(height: 48)
+            }
+            Text(s.tbTemperatureText).font(.callout.monospacedDigit())
+            if s.usbOnline {
+                Text(s.tbContractText).font(.callout.monospacedDigit())
+                Text(s.usbInputText).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                if s.tbUsbMaxMa > 0 {
+                    Text(String(format: "固件报告的电流上限 %.2f A", Double(s.tbUsbMaxMa) / 1000))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(s.tbUsbType).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var tbClockCard: some View {
+        tbCard("调频请求", icon: "speedometer", detail: s.tbModeText) {
+            let labels = ["A520", "A720 低频组", "Cortex-X4", "A720 高频组"]
+            ForEach(Array(s.tbDomainVotes.prefix(4).enumerated()), id: \.offset) { i, vote in
+                HStack {
+                    Text(labels[i])
+                    Spacer()
+                    Text(vote.intValue > 0 ? "\(vote.intValue) MHz" : "—")
+                }
+                .font(.callout.monospacedDigit())
+            }
+            if s.tbGovernorDeciC > 0 {
+                Text(String(format: "调频温度 %.1f°C · 热降频系数 %.1f%%",
+                            Double(s.tbGovernorDeciC) / 10, Double(s.tbTaperPm) / 10))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if s.gpuUp && s.tbGpuDeciC > 0 {
+                Text(String(format: "GPU %.1f°C", Double(s.tbGpuDeciC) / 10))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var tbNetworkCard: some View {
+        let suffix = history.suffix(90)
+        return tbCard(s.tbPower ? "WCN7850" : "en0", icon: "wifi", detail: s.tbProcessorText) {
+            Text("接收 \(fmtRate(s.wifiRxBps / 1024)) · 发送 \(fmtRate(s.wifiTxBps / 1024))")
+                .font(.callout.monospacedDigit())
+            OPDSparklineView(values: suffix.map(\.wifiRxKBps), color: .blue, minVal: 0, maxVal: nil)
+                .frame(height: 32)
+            OPDSparklineView(values: suffix.map(\.wifiTxKBps), color: .purple, minVal: 0, maxVal: nil)
+                .frame(height: 32)
+        }
+    }
+
+    private var tbInputCard: some View {
+        tbCard("传感器", icon: "gyroscope", detail: "ALS · IMU") {
+            Text(s.alsLux >= 0 ? "环境光 \(s.alsLux) lux" : "环境光 —")
+            Text(s.imuOrient >= 0 ? "方向 \(Int(s.imuOrient) * 90)°" : "方向 —")
+            Text(s.tbAccelValid ? "加速度 \(s.accelX), \(s.accelY), \(s.accelZ) mm/s²" : "加速度 —")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var tbHardwareDetails: some View {
+        tbCard("设备读数", icon: "list.bullet.rectangle", detail: "TB710FU") {
+            ForEach(telemetry.subsystems.filter { !["battery", "usb", "pen", "sensors"].contains($0.subsysId) },
+                    id: \.subsysId) { entry in
+                DisclosureGroup(entry.name) {
+                    Text(entry.summary).font(.callout.monospacedDigit()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
     }
 
     // MARK: - Row 1: 4 Overview Gauges
@@ -122,7 +242,7 @@ struct OPDHardwareMonitorView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
         .padding(.horizontal, 8)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .monitorCard()
     }
 
     // MARK: - Row 2: CPU 8-Core Matrix + PSCI | TSENS 49-Sensor Heatmap
@@ -216,7 +336,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .monitorCard()
 
             // Right: TSENS 5-zone bars + 7x7 heatmap
             VStack(alignment: .leading, spacing: 10) {
@@ -267,7 +387,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .monitorCard()
         }
     }
 
@@ -370,7 +490,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .monitorCard()
 
             // Wi-Fi & Bluetooth
             wifiAndBtCard
@@ -414,7 +534,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .monitorCard()
     }
 
     // MARK: - Row 4: ADSP Sensors + IMU Level | UFS / Iris 4 / Audio
@@ -455,7 +575,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .monitorCard()
 
             VStack(alignment: .leading, spacing: 10) {
                 cardHeader("UFS 4.0 · Iris 4 · 音频", icon: "internaldrive", trailing: "QD=16")
@@ -465,7 +585,7 @@ struct OPDHardwareMonitorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .monitorCard()
         }
     }
 
@@ -581,7 +701,7 @@ struct OPDHardwareMonitorView: View {
             }
         }
         .padding(14)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .monitorCard()
     }
 
     // MARK: - Helpers

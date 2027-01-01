@@ -47,7 +47,7 @@ CPP_SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
     'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcie.h', 'Tb710fuWifiPcieTables.h',
-    'Tb710fuWcnPmu.h', 'Tb710fuWifiScan.h')]
+    'Tb710fuWcnPmu.h', 'Tb710fuWifiScan.h', 'Tb710fuWifiAttach.h')]
 TARGET = 'arm64e-apple-ios27.0'
 
 
@@ -214,6 +214,11 @@ def build_ath12k(module, out_dir, target):
         '-I', str(module / 'shim/include'), '-I', str(module / 'include'),
         '-I', str(module / 'out/pinned'), '-I', str(module / 'src'), '-I', str(module / 'out'),
     ]
+    # The platform integrator opts in only on a validated test profile.
+    # Keep dynamic user hints out of the ordinary upstream build.
+    if os.getenv('TB710FU_WIFI_USER_COUNTRY') == '1':
+        flags += ['-DCONFIG_EXPERT=1', '-DCONFIG_CFG80211_CERTIFICATION_ONUS=1',
+                  '-DCONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS=1']
     trees = {
         'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],
         'mhi': ['-I', str(module / 'out/mhi-src')],
@@ -282,7 +287,10 @@ def build_ath12k(module, out_dir, target):
 
     keep = {
         '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
-        '_nw_wifi_scan', '_nw_wifi_menu_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_menu_scan_frequencies', '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
+        '_nw_wifi_menu_scan_names', '_nw_wifi_region_get', '_nw_wifi_region_request',
+        '_nw_wifi_region_prefer',
+        '_nw_wifi_prefer_resume_channel',
+        '_nw_wifi_scan', '_nw_wifi_menu_scan', '_nw_wifi_scan_frequencies', '_nw_wifi_menu_scan_frequencies', '_nw_wifi_bss_count', '_nw_wifi_bss_cache_fresh', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
         '_nw_wifi_bss_clear', '_nw_wifi_bss_rewind', '_nw_wifi_bss_next', '_nw_wifi_bss_current',
         '_nw_wifi_bss_reserve', '_nw_wifi_bss_retry',
         '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where', '_nw_wifi_power', '_nw_wifi_disconnect_pending', '_nw_wifi_scan_pending',

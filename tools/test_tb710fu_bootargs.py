@@ -10,6 +10,17 @@ class DesktopArgsTests(unittest.TestCase):
         args = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))["payload"]["kernel_args"]
         self.assertEqual(load_boot_args(), " ".join(args))
 
+    def test_persistent_data_agrees_with_chosen(self):
+        board = tomllib.loads(BOARD_TOML.read_text(encoding="utf-8"))
+        args = load_boot_args().split()
+        self.assertIn("data-persist=2", args)
+        self.assertFalse(any(arg.split("=", 1)[0] == "data-reset" for arg in args))
+        self.assertIs(board["payload"]["adt"].get("packed_data_ramdisk"), True)
+        self.assertIs(board["payload"]["adt"].get("persistent_data"), True)
+        for fields in board.get("adt", {}).get("chosen", {}).values():
+            if isinstance(fields, dict):
+                self.assertNotIn("ephemeral-storage", fields)
+
     def test_als_keeps_both_timeout_settings(self):
         args = load_boot_args(extra=["tb710fu-als=1"]).split()
         expected = load_boot_args().split() + ["tb710fu-als=1"]

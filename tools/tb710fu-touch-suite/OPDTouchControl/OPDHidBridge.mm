@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OPDHidBridge — Zero-TCC IOKit HID Feature Report (0x27c6:0x9969, Vendor 0xFF00)
+// OPDHidBridge — IOKit HID Feature Report (0x27c6:0x9969, Vendor 0xFF00)
 // + IORegistry Interest Notification + macOS Trackpad Settings bidirectional sync.
-// Shares Opd2515TouchGesture.h directly with the kernel driver (Opd2515TouchHid.cpp).
+// Shares Opd2515TouchGesture.h directly with Tb710fuInputProbe.cpp.
 
 #import "OPDHidBridge.h"
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOMessage.h>
@@ -20,12 +21,20 @@
 #include <sys/sysctl.h>
 #include <vector>
 #include "TB710FUMotion.h"
+#include "../TB710FURotation.h"
 #import <objc/message.h>
 #include "TB710FUTouchPoint.h"
+#include "TB710FUTapContact.h"
 #include "Opd2515KbdProto.h"
 #include "OPDUnlockCore.h"
 
-extern "C" void opd_reload_control_center(void);
+NS_ASSUME_NONNULL_BEGIN
+
+extern "C" void opd_reload_control_center(bool angleOnly);
+
+uint32_t OPDPanelDisplayID(void) {
+    return tb710fuBuiltinDisplayID();
+}
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
 static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
@@ -50,17 +59,8 @@ static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
     return kCGErrorSuccess;
 }
 
-static double currentEffectiveScale(CGDirectDisplayID d) {
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return 0.0;
-    size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
-    CGDisplayModeRelease(cur);
-    size_t shortSide = w < h ? w : h;
-    return shortSide ? (2000.0 / (double)shortSide) : 0.0;
-}
-
 static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
-    if (targetEff <= 0.5) return;
+    if (!d || targetEff <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
@@ -100,7 +100,7 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
 }
 
 static uint32_t readCurrentEffectiveScaleMilli(CGDirectDisplayID d) {
-    double eff = currentEffectiveScale(d);
+    double eff = tbRotationScale(tbRotationSnapshot(d));
     if (eff <= 0.5) return 0u;
     return opd_unlock::clampDisplayScaleMilli((uint32_t)llround(eff * 1000.0));
 }
@@ -140,9 +140,26 @@ static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
     return !respJson.empty();
 }
 
-static int32_t readCurrentDisplayRotationDeg(void) {
-    double r = CGDisplayRotation(CGMainDisplayID());
+static int32_t readCurrentDisplayRotationDeg(CGDirectDisplayID d) {
+    if (!d) return 0;
+    double r = CGDisplayRotation(d);
     return (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(r));
+}
+
+static BOOL canRotatePanel(CGDirectDisplayID panel) {
+    return panel && !CGDisplayIsAsleep(panel) && !CGDisplayIsInMirrorSet(panel);
+}
+
+// A system wake can leave the internal LCD blank. Check the optional board
+// backlight snapshot on state changes and the existing 2 s poll only. Older
+// kernels and transient read failures use the normal CoreGraphics decision.
+static bool panelBacklightOff() {
+    static constexpr char dark[] = "v=1 off=1 ";
+    char status[448];
+    size_t n = sizeof(status);
+    return !sysctlbyname("kern.tb710fu_standby_status", status, &n, nullptr, 0) &&
+           n >= sizeof(dark) && n <= sizeof(status) && status[n - 1] == '\0' &&
+           !memcmp(status, dark, sizeof(dark) - 1);
 }
 
 static BOOL isSessionOnConsole(void) {
@@ -153,7 +170,7 @@ static BOOL isSessionOnConsole(void) {
     return onCon.boolValue;
 }
 
-typedef void (*CoreDockSendNotifFn)(CFStringRef notification, void *unused);
+typedef void (*CoreDockSendNotifFn)(CFStringRef notification, void * _Nullable unused);
 static void sendCoreDockNotification(CFStringRef notif) {
     static CoreDockSendNotifFn fn = NULL;
     static dispatch_once_t once;
@@ -162,6 +179,44 @@ static void sendCoreDockNotification(CFStringRef notif) {
         if (h) fn = (CoreDockSendNotifFn)dlsym(h, "CoreDockSendNotification");
     });
     if (fn && notif) fn(notif, NULL);
+}
+
+// Use the existing system clock item. Never synthesize a click at an
+// assumed menu bar position (the main display and language can change).
+static void toggleNotificationCenter(void) {
+    if (!isSessionOnConsole() || !AXIsProcessTrusted()) return;
+    NSRunningApplication *control = [NSRunningApplication
+        runningApplicationsWithBundleIdentifier:@"com.apple.controlcenter"].firstObject;
+    if (!control) return;
+    const pid_t pid = control.processIdentifier;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        if (!app) return;
+        AXUIElementSetMessagingTimeout(app, 0.10f);
+        CFTypeRef bar = nullptr, children = nullptr;
+        if (AXUIElementCopyAttributeValue(app, CFSTR("AXExtrasMenuBar"), &bar) == kAXErrorSuccess &&
+            bar && CFGetTypeID(bar) == AXUIElementGetTypeID() &&
+            AXUIElementCopyAttributeValue((AXUIElementRef)bar, CFSTR("AXChildren"), &children) == kAXErrorSuccess &&
+            children && CFGetTypeID(children) == CFArrayGetTypeID()) {
+            CFArrayRef items = (CFArrayRef)children;
+            for (CFIndex i = 0; i < CFArrayGetCount(items); ++i) {
+                AXUIElementRef item = (AXUIElementRef)CFArrayGetValueAtIndex(items, i);
+                if (CFGetTypeID(item) != AXUIElementGetTypeID()) continue;
+                CFTypeRef name = nullptr;
+                AXUIElementCopyAttributeValue(item, CFSTR("AXIdentifier"), &name);
+                if (!name) continue;
+                const bool clock = CFEqual(name, CFSTR("com.apple.menuextra.clock"));
+                CFRelease(name);
+                if (clock) {
+                    if (isSessionOnConsole()) AXUIElementPerformAction(item, CFSTR("AXPress"));
+                    break;
+                }
+            }
+        }
+        if (children) CFRelease(children);
+        if (bar) CFRelease(bar);
+        CFRelease(app);
+    });
 }
 
 static NSString *const kDomainApp        = @"org.unixnu.OPDTouchControl";
@@ -179,13 +234,42 @@ static NSString *const kControlStatePath    = @"/tmp/opd2515_control_state.json"
 static NSString *const kNotifControlAction  = @"org.unixnu.opdtouch.ControlAction";
 static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
 
+static NSString *touchModeName(uint32_t mode) {
+    switch (mode) {
+        case opd2515_touch::kModeTouch:    return @"touch";
+        case opd2515_touch::kModeMouse:    return @"mouse";
+        case opd2515_touch::kModeBoth:     return @"both";
+        case opd2515_touch::kModeTrackpad: return @"trackpad";
+        default: return @"unknown";
+    }
+}
+
+static void closeHIDManager(IOHIDManagerRef _Nullable &mgr, CFStringRef mode) {
+    if (!mgr) return;
+    IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetMain(), mode);
+    IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
+    CFRelease(mgr);
+    mgr = NULL;
+}
+
 @implementation OPDTouchBridge {
     IOHIDManagerRef       _hidMgr;
     IOHIDManagerRef       _touchMgr;
-    uint32_t              _prevTouchMask;
+    TBTapContact          _tapContact;
     double                _lastTouchNormX;
     double                _lastTouchNormY;
-    IOHIDDeviceRef        _ctrlDev;
+    IOHIDDeviceRef        _ctrlDev; // retained while open, closed on _hidIoQueue
+    uint64_t              _hidGeneration;
+    uint64_t              _interestGeneration;
+    BOOL                  _bridgeRunning;
+    BOOL                  _keyboardAsleep;
+    BOOL                  _awaitingConsoleWake;
+    BOOL                  _hidClosing;
+    BOOL                  _rematchAfterClose;
+    uint64_t              _rectRecoverySeq;
+    unsigned              _rectRetries; // only set inside the synchronous geometry callback
+    IOReturn              _keyboardError;
+    IOReturn              _lastQueuedError; // only touched on _hidIoQueue
     IOHIDManagerRef       _extKbdMgr;
     NSMutableDictionary<NSValue *, NSNumber *> *_extKbdDevices;
     IONotificationPortRef _notifyPort;
@@ -199,8 +283,8 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     int32_t  _imuOrient;
     uint32_t _imuOrientSeq;
     NSTimer *_orientationTimer;
-    int _candidateTurn, _stableSamples, _manualTurn;
-    NSTimeInterval _lastRotation;
+    TB710FUTurnFilter _turnFilter;
+    int _manualTurn;
     int32_t  _displayRotDeg;
     uint32_t _displayScaleMilli;
     dispatch_queue_t _displaySyncQueue;
@@ -208,35 +292,48 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
     BOOL     _rotationInFlight;
+    BOOL     _applyingRotation;
+    NSDictionary *_lastPublishedControls;
+    uint64_t _rotationGeneration;
+    int32_t  _pendingManualRotation;
     BOOL     _hidConnected;
     BOOL     _hasExternalHardwareKeyboard;
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
+    // Compare against the last import or explicit edit, never against live
+    // defaults. A concurrent change in System Settings belongs to that app.
+    opd2515_touch::GestureConfig _savedPrefCfg;
+    BOOL _savedPrefAnimation;
 }
 
-static void onServiceInterest(void *refcon, io_service_t service, uint32_t messageType, void *messageArgument) {
-    (void)service; (void)messageArgument;
-    if (messageType == kIOMessageServicePropertyChange) {
-        OPDTouchBridge *self = (__bridge OPDTouchBridge *)refcon;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self handleKernelModePropertyChange];
-        });
-    }
+static void onServiceInterest(void * _Nullable refcon, io_service_t service, uint32_t messageType, void * _Nullable messageArgument) {
+    (void)messageArgument;
+    OPDTouchBridge *self = (__bridge OPDTouchBridge *)refcon;
+    if (!self || service != self->_ctrlService) return;
+    const uint64_t generation = self->_interestGeneration;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (generation != self->_interestGeneration || service != self->_ctrlService) return;
+        if (messageType == kIOMessageServiceIsTerminated) {
+            [self detachIORegistryInterest];
+        } else if (messageType == kIOMessageServicePropertyChange) {
+            if (isSessionOnConsole()) [self handleKernelModePropertyChange];
+            else [self seedGestureActionSequence];
+        }
+    });
 }
 
-static void onHidDeviceMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+static void onHidDeviceMatched(void * _Nullable ctx, IOReturn res, void * _Nullable sender, IOHIDDeviceRef dev) {
+    (void)sender;
+    if (res == kIOReturnSuccess && isSessionOnConsole())
+        [(__bridge OPDTouchBridge *)ctx attachControlDevice:dev];
+}
+
+static void onHidDeviceRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable sender, IOHIDDeviceRef dev) {
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
-    [self attachControlDevice:dev];
-}
-
-static void onHidDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
-    (void)res; (void)sender;
-    OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
-    if (self->_ctrlDev == dev) {
-        self->_ctrlDev = NULL;
-        self->_hidConnected = NO;
-        [self notifyStateChanged];
+    if (self && self->_ctrlDev == dev) {
+        [self detachIORegistryInterest];
+        [self detachControlDevice];
     }
 }
 
@@ -254,9 +351,13 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
     if (vid == 0x17ef && (pid == 0x0002 || pid == 0x0007)) return YES;
     // TB710FU Keyboard (0x17ef:0x0004) is always registered in IORegistry even when Pogo keyboard is detached.
     if (vid == 0x17ef && pid == 0x0004) return YES;
+    // The software keyboard is also a Generic Desktop keyboard. Do not
+    // suppress auto-popup just because the kernel registered the injection sink.
+    if (vid == 0x17ef && pid == 0x0008) return YES;
     CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
     if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
         if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo ||
+            CFStringCompare((CFStringRef)prodRef, CFSTR("TB710FU On-Screen Keyboard"), 0) == kCFCompareEqualTo ||
             CFStringCompare((CFStringRef)prodRef, CFSTR("TB710FU Keys"), 0) == kCFCompareEqualTo ||
             CFStringCompare((CFStringRef)prodRef, CFSTR("TB710FU Stylus"), 0) == kCFCompareEqualTo) {
             return YES;
@@ -269,14 +370,14 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
     return NO;
 }
 
-static void onExtKbdMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+static void onExtKbdMatched(void * _Nullable ctx, IOReturn res, void * _Nullable sender, IOHIDDeviceRef dev) {
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     if (!self || isSelfVirtualKeyboard(dev)) return;
     [self handleExternalKeyboardDevice:dev added:YES];
 }
 
-static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+static void onExtKbdRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable sender, IOHIDDeviceRef dev) {
     (void)res; (void)sender;
     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
     if (!self) return;
@@ -298,17 +399,25 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _hidIoQueue = dispatch_queue_create("org.unixnu.opdtouch.hidio", hiAttr);
         _rotationAnimation = YES;
         _rotationInFlight = NO;
+        _pendingManualRotation = -1;
         _cfg = opd2515_touch::defaultGestureConfig();
+        _savedPrefCfg = _cfg;
+        _savedPrefAnimation = _rotationAnimation;
         _extKbdDevices = [NSMutableDictionary dictionary];
     }
     return self;
 }
 
 - (void)start {
+    if (_bridgeRunning) return;
+    _bridgeRunning = YES;
+    _keyboardAsleep = !isSessionOnConsole();
+    _awaitingConsoleWake = _keyboardAsleep;
     [self loadMacOSTrackpadPreferencesIntoCfg];
-    _displayRotDeg = readCurrentDisplayRotationDeg();
+    CGDirectDisplayID panel = OPDPanelDisplayID();
+    _displayRotDeg = readCurrentDisplayRotationDeg(panel);
     _cfg.displayRotation = (uint8_t)((_displayRotDeg / 90) & 3);
-    [self setupIOKitBridge];
+    [self reconnectIOKitIfNeeded];
     [self setupExternalKeyboardMonitor];
     [self setupDistributedNotifications];
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -319,33 +428,57 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                                                            selector:@selector(onSessionDidBecomeActive:)
                                                                name:NSWorkspaceSessionDidBecomeActiveNotification
                                                              object:nil];
-    [self pullFromKernelNotify:NO];
-    [self pushConfigToKernelWithMode:0];
-    [self clearAllKeys];
-    [self clearDirectTouchRect];
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    [workspace addObserver:self selector:@selector(onDirectTouchSleep:)
+                      name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [workspace addObserver:self selector:@selector(onDirectTouchSleep:)
+                      name:NSWorkspaceWillSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(onDirectTouchSleep:)
+                      name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(onDirectTouchWake:)
+                      name:NSWorkspaceDidWakeNotification object:nil];
+    [workspace addObserver:self selector:@selector(onDirectTouchWake:)
+                      name:NSWorkspaceScreensDidWakeNotification object:nil];
+    if (!_ctrlDev) [self pullFromKernelNotify:NO];
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
-    _displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    _displayScaleMilli = readCurrentEffectiveScaleMilli(panel);
     [self notifyStateChanged];
 
-    __weak __typeof__(self) weakSelf = self;
+    [self reconcileDeviceTimers];
+}
+
+// A dark panel needs no orientation or preference callbacks. If a wake
+// arrived before the console changed, keep only the existing slow poll
+// until it can resume desktop input. A later sleep cancels that retry.
+- (void)reconcileDeviceTimers {
     [self updateOrientationTimer];
+    if (!_bridgeRunning || (_keyboardAsleep && !_awaitingConsoleWake)) {
+        [_pollTimer invalidate];
+        _pollTimer = nil;
+        return;
+    }
+    if (_pollTimer) return;
+    __weak __typeof__(self) weakSelf = self;
     _pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
         OPDTouchBridge *s = weakSelf;
         if (!s) return;
-        if (!s->_hidConnected) [s reconnectIOKitIfNeeded];
-        // The desktop poll returns early while locked. Pogo detach does not
-        // remove its HID service, so check it on the existing timer as well.
+        // Pogo detach keeps its HID service. Check even when the desktop poll returns early.
         if (s.onLockKeyboardCheck) s.onLockKeyboardCheck();
         [s pollKernelModeAndPrefsLight];
     }];
 }
 
 - (void)stop {
-    [self clearAllKeys];
-    [self clearDirectTouchRect];
+    if (!_bridgeRunning) return;
+    _bridgeRunning = NO;
+    [self cancelPendingRotation];
+    if (_ctrlDev) {
+        [self clearAllKeys];
+        [self clearDirectTouchRect];
+    }
     [_orientationTimer invalidate];
     _orientationTimer = nil;
     [_pollTimer invalidate];
@@ -353,17 +486,27 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
-    if (_interestNotif) { IOObjectRelease(_interestNotif); _interestNotif = 0; }
-    if (_ctrlService)   { IOObjectRelease(_ctrlService); _ctrlService = 0; }
-    if (_notifyPort)    { IONotificationPortDestroy(_notifyPort); _notifyPort = NULL; }
-    if (_extKbdMgr)     { IOHIDManagerClose(_extKbdMgr, kIOHIDOptionsTypeNone); CFRelease(_extKbdMgr); _extKbdMgr = NULL; }
+    [self detachIORegistryInterest];
+    [self detachControlDevice];
+    // Let the final key-up and empty touch rectangle reach the device before
+    // closing its manager. Ordinary keystrokes never wait on this queue.
+    dispatch_sync(_hidIoQueue, ^{});
+    _hidClosing = NO;
+    _rematchAfterClose = NO;
+    closeHIDManager(_extKbdMgr, kCFRunLoopDefaultMode);
     [_extKbdDevices removeAllObjects];
-    if (_touchMgr)      { IOHIDManagerClose(_touchMgr, kIOHIDOptionsTypeNone); CFRelease(_touchMgr); _touchMgr = NULL; }
-    if (_hidMgr)        { IOHIDManagerClose(_hidMgr, kIOHIDOptionsTypeNone); CFRelease(_hidMgr); _hidMgr = NULL; }
+    closeHIDManager(_touchMgr, kCFRunLoopCommonModes);
+    closeHIDManager(_hidMgr, kCFRunLoopCommonModes);
+    _tapContact = {};
 }
 
 - (void)refreshNow {
-    [self loadMacOSTrackpadPreferencesIntoCfg];
+    // Opening the menu can beat the distributed notification and poll.
+    // Importing consumes the delta. Publish it before a later refresh sees
+    // the same values. A newly matched device gets it during attachment.
+    const BOOL changed = [self loadMacOSTrackpadPreferencesIntoCfg];
+    if (changed && _hidConnected) [self pushConfigToKernelWithMode:0];
+    [self reconnectIOKitIfNeeded];
     [self pullFromKernelNotify:NO];
     [self notifyStateChanged];
 }
@@ -374,6 +517,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (uint32_t)mode                { return _mode; }
 - (uint32_t)modeSeq             { return _modeSeq; }
 - (BOOL)hidConnected            { return _hidConnected; }
+- (BOOL)keyboardInputAvailable  { return _hidConnected && !_keyboardAsleep; }
 - (BOOL)hasExternalHardwareKeyboard { return _hasExternalHardwareKeyboard; }
 - (double)trackingScale         { return opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg)); }
 - (double)gainMultiplier        { return (double)opd2515_touch::encodeGainQ4(_cfg) / 16.0; }
@@ -413,7 +557,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)notifyModeSwitched:(uint32_t)m {
-    opd_reload_control_center();
+    // syncControlWidgetState reloads controls after publishing the new JSON.
     if (self.onModeSwitched) self.onModeSwitched(m);
 }
 
@@ -451,7 +595,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)setNaturalScrollValue:(BOOL)v        { _cfg.naturalScroll = v; [self commitConfigChange]; }
-- (void)setTapToClickValue:(BOOL)v           { _cfg.enableTapToClick = v; [self commitConfigChange]; }
+// Keep the selector for older panels. This surface has no mechanical click.
+- (void)setTapToClickValue:(BOOL)v           { (void)v; _cfg.enableTapToClick = true; [self commitConfigChange]; }
 - (void)setTwoFingerRightClickValue:(BOOL)v  { _cfg.enableTwoFingerRightClick = v; [self commitConfigChange]; }
 - (void)setTapDragValue:(BOOL)v              { _cfg.enableTapDrag = v; [self commitConfigChange]; }
 - (void)setInertiaScrollValue:(BOOL)v        { _cfg.enableInertiaScroll = v; [self commitConfigChange]; }
@@ -480,15 +625,35 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self commitConfigChange];
 }
 
+- (void)cancelPendingRotation {
+    // A delayed commit from before sleep must not release a newer turn.
+    ++_rotationGeneration;
+    _rotationInFlight = NO;
+    _pendingManualRotation = -1;
+}
+
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser {
     [self setDisplayRotationDeg:deg fromUser:fromUser animated:_rotationAnimation];
 }
 
+// Keep WindowServer changes at a single boundary. Host tests replace this
+// operation and the readback without rotating the build host.
+- (CGError)rotatePanel:(CGDirectDisplayID)panel toDegrees:(int32_t)degrees {
+    return callSLSSetDisplayRotation(panel, (uint32_t)degrees);
+}
+
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser animated:(BOOL)animated {
-    if (!isSessionOnConsole()) return;
+    if (!_bridgeRunning || _keyboardAsleep || !isSessionOnConsole()) return;
     int32_t norm = (int32_t)opd2515_kbd::normalizeRotationDeg((int)deg);
-    if (_rotationInFlight) return;
-    int32_t cur = readCurrentDisplayRotationDeg();
+    if (_rotationInFlight) {
+        // The most recent manual selection wins, including a return to the
+        // original angle while the first curtain is still closing.
+        if (fromUser) _pendingManualRotation = norm;
+        return;
+    }
+    const CGDirectDisplayID panel = OPDPanelDisplayID();
+    if (!canRotatePanel(panel)) return;
+    int32_t cur = readCurrentDisplayRotationDeg(panel);
     if (fromUser && _orientationTimer) _manualTurn = tbReadQuarterTurn();
     if (norm == cur && norm == _displayRotDeg) {
         _cfg.displayRotation = (uint8_t)((norm / 90) & 3);
@@ -498,26 +663,47 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
-    double savedScale = currentEffectiveScale(CGMainDisplayID());
+    const uint64_t generation = ++_rotationGeneration;
+    const BOOL followsIMU = !fromUser && _cfg.autoRotateEnable && !_cfg.rotationLocked;
+    // Retaining this timer until commit distinguishes a fresh subscription
+    // even if the user locks and unlocks during the same closing animation.
+    NSTimer *const sourceTimer = followsIMU ? _orientationTimer : nil;
+    const TB710FURotationMode savedMode = tbRotationSnapshot(panel);
     if (self.onBeforeDisplayRotation) {
-        self.onBeforeDisplayRotation(norm);
+        self.onBeforeDisplayRotation(norm, animated && self.onRotationWillChange != nil);
     }
 
     __weak __typeof__(self) weakSelf = self;
-    void (^commit)(void) = ^{
+    __block BOOL committed = NO;
+    __block BOOL accepted = NO;
+    BOOL (^commit)(void) = ^BOOL{
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
-        if (!isSessionOnConsole()) {
-            s->_rotationInFlight = NO;
-            return;
+        if (!s || !s->_rotationInFlight || generation != s->_rotationGeneration || committed) return NO;
+        committed = YES;
+        // Display topology may have changed during the transition.
+        if (s->_keyboardAsleep || !isSessionOnConsole() || panel != OPDPanelDisplayID() ||
+            !canRotatePanel(panel)) {
+            [s cancelPendingRotation];
+            return NO;
         }
-        CGDirectDisplayID d = CGMainDisplayID();
-        CGError err = callSLSSetDisplayRotation(d, (uint32_t)norm);
+        // A lock or manual choice received during close supersedes the IMU.
+        // Leave the gate in place until finish drains the latest selection.
+        if (followsIMU && (s->_orientationTimer != sourceTimer || s->_cfg.rotationLocked ||
+                           !s->_cfg.autoRotateEnable ||
+                           (s->_pendingManualRotation >= 0 && s->_pendingManualRotation != norm))) {
+            s->_turnFilter.clearRetry(norm);
+            return NO;
+        }
+        CGDirectDisplayID d = panel;
+        s->_applyingRotation = YES;
+        CGError err = [s rotatePanel:d toDegrees:norm];
         if (err == kCGErrorSuccess) {
-            if (savedScale > 0.5) {
-                preserveHiDPIScale(d, savedScale);
+            accepted = YES;
+            if (savedMode.width && savedMode.height) {
+                (void)tbRestoreRotationMode(d, savedMode, 0);
             }
-            s->_displayRotDeg = readCurrentDisplayRotationDeg();
+            s->_displayRotDeg = readCurrentDisplayRotationDeg(d);
+            s->_turnFilter.clearRetry(s->_displayRotDeg);
             s->_displayScaleMilli = readCurrentEffectiveScaleMilli(d);
             s->_cfg.displayRotation = (uint8_t)((s->_displayRotDeg / 90) & 3);
             [s pushConfigToKernelWithMode:0];
@@ -525,31 +711,45 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             [s syncDisplayStateToUnlockDaemon];
             [s postOrientationDidChange];
             [s notifyStateChanged];
-            if (s.onOrientationHUD) {
-                s.onOrientationHUD(s->_displayRotDeg, s->_cfg.rotationLocked, NO);
-            }
         }
+        s->_applyingRotation = NO;
+        return accepted;
+    };
+    void (^finish)(void) = ^{
+        OPDTouchBridge *s = weakSelf;
+        if (!s || !s->_rotationInFlight || generation != s->_rotationGeneration) return;
+        const int32_t next = s->_pendingManualRotation;
+        s->_pendingManualRotation = -1;
         s->_rotationInFlight = NO;
+        if (!s->_bridgeRunning || s->_keyboardAsleep || panel != OPDPanelDisplayID() || !isSessionOnConsole()) return;
+        if (next >= 0) {
+            if (!accepted || next != s->_displayRotDeg) {
+                [s setDisplayRotationDeg:next fromUser:YES];
+                return;
+            }
+            if (s->_orientationTimer) s->_manualTurn = tbReadQuarterTurn();
+        }
+        if (accepted && s->_displayRotDeg == norm && s.onOrientationHUD) {
+            // Present the SwiftUI HUD after the reveal, never over an
+            // intermediate turn when several manual choices arrive together.
+            s.onOrientationHUD(norm, s->_cfg.rotationLocked, NO);
+        }
     };
 
     if (animated && self.onRotationWillChange) {
-        self.onRotationWillChange(norm, commit);
+        self.onRotationWillChange(norm, commit, finish);
     } else {
         commit();
+        finish();
     }
 }
 
 - (void)setAutoRotateEnableValue:(BOOL)v {
+    if (_cfg.autoRotateEnable == v) return;
     _cfg.autoRotateEnable = v;
     [self updateOrientationTimer];
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
-    if (v && !_cfg.rotationLocked && _imuOrient >= 0 && _imuOrient <= 3 && tbReadQuarterTurn() == _imuOrient) {
-        int32_t targetDeg = _imuOrient * 90;
-        if (targetDeg != _displayRotDeg) {
-            [self setDisplayRotationDeg:targetDeg fromUser:NO];
-        }
-    }
 }
 
 - (void)setRotationLockedValue:(BOOL)v {
@@ -560,12 +760,6 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self syncDisplayStateToUnlockDaemon];
     if (self.onOrientationHUD) {
         self.onOrientationHUD(_displayRotDeg, v, YES);
-    }
-    if (!v && _cfg.autoRotateEnable && _imuOrient >= 0 && _imuOrient <= 3 && tbReadQuarterTurn() == _imuOrient) {
-        int32_t targetDeg = _imuOrient * 90;
-        if (targetDeg != _displayRotDeg) {
-            [self setDisplayRotationDeg:targetDeg fromUser:NO];
-        }
     }
 }
 
@@ -585,14 +779,87 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self notifyStateChanged];
 }
 
+- (void)requestDirectTouchRectWithRetries:(unsigned)retries {
+    if (!_bridgeRunning || !self.keyboardInputAvailable || !self.onDirectTouchRectRequested) return;
+    // A retry always asks the panel again. A cached pre-sleep rectangle can
+    // cover unrelated controls if the user hid or moved the keyboard.
+    ++_rectRecoverySeq;
+    _rectRetries = retries;
+    self.onDirectTouchRectRequested();
+    _rectRetries = 0;
+}
+
+- (void)onDirectTouchSleep:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self onDirectTouchSleep:note]; });
+        return;
+    }
+    if (!_bridgeRunning) return;
+    // Even a duplicate sleep cancels a wake that arrived too early.
+    _awaitingConsoleWake = NO;
+    [self cancelPendingRotation];
+    if (_keyboardAsleep) {
+        [self reconcileDeviceTimers];
+        return;
+    }
+    ++_rectRecoverySeq;
+    if (_hidConnected) {
+        [self clearAllKeys];
+        [self clearDirectTouchRect];
+    }
+    _keyboardAsleep = YES;
+    [self reconcileDeviceTimers];
+    _tapContact = {};
+    if (self.onTouchScreenCancel) self.onTouchScreenCancel();
+    if (self.onKeyboardInputInterrupted) self.onKeyboardInputInterrupted();
+}
+
+- (void)onDirectTouchWake:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self onDirectTouchWake:note]; });
+        return;
+    }
+    if (!_bridgeRunning) return;
+    // The unlock notification can precede the console dictionary update.
+    // Reconcile on the existing poll, without adding a timer or treating
+    // an ordinary screen-off session as an unlock.
+    if (!isSessionOnConsole()) {
+        _awaitingConsoleWake = _keyboardAsleep;
+        [self reconcileDeviceTimers];
+        return;
+    }
+    [self resumeDesktopInput];
+}
+
+- (void)resumeDesktopInput {
+    const BOOL resume = _keyboardAsleep;
+    _awaitingConsoleWake = NO;
+    _keyboardAsleep = NO;
+    [self reconcileDeviceTimers];
+    if (resume) [self seedGestureActionSequence];
+    // A control device can rematch during sleep. Reset once, in wire order,
+    // before enabling the panel again. A second wake must not drop new keys.
+    if (resume && _hidConnected) {
+        [self clearAllKeys];
+        [self clearDirectTouchRect];
+    }
+    if (_hidConnected) [self requestDirectTouchRectWithRetries:2];
+    else [self reconnectIOKitIfNeeded]; // attach will request the rect after clearing both zones
+}
+
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
-    (void)note;
-    _rotationInFlight = NO;
+    [self onDirectTouchWake:note];
+    [self cancelPendingRotation];
+    _turnFilter = {};
+    [self seedGestureActionSequence];
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s || !isSessionOnConsole()) return;
-        int32_t nowDeg = readCurrentDisplayRotationDeg();
+        if (!s || !s->_bridgeRunning || !isSessionOnConsole()) return;
+        [s reconnectIOKitIfNeeded];
+        CGDirectDisplayID panel = OPDPanelDisplayID();
+        if (!panel) return;
+        int32_t nowDeg = readCurrentDisplayRotationDeg(panel);
         if (nowDeg != s->_displayRotDeg) {
             s->_displayRotDeg = nowDeg;
             s->_cfg.displayRotation = (uint8_t)((nowDeg / 90) & 3);
@@ -603,15 +870,20 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         }
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
-        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(panel);
     });
 }
 
 - (void)onScreenParametersChanged:(NSNotification *)note {
     (void)note;
+    // SkyLight can re-enter via a geometry notification mid-commit. The
+    // authoritative angle, scale and touch report are published just above.
+    if (_applyingRotation) return;
     if (!isSessionOnConsole()) return;
-    int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    CGDirectDisplayID panel = OPDPanelDisplayID();
+    [self updateOrientationTimerForPanel:panel];
+    int32_t nowDeg = panel ? readCurrentDisplayRotationDeg(panel) : _displayRotDeg;
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(panel);
     BOOL changed = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
     if (nowDeg != _displayRotDeg) {
         _displayRotDeg = nowDeg;
@@ -630,9 +902,15 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)syncDisplayStateToUnlockDaemon {
     if (!isSessionOnConsole() || !_displaySyncQueue) return;
     ++_displayGeneration;
-    int32_t liveDeg = readCurrentDisplayRotationDeg();
+    int32_t liveDeg = _displayRotDeg;
+    uint32_t scaleMilli = _displayScaleMilli;
+    if (!_applyingRotation) {
+        CGDirectDisplayID panel = OPDPanelDisplayID();
+        if (!panel) return;
+        liveDeg = readCurrentDisplayRotationDeg(panel);
+        scaleMilli = readCurrentEffectiveScaleMilli(panel);
+    }
     uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
-    uint32_t scaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
     if (scaleMilli == 0u) scaleMilli = _displayScaleMilli;
     BOOL autoRot = _cfg.autoRotateEnable;
     BOOL locked  = _cfg.rotationLocked;
@@ -675,8 +953,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     saved.rotationLocked    = _cfg.rotationLocked ? true : false;
     saved.dynamicVolumeKeys = _cfg.dynamicVolumeKeys ? true : false;
 
-    CGDirectDisplayID d = CGMainDisplayID();
-    int32_t curDeg = readCurrentDisplayRotationDeg();
+    CGDirectDisplayID d = OPDPanelDisplayID();
+    if (!d) return;
+    int32_t curDeg = readCurrentDisplayRotationDeg(d);
     if (opd_unlock::shouldReconcileDesktopOnResume(saved, curDeg)) {
         [self setDisplayRotationDeg:(int32_t)saved.rotationDeg fromUser:NO animated:NO];
     }
@@ -713,9 +992,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         postNotificationName:notificationName object:obj userInfo:nil deliverImmediately:YES];
 }
 
-static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+static void onTouchScreenReport(void * _Nullable ctx, IOReturn result, void * _Nullable sender,
                                 IOHIDReportType type, uint32_t reportID,
-                                uint8_t *report, CFIndex length) {
+                                uint8_t * _Nullable report, CFIndex length) {
     (void)result; (void)sender; (void)type;
     if (!report || result != kIOReturnSuccess || type != kIOHIDReportTypeInput) return;
     if (reportID == 3u && length == 61) {
@@ -735,17 +1014,23 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
 // -----------------------------------------------------------------------------
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
+    if (_keyboardAsleep) return;
+    uint8_t firstID = 0;
     uint32_t mask = 0u;
     int32_t firstX = 0, firstY = 0;
-    BOOL haveFirst = NO;
+    BOOL haveFirst = NO, cancelled = NO;
     BOOL isTb710fu = (report[0] == 3u && length >= 62u);
     if (isTb710fu) {
         // TB710FU Touchscreen (0x17ef:0x0001): Report ID 3, 10 slots x 6 bytes [flags, id, x_lo, x_hi, y_lo, y_hi], 0..32767.
         for (uint32_t i = 0u; i < 10u; ++i) {
             const uint8_t *slot = report + 1u + i * 6u;
+            // NT36532 IDs are 1..10. A zero ID is padding. A real ID
+            // with both Tip and TouchValid clear means cancellation, not up.
+            if (slot[1] != 0 && (slot[0] & 0x03u) == 0) cancelled = YES;
             if ((slot[0] & 0x01u) != 0u) {
                 mask |= (1u << i);
                 if (!haveFirst) {
+                    firstID = slot[1];
                     firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
                     firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
                     haveFirst = YES;
@@ -759,6 +1044,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             if ((flags & opd2515_touch::kFlagTip) != 0u) {
                 mask |= (1u << i);
                 if (!haveFirst) {
+                    firstID = slot[1];
                     firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
                     firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
                     haveFirst = YES;
@@ -766,22 +1052,23 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             }
         }
     }
-    const uint32_t prev = _prevTouchMask;
-    _prevTouchMask = mask;
-    if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
+    using Edge = TBTapContact::Edge;
+    const auto edge = _tapContact.update(mask, firstID, cancelled);
+    if (edge == Edge::cancel) {
+        if (self.onTouchScreenCancel) self.onTouchScreenCancel();
+    } else if (edge == Edge::down) {
         tbLogicalTouchPoint(firstX, firstY, isTb710fu, _cfg.displayRotation,
                             _lastTouchNormX, _lastTouchNormY);
         void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
         if (cb) cb(YES, _lastTouchNormX, _lastTouchNormY);
-    } else if (prev != 0u && mask == 0u) {
+    } else if (edge == Edge::up) {
         void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
         if (cb) cb(NO, _lastTouchNormX, _lastTouchNormY);
     }
 }
 
 - (void)setupIOKitBridge {
-    _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    if (_touchMgr) {
+    if (!_touchMgr && (_touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone))) {
         NSArray *tMatches = @[
             @{ @(kIOHIDVendorIDKey): @(0x17ef), @(kIOHIDProductIDKey): @(0x0001) },
             @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9966) },
@@ -789,10 +1076,10 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         IOHIDManagerSetDeviceMatchingMultiple(_touchMgr, (__bridge CFArrayRef)tMatches);
         IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
         IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-        IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
+        if (IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone) != kIOReturnSuccess)
+            closeHIDManager(_touchMgr, kCFRunLoopCommonModes);
     }
-    _hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    if (_hidMgr) {
+    if (!_hidMgr && (_hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone))) {
         NSDictionary *match = @{
             @(kIOHIDVendorIDKey):  @(0x27c6),
             @(kIOHIDProductIDKey): @(0x9969),
@@ -800,32 +1087,88 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         IOHIDManagerSetDeviceMatching(_hidMgr, (__bridge CFDictionaryRef)match);
         IOHIDManagerRegisterDeviceMatchingCallback(_hidMgr, onHidDeviceMatched, (__bridge void *)self);
         IOHIDManagerRegisterDeviceRemovalCallback(_hidMgr, onHidDeviceRemoved, (__bridge void *)self);
-        IOHIDManagerScheduleWithRunLoop(_hidMgr, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
-        IOHIDManagerOpen(_hidMgr, kIOHIDOptionsTypeNone);
-
-        CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
-        if (devs) {
-            if (CFSetGetCount(devs) > 0) {
-                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
-                CFSetGetValues(devs, (const void **)arr.data());
-                [self attachControlDevice:arr[0]];
-            }
-            CFRelease(devs);
+        // Match the touchscreen's run-loop modes so a menu or drag cannot
+        // deliver its first touch while control-device matching is stalled.
+        IOHIDManagerScheduleWithRunLoop(_hidMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        if (IOHIDManagerOpen(_hidMgr, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+            [self detachControlDevice];
+            closeHIDManager(_hidMgr, kCFRunLoopCommonModes);
         }
     }
-    [self attachIORegistryInterest];
 }
 
 - (void)attachControlDevice:(IOHIDDeviceRef)dev {
-    if (!dev) return;
-    _ctrlDev = dev;
-    IOReturn rc = IOHIDDeviceOpen(_ctrlDev, kIOHIDOptionsTypeNone);
-    _hidConnected = (rc == kIOReturnSuccess || rc == kIOReturnExclusiveAccess);
-    if (_hidConnected) {
-        [self pullFromKernelNotify:NO];
-        [self pushConfigToKernelWithMode:0];
-        [self notifyStateChanged];
+    if (!_bridgeRunning || !dev || _ctrlDev) return;
+    if (_hidClosing) {
+        _rematchAfterClose = YES;
+        return;
     }
+    // Exclusive access belongs to another client. Leave the slot empty so
+    // the next timer tick can try again without waiting for a hotplug.
+    if (IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone) != kIOReturnSuccess) return;
+    CFRetain(dev);
+    _ctrlDev = dev;
+    ++_hidGeneration;
+    [self pullFromKernelNotify:NO];
+    if (!_ctrlDev || ![self pushConfigToKernelWithMode:0]) return;
+    _hidConnected = YES;
+    _keyboardError = kIOReturnSuccess;
+    [self clearAllKeys];
+    [self clearDirectTouchRect];
+    [self requestDirectTouchRectWithRetries:2];
+    [self notifyStateChanged];
+}
+
+- (void)detachControlDevice {
+    IOHIDDeviceRef dev = _ctrlDev;
+    if (!dev) return;
+    const uint64_t generation = ++_hidGeneration;
+    const BOOL wasConnected = _hidConnected;
+    _ctrlDev = NULL;
+    _hidConnected = NO;
+    _hidClosing = YES;
+    if (wasConnected && self.onKeyboardInputInterrupted) self.onKeyboardInputInterrupted();
+    // This close is ordered after writes to the old device. A matching
+    // callback for the same IOHIDDevice must not reopen it until then.
+    dispatch_async(_hidIoQueue, ^{
+        self->_lastQueuedError = kIOReturnSuccess;
+        IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
+        CFRelease(dev);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self->_hidGeneration) return;
+            self->_hidClosing = NO;
+            // A match can race the serial close. Re-enumerate only when a
+            // match/wake was deferred, never in a loop on a failing Report 6.
+            if (self->_rematchAfterClose) {
+                self->_rematchAfterClose = NO;
+                if (self->_bridgeRunning && isSessionOnConsole()) [self reconnectIOKitIfNeeded];
+            }
+        });
+    });
+    if (wasConnected && _bridgeRunning) [self notifyStateChanged];
+}
+
+- (void)detachIORegistryInterest {
+    ++_interestGeneration;
+    const BOOL hadWatcher = _interestNotif != 0;
+    if (_interestNotif) { IOObjectRelease(_interestNotif); _interestNotif = 0; }
+    if (_notifyPort) {
+        CFRunLoopSourceRef source = IONotificationPortGetRunLoopSource(_notifyPort);
+        if (source) CFRunLoopRemoveSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+        IONotificationPortDestroy(_notifyPort);
+        _notifyPort = NULL;
+    }
+    if (_ctrlService) { IOObjectRelease(_ctrlService); _ctrlService = 0; }
+    if (hadWatcher && _bridgeRunning) [self notifyStateChanged];
+}
+
+- (void)seedGestureActionSequence {
+    // Do not replay gestures that predate this service or console session.
+    if (!_ctrlService) return;
+    CFTypeRef seq = IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
+    if (seq && CFGetTypeID(seq) == CFNumberGetTypeID())
+        CFNumberGetValue((CFNumberRef)seq, kCFNumberSInt32Type, &_lastActionSeq);
+    if (seq) CFRelease(seq);
 }
 
 - (void)attachIORegistryInterest {
@@ -846,12 +1189,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             if (pid) CFRelease(pid);
             if (pidVal == 0x9969) {
                 _ctrlService = svc;
-                // Start at the current sequence so restarting OPD cannot replay a lock or toggle.
-                CFTypeRef seq = IORegistryEntryCreateCFProperty(svc, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
                 _lastActionSeq = 0;
-                if (seq && CFGetTypeID(seq) == CFNumberGetTypeID())
-                    CFNumberGetValue((CFNumberRef)seq, kCFNumberSInt32Type, &_lastActionSeq);
-                if (seq) CFRelease(seq);
+                [self seedGestureActionSequence];
                 break;
             }
             IOObjectRelease(svc);
@@ -859,35 +1198,55 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         IOObjectRelease(iter);
     }
 
-    if (_ctrlService) {
-        _notifyPort = IONotificationPortCreate(kIOMainPortDefault);
-        if (_notifyPort) {
-            CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_notifyPort), kCFRunLoopDefaultMode);
-            IOServiceAddInterestNotification(_notifyPort, _ctrlService, kIOGeneralInterest,
-                                             onServiceInterest, (__bridge void *)self, &_interestNotif);
-        }
+    if (!_ctrlService) return;
+    // Retain the matched service for poll fallback even if the notification
+    // port cannot be created yet. Seed the gesture sequence only on a new match.
+    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!port) return;
+    CFRunLoopSourceRef source = IONotificationPortGetRunLoopSource(port);
+    io_object_t token = 0;
+    if (!source || IOServiceAddInterestNotification(port, _ctrlService, kIOGeneralInterest,
+            onServiceInterest, (__bridge void *)self, &token) != KERN_SUCCESS || !token) {
+        if (token) IOObjectRelease(token);
+        IONotificationPortDestroy(port);
+        return;
     }
+    _notifyPort = port;
+    _interestNotif = token;
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    if (_bridgeRunning) [self notifyStateChanged];
 }
 
 - (void)reconnectIOKitIfNeeded {
-    if (!_ctrlService) [self attachIORegistryInterest];
-    if (_hidMgr && !_ctrlDev) {
-        CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
-        if (devs) {
-            if (CFSetGetCount(devs) > 0) {
-                std::vector<IOHIDDeviceRef> arr(CFSetGetCount(devs));
-                CFSetGetValues(devs, (const void **)arr.data());
-                [self attachControlDevice:arr[0]];
-            }
-            CFRelease(devs);
+    if (!_bridgeRunning) return;
+    if (_hidClosing) {
+        _rematchAfterClose = YES;
+        return;
+    }
+    if (!_touchMgr || !_hidMgr) [self setupIOKitBridge];
+    // The control HID, its registry service and interest token can all
+    // arrive separately. A healthy Report 6 does not imply a working watcher.
+    if (!_interestNotif) [self attachIORegistryInterest];
+    if (!_hidMgr || _ctrlDev || _hidClosing) return;
+    CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
+    if (!devs) return;
+    const CFIndex count = CFSetGetCount(devs);
+    if (count > 0) {
+        std::vector<IOHIDDeviceRef> devices((size_t)count);
+        CFSetGetValues(devs, (const void **)devices.data());
+        for (IOHIDDeviceRef device : devices) {
+            [self attachControlDevice:device];
+            if (_ctrlDev || _hidClosing) break;
         }
     }
+    CFRelease(devs);
 }
 
-- (BOOL)readKernelModeFromIORegistry:(uint32_t *)outMode seq:(uint32_t *)outSeq {
+- (BOOL)readKernelModeFromIORegistry:(uint32_t * _Nullable)outMode seq:(uint32_t * _Nullable)outSeq {
     if (!_ctrlService) return NO;
     CFNumberRef mRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515TouchMode"), kCFAllocatorDefault, 0);
     CFNumberRef sRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515TouchModeSeq"), kCFAllocatorDefault, 0);
+    if (!mRef && !sRef) [self detachIORegistryInterest];
     BOOL ok = NO;
     if (mRef && CFGetTypeID(mRef) == CFNumberGetTypeID()) {
         uint32_t m = 0, s = 0;
@@ -905,7 +1264,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 }
 
 - (void)checkKernelGestureAction {
-    if (!_ctrlService) return;
+    if (_keyboardAsleep || !_ctrlService) return;
     CFNumberRef aRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureAction"), kCFAllocatorDefault, 0);
     CFNumberRef sRef = (CFNumberRef)IORegistryEntryCreateCFProperty(_ctrlService, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
     if (aRef && sRef && CFGetTypeID(aRef) == CFNumberGetTypeID() && CFGetTypeID(sRef) == CFNumberGetTypeID()) {
@@ -914,7 +1273,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
         if (seq != 0u && seq != _lastActionSeq) {
             _lastActionSeq = seq;
-            if (act == opd2515_touch::kGestKeyShowDesktop) {
+            if (act == opd2515_touch::kGestKeyNotifCenter) {
+                toggleNotificationCenter();
+            } else if (act == opd2515_touch::kGestKeyShowDesktop) {
                 sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
             } else if (act == opd2515_touch::kGestKeyLaunchpad) {
                 sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
@@ -932,20 +1293,32 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 }
 
 - (void)updateOrientationTimer {
-    if (geteuid() < 500 || !_cfg.autoRotateEnable || _cfg.rotationLocked) {
+    const bool eligible = _bridgeRunning && !_keyboardAsleep && geteuid() >= 500 &&
+                          _cfg.autoRotateEnable && !_cfg.rotationLocked;
+    [self updateOrientationTimerForPanel:eligible ? OPDPanelDisplayID() : 0];
+}
+
+- (void)updateOrientationTimerForPanel:(CGDirectDisplayID)panel {
+    const bool enabled = geteuid() >= 500 && _cfg.autoRotateEnable && !_cfg.rotationLocked;
+    if (!_bridgeRunning || _keyboardAsleep || !enabled || !canRotatePanel(panel) || panelBacklightOff()) {
         [_orientationTimer invalidate];
         _orientationTimer = nil;
-        _manualTurn = -1;
-        _stableSamples = 0;
+        if (!enabled) _manualTurn = -1;
+        _turnFilter.resetObservations();
         return;
     }
     if (_orientationTimer) return;
     __weak __typeof__(self) weakSelf = self;
-    _orientationTimer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
-        (void)t;
-        [weakSelf checkKernelOrientProperty];
+    _orientationTimer = [NSTimer timerWithTimeInterval:TB710FUTurnFilter::pollSeconds repeats:YES block:^(NSTimer *t) {
+        OPDTouchBridge *s = weakSelf;
+        if (s && s->_orientationTimer == t) [s checkKernelOrientProperty];
     }];
-    _orientationTimer.tolerance = 0.04;
+    _orientationTimer.tolerance = TB710FUTurnFilter::tolerance;
+    [[NSRunLoop mainRunLoop] addTimer:_orientationTimer forMode:NSRunLoopCommonModes];
+    // Seed one current sample. Never combine a cached pre-lock orientation
+    // with a single new reading to request an immediate turn.
+    _turnFilter.resetObservations();
+    [self checkKernelOrientProperty];
 }
 
 - (void)checkKernelOrientProperty {
@@ -953,11 +1326,22 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 }
 
 - (void)checkKernelOrientPropertyAnimated:(BOOL)animated {
-    if (geteuid() < 500 || !isSessionOnConsole() || _rotationInFlight) return;
+    if (!_bridgeRunning || _keyboardAsleep || geteuid() < 500 ||
+        !_cfg.autoRotateEnable || _cfg.rotationLocked) {
+        _turnFilter.resetObservations();
+        return;
+    }
     const int turn = tbReadQuarterTurn();
-    if (_candidateTurn != turn) { _candidateTurn = turn; _stableSamples = 0; }
-    if (_stableSamples < 3) ++_stableSamples;
-    if (_stableSamples < 3) return;
+    const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    // Collect the next candidate during the reveal, but never enqueue an old
+    // IMU request behind a manual choice. Idle samples need no WindowServer IPC.
+    if (!_turnFilter.observe(turn, now) || _rotationInFlight) return;
+    if (turn == _imuOrient && (turn < 0 || turn == _manualTurn ||
+        (_manualTurn < 0 && turn * 90 == _displayRotDeg))) return;
+    if (!isSessionOnConsole()) {
+        _turnFilter = {};
+        return;
+    }
     if (turn >= 0 && turn != _manualTurn) _manualTurn = -1;
     if (_imuOrient != turn) {
         _imuOrient = turn;
@@ -967,27 +1351,34 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         [self writeSharedRotationState];
         [self notifyStateChanged];
     }
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (turn >= 0 && turn != _manualTurn && _cfg.autoRotateEnable && !_cfg.rotationLocked &&
-        turn * 90 != _displayRotDeg && now - _lastRotation >= 2.0) {
-        _lastRotation = now;
+    if (_turnFilter.request(turn, _manualTurn, _displayRotDeg, now)) {
         [self setDisplayRotationDeg:turn * 90 fromUser:NO animated:animated];
     }
 }
 
 - (void)handleKernelModePropertyChange {
     [self checkKernelGestureAction];
-    uint32_t newMode = _mode, newSeq = _modeSeq;
-    if ([self readKernelModeFromIORegistry:&newMode seq:&newSeq]) {
-        BOOL changed = (newMode != _mode) || (newSeq != _modeSeq && _modeSeq != 0);
-        _mode = newMode;
-        _modeSeq = newSeq;
-        if (changed) {
-            [self writeSharedModeState];
-            [self notifyStateChanged];
-            [self notifyModeSwitched:_mode];
-        }
-    }
+    [self syncPublishedMode];
+}
+
+- (void)acceptMode:(uint32_t)mode seq:(uint32_t)seq notify:(BOOL)notify {
+    const BOOL switched = mode != _mode;
+    const BOOL changed = switched || seq != _modeSeq;
+    _mode = mode;
+    _modeSeq = seq;
+    if (switched || !notify) [self writeSharedModeState];
+    if (notify && changed) [self notifyStateChanged];
+    if (notify && switched) [self notifyModeSwitched:mode];
+}
+
+- (void)syncPublishedMode {
+    uint32_t m = _mode, s = _modeSeq;
+    const BOOL published = [self readKernelModeFromIORegistry:&m seq:&s];
+    if (published && m == _mode && s == _modeSeq) return;
+    // The IORegistry worker publishes asynchronously. Report 6 already
+    // contains the latest request, even during two back-to-back switches.
+    if (_ctrlDev) [self pullFromKernelNotify:YES];
+    else if (published) [self acceptMode:m seq:s notify:YES];
 }
 
 - (BOOL)pullFromKernelNotify:(BOOL)shouldNotify {
@@ -1006,22 +1397,17 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             }
             opd2515_touch::TouchControlDecoded dec = {};
             if (opd2515_touch::decodeTouchControlReport(pkt, _cfg, dec)) {
-                BOOL modeChanged = (dec.mode != _mode) && (_modeSeq != 0);
-                _mode = dec.mode;
-                _modeSeq = dec.modeSeq;
-                [self writeSharedModeState];
-                if (modeChanged && shouldNotify) [self notifyModeSwitched:_mode];
+                [self acceptMode:dec.mode seq:dec.modeSeq notify:shouldNotify];
                 return YES;
             }
         }
+        // A mode property is a read-only fallback. It must not turn a broken
+        // Feature Report path into a successful connection.
+        [self detachControlDevice];
     }
     uint32_t m = _mode, s = _modeSeq;
     if ([self readKernelModeFromIORegistry:&m seq:&s]) {
-        BOOL modeChanged = (m != _mode) && (_modeSeq != 0);
-        _mode = m;
-        _modeSeq = s;
-        [self writeSharedModeState];
-        if (modeChanged && shouldNotify) [self notifyModeSwitched:_mode];
+        [self acceptMode:m seq:s notify:shouldNotify];
         return YES;
     }
     return NO;
@@ -1043,40 +1429,62 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         rc = IOHIDDeviceSetReport(_ctrlDev, kIOHIDReportTypeFeature,
                                   opd2515_touch::kTouchCtrlReportId, pkt + 1, sizeof(pkt) - 1);
     }
-    if (rc == kIOReturnSuccess && newMode >= 1u && newMode <= 4u) {
-        BOOL changed = (newMode != _mode);
-        _mode = newMode;
-        [self writeSharedModeState];
-        [self notifyStateChanged];
-        if (changed) [self notifyModeSwitched:_mode];
+    if (rc != kIOReturnSuccess) {
+        [self detachControlDevice];
+        return NO;
     }
-    return (rc == kIOReturnSuccess);
+    if (mask & opd2515_touch::kCtrlApplyMode)
+        return [self pullFromKernelNotify:YES] && _mode == newMode;
+    return YES;
 }
 
 // -----------------------------------------------------------------------------
-// Virtual Keyboard Feature Report ID 7 (Zero-TCC 6KRO + Consumer + 2D DirectRect)
-// Stage 1 (P0): Offloaded to dedicated QOS_CLASS_USER_INTERACTIVE serial queue so
-// IOHIDDeviceSetReport Mach traps NEVER stall @MainActor / 120 Hz UI rendering!
+// Virtual Keyboard Feature Report ID 7. The public BOOL reflects queue
+// acceptance. A write failure is reported asynchronously on the main thread.
 // -----------------------------------------------------------------------------
-- (BOOL)sendKbdInjectPacket:(const uint8_t[opd2515_kbd::kKbdInjectReportLen])pkt {
-    if (!_ctrlDev) {
-        [self reconnectIOKitIfNeeded];
-        if (!_ctrlDev) return NO;
-    }
+- (BOOL)sendKbdInjectPacket:(const uint8_t * _Nonnull)pkt {
     IOHIDDeviceRef dev = _ctrlDev;
-    CFRetain(dev);
+    if (!dev || !self.keyboardInputAvailable) return NO;
+    const uint64_t generation = _hidGeneration;
+    const uint64_t recovery = _rectRecoverySeq;
+    const unsigned retries = (pkt[1] & 0x0fu) == opd2515_kbd::kKbdOpSetDirectRect ? _rectRetries : 0;
     NSData *payload = [NSData dataWithBytes:pkt length:opd2515_kbd::kKbdInjectReportLen];
+    // detachControlDevice closes and releases dev on this same serial queue.
     dispatch_async(_hidIoQueue, ^{
         const uint8_t *bytes = (const uint8_t *)payload.bytes;
         IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
                                            opd2515_kbd::kKbdInjectReportId,
                                            bytes, opd2515_kbd::kKbdInjectReportLen);
         if (rc != kIOReturnSuccess) {
-            (void)IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
-                                       opd2515_kbd::kKbdInjectReportId,
-                                       bytes + 1, opd2515_kbd::kKbdInjectReportLen - 1);
+            rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                      opd2515_kbd::kKbdInjectReportId,
+                                      bytes + 1, opd2515_kbd::kKbdInjectReportLen - 1);
         }
-        CFRelease(dev);
+        // A workspace wake can precede the input worker's resume. Retry
+        // geometry only, never a key. The first retry supersedes its sibling
+        // if both halves of a split keyboard were rejected.
+        if (retries && rc == kIOReturnNotReady) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                if (generation != self->_hidGeneration || recovery != self->_rectRecoverySeq ||
+                    !self->_bridgeRunning || !isSessionOnConsole()) return;
+                [self requestDirectTouchRectWithRetries:retries - 1];
+            });
+        }
+        if (self->_lastQueuedError == rc) return;
+        self->_lastQueuedError = rc;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self->_hidGeneration || !self->_bridgeRunning) return;
+            self->_keyboardError = rc;
+            // Queue pressure and screen-off are temporary. Neither is a
+            // reason to tear down a functioning touch controller.
+            if (rc == kIOReturnNotOpen || rc == kIOReturnNoDevice || rc == kIOReturnOffline ||
+                rc == kIOReturnNotAttached || rc == kIOReturnExclusiveAccess ||
+                rc == kIOReturnNotResponding || rc == kIOReturnTimeout) {
+                [self detachControlDevice];
+            } else {
+                [self notifyStateChanged];
+            }
+        });
     });
     return YES;
 }
@@ -1221,8 +1629,24 @@ static BOOL pogoKeyboardConnected(void) {
 // -----------------------------------------------------------------------------
 // Bidirectional Sync with macOS System Settings -> Trackpad Preferences
 // -----------------------------------------------------------------------------
-static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
-    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+// Restrict the poll to the keys the gesture bridge understands. A null
+// batch can occur when a preferences service is unavailable. Keep the
+// original per-key read in that case. Do not retry keys absent from a
+// successful snapshot: a missing key intentionally selects a default.
+static NSDictionary *copyPreferenceValues(CFStringRef domain, NSArray<NSString *> *keys) {
+    CFDictionaryRef values = CFPreferencesCopyMultiple((__bridge CFArrayRef)keys, domain,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (values) return CFBridgingRelease(values);
+    NSMutableDictionary *fallback = [NSMutableDictionary dictionaryWithCapacity:keys.count];
+    for (NSString *key in keys) {
+        id value = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, domain,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        if (value) fallback[key] = value;
+    }
+    return fallback;
+}
+
+static BOOL readCFBoolPref(CFPropertyListRef v, BOOL fallback) {
     if (!v) return fallback;
     BOOL res = fallback;
     if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
@@ -1230,27 +1654,30 @@ static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
         int iv = 0;
         if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv)) res = (iv != 0);
     }
-    CFRelease(v);
     return res;
 }
 
-static int readCFIntPref(CFStringRef key, CFStringRef domain, int fallback) {
-    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+static int readCFIntPref(CFPropertyListRef v, int fallback) {
     if (!v) return fallback;
     int res = fallback;
     if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &res);
     else if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
-    CFRelease(v);
     return res;
 }
 
-static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallback) {
-    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+static double readCFDoublePref(CFPropertyListRef v, double fallback) {
     if (!v) return fallback;
     double res = fallback;
     if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &res);
-    CFRelease(v);
     return res;
+}
+
+// A deliberate write must read the current four/five-finger layout.
+static int readCurrentIntPref(CFStringRef key, CFStringRef domain, int fallback) {
+    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    const int result = readCFIntPref(v, fallback);
+    if (v) CFRelease(v);
+    return result;
 }
 
 - (BOOL)loadMacOSTrackpadPreferencesIntoCfg {
@@ -1258,139 +1685,175 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     CFPreferencesSynchronize((__bridge CFStringRef)kDomainMultitouch, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSynchronize((__bridge CFStringRef)kDomainApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
-    opd2515_touch::GestureConfig next = _cfg;
-    next.naturalScroll = readCFBoolPref(CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication, YES);
+    static NSArray<NSString *> *const globalKeys = @[
+        @"com.apple.swipescrolldirection", @"com.apple.trackpad.scaling",
+        @"com.apple.trackpad.scrolling", @"AppleEnableSwipeNavigateWithScrolls"
+    ];
+    static NSArray<NSString *> *const mtKeys = @[
+        @"TrackpadRightClick", @"DragLock", @"TrackpadMomentumScroll",
+        @"TrackpadThreeFingerVertSwipeGesture", @"TrackpadThreeFingerHorizSwipeGesture",
+        @"TrackpadThreeFingerDrag", @"TrackpadThreeFingerTapGesture", @"TrackpadPinch",
+        @"TrackpadCornerSecondaryClick", @"TrackpadFourFingerVertSwipeGesture",
+        @"TrackpadFourFingerHorizSwipeGesture", @"TrackpadTwoFingerFromRightEdgeSwipeGesture",
+        @"TrackpadFiveFingerPinchGesture", @"TrackpadFourFingerPinchGesture",
+        @"TrackpadTwoFingerDoubleTapGesture"
+    ];
+    static NSArray<NSString *> *const appKeys = @[
+        @"VirtualTrackpadTapDrag", @"FourFingerDoubleTapToggle", @"FourFingerToggleSingleTap",
+        @"EdgePalmRejection", @"AutoRotateEnable", @"RotationLocked", @"DynamicVolumeKeys",
+        @"RotationAnimation"
+    ];
+    NSDictionary *global = copyPreferenceValues(kCFPreferencesAnyApplication, globalKeys);
+    NSDictionary *mt = copyPreferenceValues((__bridge CFStringRef)kDomainMultitouch, mtKeys);
+    NSDictionary *app = copyPreferenceValues((__bridge CFStringRef)kDomainApp, appKeys);
 
-    double scaling = readCFDoublePref(CFSTR("com.apple.trackpad.scaling"), kCFPreferencesAnyApplication, 0.875);
+    opd2515_touch::GestureConfig next = _cfg;
+    next.naturalScroll = readCFBoolPref((__bridge CFPropertyListRef)global[@"com.apple.swipescrolldirection"], YES);
+
+    double scaling = readCFDoublePref((__bridge CFPropertyListRef)global[@"com.apple.trackpad.scaling"], 0.875);
     next.gainNum = opd2515_touch::macosTrackingScaleToGainQ4(scaling);
     next.gainDen = 16;
 
-    double scrollSpd = readCFDoublePref(CFSTR("com.apple.trackpad.scrolling"), kCFPreferencesAnyApplication, 0.45);
+    double scrollSpd = readCFDoublePref((__bridge CFPropertyListRef)global[@"com.apple.trackpad.scrolling"], 0.45);
     next.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrollSpd);
 
-    CFStringRef mt = (__bridge CFStringRef)kDomainMultitouch;
-    next.enableTapToClick          = readCFBoolPref(CFSTR("Clicking"), mt, YES);
-    next.enableTwoFingerRightClick = readCFBoolPref(CFSTR("TrackpadRightClick"), mt, YES);
-    next.enableTapDrag             = readCFBoolPref(CFSTR("Dragging"), mt, YES);
-    next.enableDragLock            = readCFBoolPref(CFSTR("DragLock"), mt, NO);
-    next.enableInertiaScroll       = readCFBoolPref(CFSTR("TrackpadMomentumScroll"), mt, YES);
-    next.enableThreeFingerVert     = (readCFIntPref(CFSTR("TrackpadThreeFingerVertSwipeGesture"), mt, 2) != 0);
-    next.enableThreeFingerHoriz    = (readCFIntPref(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), mt, 2) != 0);
-    next.enableThreeFingerDrag     = readCFBoolPref(CFSTR("TrackpadThreeFingerDrag"), mt, NO);
-    next.enableThreeFingerLookup   = (readCFIntPref(CFSTR("TrackpadThreeFingerTapGesture"), mt, 2) != 0);
-    next.enableTwoFingerPinch      = readCFBoolPref(CFSTR("TrackpadPinch"), mt, YES);
-    int corner                     = readCFIntPref(CFSTR("TrackpadCornerSecondaryClick"), mt, 0);
+    // Physical trackpad defaults can disable both Clicking and Dragging.
+    // The virtual trackpad has only touch input and needs its own policy.
+    next.enableTapToClick          = true;
+    next.enableTwoFingerRightClick = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadRightClick"], YES);
+    next.enableTapDrag             = readCFBoolPref((__bridge CFPropertyListRef)app[@"VirtualTrackpadTapDrag"], YES);
+    next.enableDragLock            = readCFBoolPref((__bridge CFPropertyListRef)mt[@"DragLock"], NO);
+    next.enableInertiaScroll       = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadMomentumScroll"], YES);
+    next.enableThreeFingerVert     = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerVertSwipeGesture"], 2) != 0);
+    next.enableThreeFingerHoriz    = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerHorizSwipeGesture"], 2) != 0);
+    next.enableThreeFingerDrag     = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerDrag"], NO);
+    next.enableThreeFingerLookup   = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerTapGesture"], 2) != 0);
+    next.enableTwoFingerPinch      = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadPinch"], YES);
+    int corner                     = readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadCornerSecondaryClick"], 0);
     next.cornerSecondaryClick      = (corner >= 0 && corner <= 2) ? (uint8_t)corner : 0u;
-    next.enableSwipeNav            = readCFBoolPref(CFSTR("AppleEnableSwipeNavigateWithScrolls"), kCFPreferencesAnyApplication, YES);
-    next.enableFourFingerVert      = (readCFIntPref(CFSTR("TrackpadFourFingerVertSwipeGesture"), mt, 2) != 0);
-    next.enableFourFingerHoriz     = (readCFIntPref(CFSTR("TrackpadFourFingerHorizSwipeGesture"), mt, 2) != 0);
-    next.enableRightEdgeNotif      = (readCFIntPref(CFSTR("TrackpadTwoFingerFromRightEdgeSwipeGesture"), mt, 3) != 0);
-    next.enableShowDesktopPinch    = (readCFIntPref(CFSTR("TrackpadFiveFingerPinchGesture"), mt, 2) != 0) ||
-                                     (readCFIntPref(CFSTR("TrackpadFourFingerPinchGesture"), mt, 2) != 0);
-    next.enableSmartZoom           = (readCFIntPref(CFSTR("TrackpadTwoFingerDoubleTapGesture"), mt, 1) != 0);
+    next.enableSwipeNav            = readCFBoolPref((__bridge CFPropertyListRef)global[@"AppleEnableSwipeNavigateWithScrolls"], YES);
+    next.enableFourFingerVert      = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFourFingerVertSwipeGesture"], 2) != 0);
+    next.enableFourFingerHoriz     = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFourFingerHorizSwipeGesture"], 2) != 0);
+    next.enableRightEdgeNotif      = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadTwoFingerFromRightEdgeSwipeGesture"], 3) != 0);
+    // Report 6 has a single pinch flag. Only combine keys that are actually
+    // present. One explicit zero must win over a missing sibling's default.
+    const int pinch5 = readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFiveFingerPinchGesture"], -1);
+    const int pinch4 = readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFourFingerPinchGesture"], -1);
+    next.enableShowDesktopPinch    = (pinch4 < 0 && pinch5 < 0) || pinch4 > 0 || pinch5 > 0;
+    next.enableSmartZoom           = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadTwoFingerDoubleTapGesture"], 1) != 0);
 
-    CFStringRef app = (__bridge CFStringRef)kDomainApp;
-    next.enableFourFingerToggle    = readCFBoolPref(CFSTR("FourFingerDoubleTapToggle"), app, YES);
-    next.fourFingerSingleTapToggle = readCFBoolPref(CFSTR("FourFingerToggleSingleTap"), app, NO);
-    next.enableEdgeFilter          = readCFBoolPref(CFSTR("EdgePalmRejection"), app, YES);
-    next.autoRotateEnable          = readCFBoolPref(CFSTR("AutoRotateEnable"), app, YES);
-    next.rotationLocked            = readCFBoolPref(CFSTR("RotationLocked"), app, NO);
-    next.dynamicVolumeKeys         = readCFBoolPref(CFSTR("DynamicVolumeKeys"), app, YES);
-    _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, YES);
+    next.enableFourFingerToggle    = readCFBoolPref((__bridge CFPropertyListRef)app[@"FourFingerDoubleTapToggle"], YES);
+    next.fourFingerSingleTapToggle = readCFBoolPref((__bridge CFPropertyListRef)app[@"FourFingerToggleSingleTap"], NO);
+    next.enableEdgeFilter          = readCFBoolPref((__bridge CFPropertyListRef)app[@"EdgePalmRejection"], YES);
+    next.autoRotateEnable          = readCFBoolPref((__bridge CFPropertyListRef)app[@"AutoRotateEnable"], YES);
+    next.rotationLocked            = readCFBoolPref((__bridge CFPropertyListRef)app[@"RotationLocked"], NO);
+    next.dynamicVolumeKeys         = readCFBoolPref((__bridge CFPropertyListRef)app[@"DynamicVolumeKeys"], YES);
+    _rotationAnimation             = readCFBoolPref((__bridge CFPropertyListRef)app[@"RotationAnimation"], YES);
     next.enableThreeFinger         = (next.enableThreeFingerVert || next.enableThreeFingerHoriz);
 
-    BOOL changed = (memcmp(&next, &_cfg, sizeof(next)) != 0);
+    BOOL changed = memcmp(&next, &_cfg, sizeof(next)) != 0 || _rotationAnimation != _savedPrefAnimation;
     _cfg = next;
+    _savedPrefCfg = next;
+    _savedPrefAnimation = _rotationAnimation;
     return changed;
 }
 
+- (void)postTrackpadPreferenceNotification:(NSString *)name {
+    [[NSDistributedNotificationCenter defaultCenter] postNotificationName:name object:nil
+                                                                userInfo:nil deliverImmediately:YES];
+}
+
 - (void)saveCfgToMacOSTrackpadPreferences {
-    _suppressPrefLoop = YES;
+    const auto &old = _savedPrefCfg;
     CFStringRef mt  = (__bridge CFStringRef)kDomainMultitouch;
     CFStringRef app = (__bridge CFStringRef)kDomainApp;
+    CFStringRef global = kCFPreferencesAnyApplication;
+    bool wroteMT = false, wroteGlobal = false, wroteApp = false;
 
-    double scaling   = opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg));
-    double scrollSpd = opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx);
-
-    CFPreferencesSetValue(CFSTR("com.apple.swipescrolldirection"),
-                          _cfg.naturalScroll ? kCFBooleanTrue : kCFBooleanFalse,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFNumberRef scNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &scaling);
-    CFPreferencesSetValue(CFSTR("com.apple.trackpad.scaling"), scNum,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFRelease(scNum);
-    CFNumberRef scrNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &scrollSpd);
-    CFPreferencesSetValue(CFSTR("com.apple.trackpad.scrolling"), scrNum,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFRelease(scrNum);
-    CFPreferencesSetValue(CFSTR("AppleEnableSwipeNavigateWithScrolls"),
-                          _cfg.enableSwipeNav ? kCFBooleanTrue : kCFBooleanFalse,
-                          kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-
-    auto setMTInt = [&](CFStringRef key, int val) {
-        CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &val);
-        CFPreferencesSetValue(key, n, mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFRelease(n);
+    // Explicitly compare individual fields. Display orientation, IMU samples
+    // and unrelated preference refreshes must not round-trip through the
+    // lower-precision gesture ABI and rewrite the user's macOS settings.
+    auto write = [&](CFStringRef domain, CFStringRef key, CFPropertyListRef value) {
+        CFPreferencesSetValue(key, value, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        if (domain == mt) wroteMT = true;
+        else if (domain == global) wroteGlobal = true;
+        else wroteApp = true;
     };
-    CFPreferencesSetValue(CFSTR("Clicking"), _cfg.enableTapToClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadRightClick"), _cfg.enableTwoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("Dragging"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("DragLock"), _cfg.enableDragLock ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadMomentumScroll"), _cfg.enableInertiaScroll ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadThreeFingerDrag"), _cfg.enableThreeFingerDrag ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("TrackpadPinch"), _cfg.enableTwoFingerPinch ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    setMTInt(CFSTR("TrackpadThreeFingerTapGesture"), _cfg.enableThreeFingerLookup ? 2 : 0);
-    setMTInt(CFSTR("TrackpadCornerSecondaryClick"), (int)_cfg.cornerSecondaryClick);
-    setMTInt(CFSTR("TrackpadThreeFingerVertSwipeGesture"), _cfg.enableThreeFingerVert ? 2 : 0);
-    setMTInt(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), _cfg.enableThreeFingerHoriz ? 2 : 0);
-    setMTInt(CFSTR("TrackpadFourFingerVertSwipeGesture"), _cfg.enableFourFingerVert ? 2 : 0);
-    setMTInt(CFSTR("TrackpadFourFingerHorizSwipeGesture"), _cfg.enableFourFingerHoriz ? 2 : 0);
-    setMTInt(CFSTR("TrackpadTwoFingerFromRightEdgeSwipeGesture"), _cfg.enableRightEdgeNotif ? 3 : 0);
-    setMTInt(CFSTR("TrackpadFiveFingerPinchGesture"), _cfg.enableShowDesktopPinch ? 2 : 0);
-    setMTInt(CFSTR("TrackpadFourFingerPinchGesture"), _cfg.enableShowDesktopPinch ? 2 : 0);
-    setMTInt(CFSTR("TrackpadTwoFingerDoubleTapGesture"), _cfg.enableSmartZoom ? 1 : 0);
-    CFPreferencesSynchronize(mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    auto flag = [&](CFStringRef domain, CFStringRef key, bool before, bool after) {
+        if (before != after) write(domain, key, after ? kCFBooleanTrue : kCFBooleanFalse);
+    };
+    auto gesture = [&](CFStringRef key, bool before, bool after, int enabledValue) {
+        if (before != after) write(mt, key, (__bridge CFNumberRef)@(after ? enabledValue : 0));
+    };
 
-    CFPreferencesSetValue(CFSTR("FourFingerDoubleTapToggle"), _cfg.enableFourFingerToggle ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("FourFingerToggleSingleTap"), _cfg.fourFingerSingleTapToggle ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("EdgePalmRejection"), _cfg.enableEdgeFilter ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("AutoRotateEnable"), _cfg.autoRotateEnable ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("RotationLocked"), _cfg.rotationLocked ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("DynamicVolumeKeys"), _cfg.dynamicVolumeKeys ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("RotationAnimation"), _rotationAnimation ? kCFBooleanTrue : kCFBooleanFalse,
-                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    flag(global, CFSTR("com.apple.swipescrolldirection"), old.naturalScroll, _cfg.naturalScroll);
+    flag(global, CFSTR("AppleEnableSwipeNavigateWithScrolls"), old.enableSwipeNav, _cfg.enableSwipeNav);
+    const bool tracking = old.gainNum != _cfg.gainNum || old.gainDen != _cfg.gainDen;
+    const bool scrolling = old.scrollStepPx != _cfg.scrollStepPx;
+    if (tracking) {
+        double scale = opd2515_touch::gainQ4ToMacosTrackingScale(opd2515_touch::encodeGainQ4(_cfg));
+        write(global, CFSTR("com.apple.trackpad.scaling"), (__bridge CFNumberRef)@(scale));
+    }
+    if (scrolling) {
+        double scale = opd2515_touch::scrollStepPxToMacosScrollScale((uint8_t)_cfg.scrollStepPx);
+        write(global, CFSTR("com.apple.trackpad.scrolling"), (__bridge CFNumberRef)@(scale));
+    }
 
-    NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
-    [dnc postNotificationName:@"SwipeScrollDirectionDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"TrackingDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"TapBehaviorDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"com.apple.AppleMultitouchTrackpadDomainDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"3FVertSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"3FHorizSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"4FVertSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"4FHorizSwipeDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
-    [dnc postNotificationName:@"AppleEnableSwipeNavigateWithScrollsDidChangeNotification" object:nil userInfo:nil deliverImmediately:YES];
+    flag(mt, CFSTR("TrackpadRightClick"), old.enableTwoFingerRightClick, _cfg.enableTwoFingerRightClick);
+    flag(app, CFSTR("VirtualTrackpadTapDrag"), old.enableTapDrag, _cfg.enableTapDrag);
+    flag(mt, CFSTR("DragLock"), old.enableDragLock, _cfg.enableDragLock);
+    flag(mt, CFSTR("TrackpadMomentumScroll"), old.enableInertiaScroll, _cfg.enableInertiaScroll);
+    flag(mt, CFSTR("TrackpadThreeFingerDrag"), old.enableThreeFingerDrag, _cfg.enableThreeFingerDrag);
+    flag(mt, CFSTR("TrackpadPinch"), old.enableTwoFingerPinch, _cfg.enableTwoFingerPinch);
+    gesture(CFSTR("TrackpadThreeFingerTapGesture"), old.enableThreeFingerLookup, _cfg.enableThreeFingerLookup, 2);
+    if (old.cornerSecondaryClick != _cfg.cornerSecondaryClick) {
+        write(mt, CFSTR("TrackpadCornerSecondaryClick"), (__bridge CFNumberRef)@((int)_cfg.cornerSecondaryClick));
+    }
+    gesture(CFSTR("TrackpadThreeFingerVertSwipeGesture"), old.enableThreeFingerVert, _cfg.enableThreeFingerVert, 2);
+    gesture(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), old.enableThreeFingerHoriz, _cfg.enableThreeFingerHoriz, 2);
+    gesture(CFSTR("TrackpadFourFingerVertSwipeGesture"), old.enableFourFingerVert, _cfg.enableFourFingerVert, 2);
+    gesture(CFSTR("TrackpadFourFingerHorizSwipeGesture"), old.enableFourFingerHoriz, _cfg.enableFourFingerHoriz, 2);
+    gesture(CFSTR("TrackpadTwoFingerFromRightEdgeSwipeGesture"), old.enableRightEdgeNotif, _cfg.enableRightEdgeNotif, 3);
+    gesture(CFSTR("TrackpadTwoFingerDoubleTapGesture"), old.enableSmartZoom, _cfg.enableSmartZoom, 1);
+    if (old.enableShowDesktopPinch != _cfg.enableShowDesktopPinch) {
+        // Preserve the machine's four/five-finger preference layout. When
+        // neither key exists, use the four-finger key for the first edit.
+        CFStringRef key4 = CFSTR("TrackpadFourFingerPinchGesture");
+        CFStringRef key5 = CFSTR("TrackpadFiveFingerPinchGesture");
+        const int v4 = readCurrentIntPref(key4, mt, -1);
+        const int v5 = readCurrentIntPref(key5, mt, -1);
+        if (v4 >= 0 || v5 < 0) gesture(key4, v4 < 0 || v4 > 0, _cfg.enableShowDesktopPinch, 2);
+        if (v5 >= 0) gesture(key5, v5 > 0, _cfg.enableShowDesktopPinch, 2);
+    }
 
-    __weak __typeof__(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        OPDTouchBridge *s = weakSelf;
-        if (s) s->_suppressPrefLoop = NO;
-    });
+    flag(app, CFSTR("FourFingerDoubleTapToggle"), old.enableFourFingerToggle, _cfg.enableFourFingerToggle);
+    flag(app, CFSTR("FourFingerToggleSingleTap"), old.fourFingerSingleTapToggle, _cfg.fourFingerSingleTapToggle);
+    flag(app, CFSTR("EdgePalmRejection"), old.enableEdgeFilter, _cfg.enableEdgeFilter);
+    flag(app, CFSTR("AutoRotateEnable"), old.autoRotateEnable, _cfg.autoRotateEnable);
+    flag(app, CFSTR("RotationLocked"), old.rotationLocked, _cfg.rotationLocked);
+    flag(app, CFSTR("DynamicVolumeKeys"), old.dynamicVolumeKeys, _cfg.dynamicVolumeKeys);
+    flag(app, CFSTR("RotationAnimation"), _savedPrefAnimation, _rotationAnimation);
+
+    if (wroteApp) CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (wroteMT) CFPreferencesSynchronize(mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (wroteGlobal) CFPreferencesSynchronize(global, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (wroteMT || wroteGlobal) {
+        _suppressPrefLoop = YES;
+        if (old.naturalScroll != _cfg.naturalScroll) [self postTrackpadPreferenceNotification:@"SwipeScrollDirectionDidChangeNotification"];
+        if (tracking || scrolling) [self postTrackpadPreferenceNotification:@"TrackingDidChangeNotification"];
+        if (old.enableSwipeNav != _cfg.enableSwipeNav) [self postTrackpadPreferenceNotification:@"AppleEnableSwipeNavigateWithScrollsDidChangeNotification"];
+        if (old.enableTwoFingerRightClick != _cfg.enableTwoFingerRightClick ||
+            old.enableDragLock != _cfg.enableDragLock || old.cornerSecondaryClick != _cfg.cornerSecondaryClick)
+            [self postTrackpadPreferenceNotification:@"TapBehaviorDidChangeNotification"];
+        if (old.enableThreeFingerVert != _cfg.enableThreeFingerVert) [self postTrackpadPreferenceNotification:@"3FVertSwipeDidChangeNotification"];
+        if (old.enableThreeFingerHoriz != _cfg.enableThreeFingerHoriz) [self postTrackpadPreferenceNotification:@"3FHorizSwipeDidChangeNotification"];
+        if (old.enableFourFingerVert != _cfg.enableFourFingerVert) [self postTrackpadPreferenceNotification:@"4FVertSwipeDidChangeNotification"];
+        if (old.enableFourFingerHoriz != _cfg.enableFourFingerHoriz) [self postTrackpadPreferenceNotification:@"4FHorizSwipeDidChangeNotification"];
+        if (wroteMT) [self postTrackpadPreferenceNotification:@"com.apple.AppleMultitouchTrackpadDomainDidChangeNotification"];
+        _suppressPrefLoop = NO;
+    }
+    _savedPrefCfg = _cfg;
+    _savedPrefAnimation = _rotationAnimation;
 }
 
 - (void)setupDistributedNotifications {
@@ -1411,6 +1874,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     for (NSString *name in sysNotifs) {
         [dnc addObserver:self selector:@selector(onMacOSTrackpadPrefChanged:) name:name object:nil];
     }
+    [dnc addObserver:self selector:@selector(onDirectTouchSleep:) name:@"com.apple.screenIsLocked" object:nil];
+    [dnc addObserver:self selector:@selector(onDirectTouchWake:) name:@"com.apple.screenIsUnlocked" object:nil];
     [dnc addObserver:self selector:@selector(onExternalSetMode:) name:kNotifSetMode object:nil];
     [dnc addObserver:self selector:@selector(onExternalTogglePanel:) name:kNotifTogglePanel object:nil];
     [dnc addObserver:self selector:@selector(onExternalSetRotation:) name:kNotifSetRotation object:nil];
@@ -1436,12 +1901,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if ([obj isEqualToString:@"trackpad"] || [obj isEqualToString:@"4"]) target = opd2515_touch::kModeTrackpad;
     else if ([obj isEqualToString:@"touch"] || [obj isEqualToString:@"1"]) target = opd2515_touch::kModeTouch;
     else if ([obj isEqualToString:@"mouse"] || [obj isEqualToString:@"2"]) target = opd2515_touch::kModeMouse;
-    else if ([obj isEqualToString:@"toggle"]) {
-        target = (_mode == opd2515_touch::kModeTrackpad)
-                     ? opd2515_touch::kModeTouch
-                     : opd2515_touch::kModeTrackpad;
-    }
-    if (target >= 1u && target <= 4u) [self pushConfigToKernelWithMode:target];
+    else if ([obj isEqualToString:@"toggle"]) [self toggleTouchTrackpadMode];
+    if (target) [self setTouchMode:target];
 }
 
 - (void)onExternalTogglePanel:(NSNotification *)note {
@@ -1491,7 +1952,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if ([action isEqualToString:@"touch_mode"]) {
         if ([val isEqualToString:@"trackpad"]) [self setTouchMode:opd2515_touch::kModeTrackpad];
         else if ([val isEqualToString:@"mouse"]) [self setTouchMode:opd2515_touch::kModeMouse];
-        else [self setTouchMode:opd2515_touch::kModeTouch];
+        else if ([val isEqualToString:@"touch"]) [self setTouchMode:opd2515_touch::kModeTouch];
+        else return;
     } else if ([action isEqualToString:@"rotation_lock"]) {
         [self setRotationLockedValue:[val isEqualToString:@"1"]];
     } else if ([action isEqualToString:@"auto_rotate"]) {
@@ -1511,12 +1973,12 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
                                         keepAwake:(BOOL)awake
                                     chargeLimitOn:(BOOL)chgOn
                                    chargeLimitPct:(int32_t)chgPct {
-    static NSString *sLastJson = nil;
-    NSString *modeName = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
-                       : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
     NSDictionary *dict = @{
         @"publisherPID": @(getpid()),
-        @"touchMode": modeName,
+        @"hidConnected": @(_hidConnected),
+        @"gestureNotifications": @(_interestNotif != 0),
+        @"keyboardReportError": @(_keyboardError),
+        @"touchMode": touchModeName(_mode),
         @"keyboardVisible": @(kbdVis),
         @"rotationLocked": @(_cfg.rotationLocked),
         @"rotationDeg": @(_displayRotDeg),
@@ -1529,22 +1991,38 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         @"chargeLimitOn": @(chgOn),
         @"chargeLimitPct": @(chgPct > 0 ? chgPct : 80),
     };
+    if ([_lastPublishedControls isEqualToDictionary:dict]) return;
+    BOOL angleOnly = NO;
+    if (_lastPublishedControls && ![_lastPublishedControls[@"rotationDeg"] isEqual:dict[@"rotationDeg"]]) {
+        NSMutableDictionary *previous = [_lastPublishedControls mutableCopy];
+        previous[@"rotationDeg"] = dict[@"rotationDeg"];
+        angleOnly = [previous isEqualToDictionary:dict];
+    }
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingSortedKeys error:nil];
     if (!data) return;
-    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (sLastJson && [sLastJson isEqualToString:json]) return;
     if (![data writeToFile:kControlStatePath options:NSDataWritingAtomic error:nil]) return;
-    sLastJson = json;
-    opd_reload_control_center();
+    _lastPublishedControls = dict;
+    opd_reload_control_center(angleOnly);
+}
+
+- (BOOL)desktopInputReadyForPoll {
+    if (!_bridgeRunning || !isSessionOnConsole()) return NO;
+    if (_awaitingConsoleWake) [self resumeDesktopInput];
+    return !_keyboardAsleep;
 }
 
 - (void)pollKernelModeAndPrefsLight {
-    if (!isSessionOnConsole()) return;
-    [self updateOrientationTimer];
+    if (![self desktopInputReadyForPoll]) {
+        if (_orientationTimer) [self updateOrientationTimerForPanel:0];
+        return;
+    }
+    [self reconnectIOKitIfNeeded];
+    CGDirectDisplayID panel = OPDPanelDisplayID();
+    [self updateOrientationTimerForPanel:panel];
     [self refreshHardwareKeyboard];
     [self checkKernelGestureAction];
-    int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    int32_t nowDeg = panel ? readCurrentDisplayRotationDeg(panel) : _displayRotDeg;
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(panel);
     BOOL dispChanged = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
     if (nowDeg != _displayRotDeg) {
         _displayRotDeg = nowDeg;
@@ -1558,16 +2036,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if (dispChanged) {
         [self syncDisplayStateToUnlockDaemon];
     }
-    uint32_t m = _mode, s = _modeSeq;
-    if ([self readKernelModeFromIORegistry:&m seq:&s]) {
-        if (m != _mode || (s != _modeSeq && _modeSeq != 0)) {
-            _mode = m;
-            _modeSeq = s;
-            [self writeSharedModeState];
-            [self notifyStateChanged];
-            [self notifyModeSwitched:_mode];
-        }
-    }
+    [self syncPublishedMode];
     if (!_suppressPrefLoop && [self loadMacOSTrackpadPreferencesIntoCfg]) {
         [self pushConfigToKernelWithMode:0];
         [self notifyStateChanged];
@@ -1575,8 +2044,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 }
 
 - (void)writeSharedModeState {
-    NSString *name = (_mode == opd2515_touch::kModeTrackpad) ? @"trackpad"
-                   : (_mode == opd2515_touch::kModeMouse ? @"mouse" : @"touch");
+    NSString *name = touchModeName(_mode);
     [name writeToFile:kStateFilePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     CFStringRef app = (__bridge CFStringRef)kDomainApp;
@@ -1591,3 +2059,5 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 }
 
 @end
+
+NS_ASSUME_NONNULL_END

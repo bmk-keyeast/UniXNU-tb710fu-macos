@@ -51,8 +51,24 @@ static inline int tb710fu_cps_hall_mask(int raw3, int raw4)
     return (raw3 == 0 ? 1 : 0) | (raw4 == 0 ? 2 : 0);
 }
 
+/* The stock receiver displays ASK[7]..ASK[2] in human-readable order.
+ * HCI already uses the same least-significant-octet-first order as ASK.
+ * Only compare the six octets in memory. A MAC is not proof of identity. */
+static inline uint64_t tb710fu_cps_peer(const uint8_t *p)
+{
+    uint64_t peer = 0;
+    for (unsigned i = 0; i < 6; ++i) peer |= (uint64_t)p[i] << (8u * i);
+    return peer == 0xffffffffffffull ? 0 : peer;
+}
+
+static inline uint64_t tb710fu_cps_identity(const uint8_t *ask, size_t n)
+{
+    if (!ask || n < 8 || ask[0] != 0x84 || ask[1] != 1) return 0;
+    return tb710fu_cps_peer(ask + 2);
+}
+
 /* Register addresses are 16-bit big endian, register values are little endian.
- * The caller need only supply the ASK prefix. Do not retain the pen address. */
+ * A prefix identifies the command only. Verify its payload separately. */
 static inline enum tb710fu_cps_event tb710fu_cps_decode(
     uint16_t id, uint16_t irq, const uint8_t *ask, size_t bytes, struct tb710fu_cps_sample *out)
 {

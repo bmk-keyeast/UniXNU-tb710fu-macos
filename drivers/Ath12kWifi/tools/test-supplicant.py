@@ -47,7 +47,9 @@ subprocess.run([compiler, *flags, str(root / "tests/supplicant_test.c"),
 config = out / "test.conf"
 config.write_text("ap_scan=1\n")
 output = ""
-for mode in ("wpa2", "mixed", "open", "wrong", "autoselect", "boot-radio-on", "boot-radio-off"):
+for mode in ("wpa2", "mixed", "open", "wrong", "autoselect", "boot-radio-on", "boot-radio-off",
+             "late-boot", "late-wake", "cancel-pending", "boot-scan", "abort-scan", "reject-scan", "cycle-scan",
+             "named-scan"):
     try:
         result = subprocess.run([str(out / "supplicant-test"), str(config), mode], capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired as error:

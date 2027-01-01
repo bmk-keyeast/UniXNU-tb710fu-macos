@@ -4,12 +4,87 @@ Target: Lenovo TB710FU (SM8650Q-AB), macOS 27.3 `26C5035r`, XNU `12377.121.6`,
 arm64e. Subsystem: Novatek NT36532 digitizer on QUPv3 GENI SPI4, plus the PON
 power key, the PON RESIN volume-down key and the PM8550 GPIO6 volume-up key.
 
-This document records what the port is, which pinned file each hardware fact
-comes from, how it is switched on in stages, what the host tests actually
-prove, and what still has to be wired in and measured. **Nothing in this
-subsystem has run on hardware.** The archive has not even been compiled here:
-the build recipe needs the supported macOS runner with `xcrun` and the minimal
-XNU build tree. Everything below that is claimed as passing is a host claim.
+## Current keyboard and pen paths
+
+The driver keeps the physical keyboard and trackpad independent of the
+on-screen keyboard. A HID instance number selects a device in the input
+driver. A report ID selects a payload within a device.
+
+| Endpoint | Instance | Reports |
+| --- | ---: | --- |
+| Pogo keyboard | 3 | 9-byte input and Caps Lock LED output |
+| Pogo trackpad | 10 | MTCompactV7 |
+| On-screen keyboard | 11 | Product `0x0008`, report 3 for six-key rollover and report 4 for consumer controls |
+
+The screen endpoint publishes `OPD2515 Virtual Keyboard` on the device and
+its HID interfaces. This is the product string the existing desktop bridge
+excludes before counting external keyboards. The separate lock-screen
+check also recognizes the `Virtual` transport. The keyboard retains its
+own `0x17ef:0x0008` identity. With the cover detached, check that the
+screen keyboard can still open automatically.
+
+The control interface still takes Feature report 7. The screen keyboard
+has its own report buffer and worker. A failed release is retried before
+another press. Held keys expire after three seconds and inactive direct
+touch regions after six. Holding both volume keys for 1.2 seconds requests
+Accessibility Shortcuts via the screen keyboard. Disable it with
+`tb710fu-accessibility-keys=0` if needed. Sleep and intervening activity
+cancel a pending shortcut.
+
+The stylus retains its 8191 pressure maximum. Count raw contacts, accepted
+HID reports and window events separately. A successful submission to HID
+does not establish that an application saw a click.
+
+### Lenovo Tab Pen Pro
+
+**Only the Lenovo Tab Pen Pro was tested on a TB710FU.** Other pens may
+need separate support for the digitizer, advertisements, identity or battery.
+
+* The built-in NT36532 reports tip, coordinates and pressure over SPI. Set the
+  5% tip threshold before HID matching. A physical switch transition, a
+  delivered HID report and a pressure-bearing window event are different
+  measurements. The 8191 HID ceiling alone cannot select the Pro profile.
+* The desktop path tolerates small tap drift and coalesces steady samples
+  during a short press. A client using `kern.tb710fu_pen_ink` requests
+  unadjusted positions for drawing. A stroke keeps its initial mode. On the
+  desktop, `kern.tb710fu_pen_quiet=0` disables coalescing independently.
+* The CPS8601 identity report and its charge report are separate. A current
+  dock address can qualify a matching public LE advertisement and connection.
+  A recent off-dock hint cannot start automatic pairing. Neither the address
+  nor raw HCI payloads appear in the status fields below.
+* On a WCN7850 with the required feature and command support, a legacy host
+  can use extended LE discovery. The shim keeps the command family consistent
+  through advertising, scanning and initiating. The OS retains ownership of
+  pairing. Setting `kern.qbt_le_compat=0` takes effect at the next controller
+  reset. It cannot change the command family mid-session.
+
+Check `sysctl kern.tb710fu_pen_status kern.qbt_le_status`. Verify
+`tip_published=5`, compare `spi_peak` and `hid_peak`, then test a light and
+a firm stroke in the receiving window. A verified Pro client renews a
+65-second lease via `kern.tb710fu_pen_pro_link`. Check `pro_link`, `pro_ack`
+and `pro_manual` separately. The voluntary SPI override
+`kern.tb710fu_pen_profile=1` lasts until disabled or rebooted and cannot
+prove a Bluetooth connection. Check the automatic path with profile 0.
+
+Use deltas of `dock_match` and `dock_link` during a new dock search.
+Reusing an existing system connection needs no new scan or link. For a
+discovery regression, also check a legacy HID peripheral, a second pen,
+removal while connecting and recovery after controller reset.
+
+Run `python3 scripts/run-host-tests.py` for the simulated routes, retry
+cases and report formats. On a device with the matching Pogo accessory,
+check hotplug, Caps Lock, a held physical key while the screen keyboard
+types and releases, trackpad gestures, sleep and reconnect. Verify the
+Globe press and release separately on the screen keyboard. These hardware
+checks remain open. See [rear torch checks](TB710FU_CAMERA.md) for the
+light controlled through the same input driver.
+
+## Original bring-up notes
+
+The following notes describe the initial NT36532 and physical-key port.
+The archive and merge checklist below record its original host-only stage.
+For the active wiring see `board.toml`, `package/Macos27Services.cpp` and
+`scripts/build-tb710fu-input.py`.
 
 ## Deliverables
 

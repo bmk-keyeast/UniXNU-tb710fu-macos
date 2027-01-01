@@ -341,8 +341,10 @@ static void configure(struct fixture *f)
     status(f, 1);
     setup(f, 0, 9, 1, 0, 0);
     assert(!f->core.configured && !f->active[2]);
+    assert(!tb710fu_dwc3_usb_active(&f->core));
     status(f, 1);
     assert(f->core.configured && f->active[2] && f->length[2] == f->core.packet_size);
+    assert(tb710fu_dwc3_usb_active(&f->core));
 }
 
 static void test_enumeration_and_normal_host_reset(void)
@@ -364,14 +366,24 @@ static void test_enumeration_and_normal_host_reset(void)
     assert(!f.core.failed && f.starts[0] == setup_starts);
     read_request(&f, 0x0100, 0, 18, 18);
     read_request(&f, 0x0200, 0, 9, 9);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250); // 500 mA in USB2 units
     read_request(&f, 0x0200, 0, 255, 67);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250);
     assert(f.device[TB710FU_DWC3_CONTROL + 57] == 0 && f.device[TB710FU_DWC3_CONTROL + 58] == 2);
     read_request(&f, 0x0600, 0, 10, 10);
     read_request(&f, 0x0700, 0, 67, 67);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250);
     assert(f.device[TB710FU_DWC3_CONTROL + 57] == 64 && f.device[TB710FU_DWC3_CONTROL + 58] == 0);
     configure(&f);
     assert(f.core.packet_size == 512 && !f.active[3]);
     assert(f.sync_cpu && f.sync_device && !f.core.failed);
+    f.regs[0xc70c / 4] = 3u << 18; // suspended, configuration retained
+    assert(!tb710fu_dwc3_usb_active(&f.core));
+    f.regs[0xc70c / 4] = 0;
+    assert(tb710fu_dwc3_usb_active(&f.core));
+    device_event(&f, 1);
+    tb710fu_dwc3_poll(&f.core);
+    assert(!tb710fu_dwc3_usb_active(&f.core));
 }
 
 static void test_full_speed_and_bounded_control_strings(void)
@@ -384,6 +396,7 @@ static void test_full_speed_and_bounded_control_strings(void)
     connect(&f, 1);
     read_request(&f, 0x0200, 0, 255, 67);
     assert(f.device[TB710FU_DWC3_CONTROL + 57] == 64);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250);
     setup(&f, 0x80, 6, 0x0303, 0x0409, 255);
     assert(f.active[1] && f.length[1] == 62);
     complete(&f, 1, 62, 0);
@@ -891,6 +904,85 @@ static void test_event_budget_and_wrap(void){
     assert(f.core.event_position == (1600u * 4) % TB710FU_DWC3_EVENT_BYTES);
 }
 
+static void test_reclaim_polling(void)
+{
+    struct fixture f;
+    prepare(&f);
+    assert(start(&f, "TB710FUCDC001"));
+    assert(tb710fu_dwc3_yield(&f.core));
+    f.producer = 0;
+    assert(start(&f, "TB710FUCDC001"));
+    struct tb710fu_dwc3 *d = &f.core;
+    struct tb710fu_cdc_poll_state cadence = {0};
+    assert(tb710fu_cdc_poll_ms(d, &cadence, 29999, d->events, 0, 0, 1) == 0);
+    assert(tb710fu_cdc_poll_ms(d, &cadence, 30000, d->events, 0, 0, 1) == 2);
+    cadence.reclaim_deadline = 3000;
+    for (unsigned i = 0; i < 200; ++i) {
+        const uint64_t events = d->events;
+        tb710fu_dwc3_poll(d);
+        assert(!tb710fu_cdc_reclaim_active(d, events));
+        const unsigned ms = tb710fu_cdc_poll_ms(d, &cadence, i + 1, events, i * 20, 0, 1);
+        assert(ms && (i < 25 || ms == 20));
+    }
+    assert(tb710fu_cdc_poll_ms(d, &cadence, 201, d->events, 4000, 1, 1) == 2);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 1, 0) == 40);
+    assert(tb710fu_cdc_detached_ms(d, 0, d->events, 1, 1, 0) == 0);
+    assert(tb710fu_cdc_detached_ms(d, 2, d->events, 1, 1, 0) == 2);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 0, 1, 0) == 20);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 0, 0) == 20);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 1, 1) == 20);
+    uint8_t *inhibit[] = {&d->connected, &d->failed, &d->configured, &d->dtr, &d->panic_mode,
+                         &d->notification_pending, &d->pending_dtr_valid, &d->pending_address_valid,
+                         &d->pending_configuration_valid, &d->setup_pending, &d->busy[1], &d->cancel_pending[2]};
+    for (unsigned j = 0; j < sizeof(inhibit) / sizeof(inhibit[0]); ++j) {
+        *inhibit[j] = 1;
+        assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 1, 0) == 20);
+        *inhibit[j] = 0;
+    }
+    const uint64_t before = d->events;
+    device_event(&f, 3); // A link change, with SETUP still armed.
+    tb710fu_dwc3_poll(d);
+    assert(tb710fu_cdc_reclaim_active(d, before));
+    assert(tb710fu_cdc_detached_ms(d, 20, before, 1, 1, 0) == 20);
+    assert(!tb710fu_cdc_reclaim_active(d, d->events));
+    d->stale[1] = 1;
+    d->stale_until[1] = d->polls + 1;
+    assert(tb710fu_cdc_reclaim_active(d, d->events));
+    tb710fu_dwc3_poll(d);
+    assert(!tb710fu_cdc_reclaim_active(d, d->events));
+    d->cancel_pending[5] = 1;
+    assert(tb710fu_cdc_reclaim_active(d, d->events));
+    d->cancel_pending[5] = 0;
+    // EP0 can see a SETUP before CONNECT_DONE is drained.
+    setup(&f, 0x80, 6, 0x0100, 0, 18);
+    assert(!d->connected && tb710fu_cdc_reclaim_active(d, d->events));
+    cadence.reclaim_deadline = 7000;
+    assert(tb710fu_cdc_poll_ms(d, &cadence, 231, d->events, 6999, 0, 1) == 0);
+    assert(tb710fu_cdc_poll_ms(d, &cadence, 232, d->events, 7000, 0, 1) == 2);
+    complete(&f, 1, 18, 0);
+    tb710fu_dwc3_poll(d);
+    // Abandon the status phase across the deadline. No 20 ms waits until
+    // recovery has actually put the SETUP TRB back in service.
+    for (unsigned i = 0; i < 1000; ++i) {
+        assert(tb710fu_cdc_poll_ms(d, &cadence, i + 233, d->events, 7000 + i * 2, 0, 1) == 2);
+        tb710fu_dwc3_poll(d);
+    }
+    assert(!d->failed && d->ep0_recoveries == 1 && f.active[0] && f.kind[0] == 2);
+    for (unsigned i = 0; i < 40; ++i) {
+        tb710fu_dwc3_poll(d);
+        const unsigned ms = tb710fu_cdc_poll_ms(d, &cadence, 1233 + i, d->events, 9000 + i * 2, 0, 1);
+        assert(ms && (i < 35 || ms == 20));
+    }
+    setup(&f, 0x80, 6, 0x0100, 0, 18);
+    complete(&f, 1, 18, 0);
+    tb710fu_dwc3_poll(d);
+    status(&f, 0);
+    connect(&f, 0);
+    assert(tb710fu_cdc_reclaim_active(d, d->events));
+    configure(&f);
+    assert(d->configured && !d->failed);
+}
+
 static void test_host_handoff(void)
 {
     struct fixture fixture;
@@ -927,6 +1019,7 @@ static void test_host_handoff(void)
 
 int main(void)
 {
+    test_reclaim_polling();
     test_host_handoff();
     test_enumeration_and_normal_host_reset();
     test_full_speed_and_bounded_control_strings();

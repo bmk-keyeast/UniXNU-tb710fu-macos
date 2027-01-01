@@ -36,6 +36,43 @@ def helper(name, path):
     return module
 
 
+def relocate_text_rodata(obj_path):
+    """Move __TEXT,__const/__cstring/__literal*/__os_log into __DATA_CONST (490 KiB free)."""
+    data = bytearray(obj_path.read_bytes())
+    if struct.unpack_from('<I', data)[0] != 0xfeedfacf:
+        raise SystemExit(f'{obj_path}: not a 64-bit Mach-O object')
+    ncmds = struct.unpack_from('<I', data, 16)[0]
+    off = 32
+    rename_map = {
+        b'__const': b'__tb_const',
+        b'__cstring': b'__tb_cstr',
+        b'__literal4': b'__tb_lit4',
+        b'__literal8': b'__tb_lit8',
+        b'__literal16': b'__tb_lit16',
+        b'__os_log': b'__tb_oslog',
+        b'__ustring': b'__tb_ustr',
+    }
+    moved = 0
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from('<II', data, off)
+        if cmd == 0x19:
+            nsects = struct.unpack_from('<I', data, off + 64)[0]
+            for i in range(nsects):
+                s = off + 72 + i * 80
+                sect = bytes(data[s:s + 16]).rstrip(b'\0')
+                seg = bytes(data[s + 16:s + 32]).rstrip(b'\0')
+                if seg == b'__TEXT' and sect in rename_map:
+                    data[s:s + 16] = rename_map[sect].ljust(16, b'\0')
+                    data[s + 16:s + 32] = b'__DATA_CONST'.ljust(16, b'\0')
+                    flags = struct.unpack_from('<I', data, s + 64)[0]
+                    struct.pack_into('<I', data, s + 64, flags & ~0xff)
+                    moved += 1
+        off += sz
+    if moved:
+        obj_path.write_bytes(bytes(data))
+    return moved
+
+
 def defer_constructor(obj, late, init):
     data = bytearray(obj.read_bytes())
     if struct.unpack_from('<I', data)[0] != 0xfeedfacf:
@@ -453,6 +490,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (device / 'package/AppleKeyStoreHooks.cpp', []),
         (device / 'package/Tb710fuEthernet.cpp', []),
         (device / 'package/Tb710fuCpuFreq.cpp', []),
+        (device / 'package/Tb710fuSleepLpm.cpp', []),
         (device / 'package/Tb710fuWatchdog.cpp', []),
         (device / 'package/Tb710fuRpmhXnu.cpp', []),
         (device / 'package/Tb710fuIris/Tb710fuIrisPower.cpp', []),
@@ -471,11 +509,13 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (output / (path.stem + '.log')).write_text(result.stdout)
         if result.returncode:
             raise SystemExit(f'{path.name}:\n{result.stdout[-6000:]}')
+        relocate_text_rodata(obj)
         target.check_object(obj.read_bytes(), path.name)
         if path.name in ('NativeKeyStoreEvents.cpp', 'NativeAES.cpp'):
             init = '__GLOBAL__sub_I_' + path.name
             late = obj.with_suffix('.late.o')
             defer_constructor(obj, late, init)
+            relocate_text_rodata(late)
             target.check_object(late.read_bytes(), path.name + ' deferred')
             if path.name == 'NativeAES.cpp':
                 undef = subprocess.check_output(['xcrun', 'nm', '-u', str(late)], text=True)

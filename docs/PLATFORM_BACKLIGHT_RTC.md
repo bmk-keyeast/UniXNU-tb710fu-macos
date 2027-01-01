@@ -45,8 +45,14 @@ Two facts matter because they are *absences*:
   display's DCS brightness command (0x51) is not the control path, and neither is
   the PMIC's WLED block;
 - `pmk8550.dtsi` **does not declare an `rtc-offset@bc` cell**. The sheng board's
-  tree has one; this board does not. The clock therefore runs from the counter
-  alone and the store path stays behind `tb710fu-rtc-store=1`.
+  tree has one; this board does not. On live TB710FU hardware the PMK8550 RTC
+  `0x48..0x4B` counter is a free-running 1 Hz counter (observed around
+  `493487`), not Unix seconds, so it cannot be used directly as wall time.
+  XNU wake-clock catch-up uses a kernel anchor instead: the input worker records
+  `(RTC counter, calendar wall time)` while awake and `PEGetUTCTimeOfDay()`
+  returns `anchor_wall + (RTC_now - anchor_raw)` on wake (see
+  `patches/xnu/platform/0054-tb710fu-rtc-utc-provider.patch` and
+  `docs/POWER_BATTERY.md`).
 
 ## 2. How the panel is actually lit
 

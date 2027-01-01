@@ -2,6 +2,8 @@
 #include "lx_pci.h"
 #include "lx_plat.h"
 #include <net/mac80211.h>
+#include <net/regulatory.h>
+#include <linux/rtnetlink.h>
 #include "core.h"
 #include "debug.h"
 #include "nw_mhi.h"
@@ -13,6 +15,8 @@
 #include "nw_control_endpoint.h"
 #include "nw_cfg80211_control.h"
 #include "nw_scan_policy.h"
+#include "nw_region_policy.h"
+#include "nw_region_hint.h"
 #include "reg.h"
 #include "wmi.h"
 #include "pci.h"
@@ -29,6 +33,262 @@ extern unsigned int ath12k_debug_mask;
 struct nw_wifi_stats nw_wifi_stats;
 static struct ieee80211_hw *g_hw;
 static struct nw_scan_sync channel_sync;
+static void reset_channel_sync(void);
+
+/* Only the wireless worker touches the wiphy and station vdev. The sysctl
+ * exchanges a bounded request and a plain snapshot, never an AP identifier.
+ * The original v1 control is still a discovery request only. */
+static spinlock_t region_lock;
+static struct nw_region_policy region = { .status.phase = NW_REGION_OFFLINE };
+static struct nw_region_hint hint;
+static u64 latest_11d, latest_table, latest_reply, next_region_check, native_deadline;
+static u64 logged_11d, logged_table;
+static unsigned region_tables;
+static bool region_online;
+
+static u64 region_time(void) { return lx_boottime_ns() / 1000000ULL; }
+
+/* WMI event context, under base_lock. Record a single atomic sample. */
+void nw_wmi_region_learned(const u8 *code) {
+  const u64 event = (region_time() << 16) | ((unsigned)code[0] << 8) | code[1];
+  __atomic_store_n(&latest_11d, event, __ATOMIC_RELEASE);
+}
+
+/* Zero means an accepted channel table. Rejections carry the WMI status.
+ * The serial keeps two responses in the same millisecond distinct. */
+static void region_reply(unsigned code, unsigned error) {
+  u64 last = __atomic_load_n(&latest_reply, __ATOMIC_RELAXED);
+  u64 next;
+  do {
+    next = ((last >> 32) + 1) << 32 | ((u64)error << 16) | code;
+  } while (!__atomic_compare_exchange_n(&latest_reply, &last, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+void nw_wmi_region_rejected(unsigned error) {
+  region_reply(0, error >= 1 && error <= 6 ? error : 5);
+}
+
+void nw_wmi_region_table(const char *code) {
+  const u64 event = (region_time() << 16) | ((u8)code[0] << 8) | (u8)code[1];
+  __atomic_store_n(&latest_table, event, __ATOMIC_RELEASE);
+  region_reply(event & 0xffffu, 0);
+}
+
+/* Unassociated scans tear down and recreate a temporary STA vdev. Avoid
+ * immediately restarting the same offload for every such vdev after both
+ * firmware and cfg80211 have agreed. Never suppress an incoming change. */
+bool nw_wifi_recent_11d(struct ath12k *ar) {
+  struct wiphy *wiphy = ath12k_ar_to_hw(ar)->wiphy;
+  if (!g_hw || g_hw->wiphy != wiphy) return false;
+  const u64 event = __atomic_load_n(&latest_11d, __ATOMIC_ACQUIRE);
+  unsigned domain = 0;
+  rcu_read_lock();
+  const struct ieee80211_regdomain *regd = rcu_dereference(wiphy->regd);
+  if (regd) domain = ((u8)regd->alpha2[0] << 8) | (u8)regd->alpha2[1];
+  rcu_read_unlock();
+  return nw_region_recent(event, domain, region_time());
+}
+
+/* Caller holds region_lock. Use the same gate for status and writes,
+ * including startup replay before any radio capabilities are available. */
+static unsigned region_preference_caps(void) {
+  return nw_hint_caps(hint.capabilities, region.status.phase == NW_REGION_OFFLINE,
+                      IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS));
+}
+
+void nw_wifi_region_get(struct nw_region_status *out) {
+  lx_shared_spin_lock(&region_lock);
+  *out = region.status;
+  nw_hint_snapshot(out, &hint);
+  out->capabilities = region_preference_caps();
+  if (out->phase != NW_REGION_OFFLINE) {
+    const u64 now = region_time();
+    if (!hint.source)
+      out->cooldown = now < region.next_scan ? (unsigned)((region.next_scan - now + 999) / 1000) : 0;
+  }
+  lx_shared_spin_unlock(&region_lock);
+}
+
+int nw_wifi_region_prefer(unsigned code) {
+  if (code > 0x1ffffu) return -EINVAL;
+  lx_shared_spin_lock(&region_lock);
+  int err = nw_hint_set(&hint, code & 0xffffu, code >> 16, region_preference_caps());
+  if (!err) {
+    nw_region_submit(&region, 0, 0);
+    region.automatic_done = 0;
+  }
+  lx_shared_spin_unlock(&region_lock);
+  return err;
+}
+
+int nw_wifi_region_request(unsigned code) {
+  lx_shared_spin_lock(&region_lock);
+  int err = hint.preference || hint.phase == NW_REGION_WAITING ? -EBUSY :
+            region.status.phase == NW_REGION_OFFLINE ? -ENETDOWN :
+            nw_region_submit(&region, code, region_time());
+  lx_shared_spin_unlock(&region_lock);
+  return err;
+}
+
+static void region_reset(void) {
+  lx_shared_spin_lock(&region_lock);
+  memset(&region, 0, sizeof(region));
+  region.status.phase = NW_REGION_OFFLINE;
+  nw_hint_reset(&hint);
+  lx_shared_spin_unlock(&region_lock);
+  __atomic_store_n(&latest_11d, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&latest_table, 0, __ATOMIC_RELEASE);
+  next_region_check = native_deadline = 0;
+  region_online = false;
+}
+
+/* Called with RTNL and wiphy locked on the wireless executor. The native
+ * self-managed notifier takes the wiphy lock itself. Never invoke it from
+ * the sysctl thread or while holding region_lock. */
+static void send_region(struct ath12k *ar, struct wiphy *wiphy, unsigned target, bool manual) {
+  if (manual) {
+    struct regulatory_request req = {0};
+    req.initiator = NL80211_REGDOM_SET_BY_USER;
+    req.user_reg_hint_type = NL80211_USER_REG_HINT_USER;
+    req.alpha2[0] = target >> 8;
+    req.alpha2[1] = target & 255;
+    wiphy_unlock(wiphy);
+    wiphy->reg_notifier(wiphy, &req);
+    wiphy_lock(wiphy);
+  } else {
+    /* For genuine Country IEs ask the radio for its own table. Do not
+     * synthesize a firmware event, assign regd, or reuse AP power values. */
+    struct wmi_set_current_country_arg arg = {0};
+    arg.alpha2[0] = target >> 8;
+    arg.alpha2[1] = target & 255;
+    ar->ah->regd_updated = false;
+    reinit_completion(&ar->regd_update_completed);
+    if (ath12k_wmi_send_set_current_country_cmd(ar, &arg)) {
+      complete_all(&ar->regd_update_completed);
+      nw_wmi_region_rejected(6);
+    }
+  }
+}
+
+static void region_poll(void) {
+  struct ath12k_hw *ah = g_hw->priv;
+  struct wiphy *wiphy = g_hw->wiphy;
+  /* Park can be the worker's last step for the entire sleep interval.
+   * Invalidate the comparison before the rate limit, once per shutdown. */
+  if (!ah || !wiphy || !ah->num_radio || ah->state != ATH12K_HW_STATE_ON) {
+    if (region_online) region_reset();
+    return;
+  }
+  const u64 now = region_time();
+  const unsigned tables = __atomic_load_n(&nw_wifi_stats.tables, __ATOMIC_ACQUIRE);
+  if (now < next_region_check && region_tables == tables) return;
+  region_online = true;
+  next_region_check = now + 500;
+  region_tables = tables;
+  rtnl_lock();
+  wiphy_lock(wiphy);
+  struct ath12k *ar = ath12k_ah_to_ar(ah, 0);
+  if (!ar || !ar->ab || ah->state != ATH12K_HW_STATE_ON) {
+    region_reset();
+    goto done;
+  }
+  const unsigned domain = nw_mainline_refresh_channels(wiphy);
+  const u64 event = __atomic_load_n(&latest_11d, __ATOMIC_ACQUIRE);
+  const u64 table = __atomic_load_n(&latest_table, __ATOMIC_ACQUIRE);
+  if (event != logged_11d || table != logged_table) {
+    lx_log(6, "wifi: region events 11d=%04x at=%llu rules=%04x at=%llu applied=%04x",
+           (unsigned)(event & 0xffff), (unsigned long long)(event >> 16),
+           (unsigned)(table & 0xffff), (unsigned long long)(table >> 16), domain);
+    logged_11d = event;
+    logged_table = table;
+  }
+  struct nw_wifi_status wifi;
+  nw_wifi_status_get(&wifi);
+  const bool single = ah->num_radio == 1;
+  const bool native = single && test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ar->ab->wmi_ab.svc_map);
+  const bool current = single && ar->ab->hw_params->current_cc_support;
+  const bool user = current && wiphy->reg_notifier &&
+                    (wiphy->regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED) &&
+                    IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS);
+  const unsigned caps = (current ? NW_CAP_CURRENT : 0) | (user ? NW_CAP_MANUAL : 0) |
+                        (native ? NW_CAP_11D : 0);
+  /* An offloaded scan can already be IDLE while a native country
+   * transaction is queued or waiting. Serialize with that path. Bound the
+   * grace period for a missing WMI reply; never mark a native request done. */
+  const bool native_work = work_pending(&ar->ab->update_11d_work) ||
+                           work_pending(&ar->regd_update_work) ||
+                           work_pending(&ar->regd_channel_update_work) ||
+                           nw_mainline_country_pending(wiphy);
+  if (native_work || completion_done(&ar->regd_update_completed))
+    native_deadline = 0;
+  else if (!native_deadline)
+    native_deadline = now + 12000;
+  const bool ready = !native_work && (!native_deadline || now >= native_deadline) &&
+                     (wifi.state == NW_STA_IDLE || wifi.state == NW_STA_UP) &&
+                     !nw_wifi_scan_pending() && !nw_wifi_disconnect_pending() &&
+                     ar->scan.state == ATH12K_SCAN_IDLE && ar->state_11d == ATH12K_11D_IDLE;
+  const unsigned observed = nw_mainline_country_evidence();
+  const u64 reply = __atomic_load_n(&latest_reply, __ATOMIC_ACQUIRE);
+  lx_shared_spin_lock(&region_lock);
+  struct nw_region_status old = region.status;
+  nw_hint_snapshot(&old, &hint);
+  region.status.linked = wifi.state == NW_STA_UP;
+  region.status.last_table = table & 0xffffu;
+  const int action = nw_hint_step(&hint, now, domain, observed, caps, ready, reply);
+  const bool can_scan = ready && wifi.state == NW_STA_IDLE && !hint.preference &&
+                        hint.phase != NW_REGION_WAITING && hint.phase != NW_REGION_QUEUED &&
+                        action == NW_HINT_IDLE;
+  const bool start = nw_region_step(&region, now, domain, event & 0xffff, native, can_scan);
+  nw_region_channels(&region.status, &wifi);
+  struct nw_region_status current_status = region.status;
+  nw_hint_snapshot(&current_status, &hint);
+  lx_shared_spin_unlock(&region_lock);
+
+  if (action == NW_HINT_RELEASE || (old.phase == NW_REGION_WAITING &&
+      (current_status.phase == NW_REGION_TIMEOUT || current_status.phase == NW_REGION_FAILED ||
+       current_status.phase == NW_REGION_CONFLICT))) {
+    /* Never leave discovery disabled or replay a failed manual setting. */
+    if (ar->regdom_set_by_user || action == NW_HINT_RELEASE) {
+      ar->regdom_set_by_user = false;
+      memset(ar->alpha2, 0, sizeof(ar->alpha2));
+    }
+    if (current_status.phase == NW_REGION_TIMEOUT && !native_work)
+      complete_all(&ar->regd_update_completed);
+  }
+  if (action == NW_HINT_SEND) {
+    lx_log(6, "wifi: region request source=%u code=%04x", current_status.source, current_status.target);
+    native_deadline = now + 12000;
+    send_region(ar, wiphy, current_status.target, current_status.source == NW_HINT_MANUAL);
+  } else if (current_status.phase == NW_REGION_CONFIRMED && old.phase == NW_REGION_WAITING &&
+             current_status.target && current_status.target == domain) {
+    ar->alpha2[0] = domain >> 8;
+    ar->alpha2[1] = domain & 255;
+    reset_channel_sync();
+  }
+
+  if (memcmp(&old, &current_status, sizeof(old))) {
+    lx_log(6, "wifi: region preference=%04x evidence=%04x source=%u reject=%u caps=%u",
+           current_status.preference, current_status.observed, current_status.source,
+           current_status.rejection, current_status.capabilities);
+    lx_log(6, "wifi: region raw=%04x 11d=%04x requested=%04x phase=%u active5=%u passive5=%u upper=%02x",
+           domain, (unsigned)(event & 0xffff), current_status.requested, current_status.phase,
+           current_status.active5, current_status.passive5, current_status.upper_mask);
+  }
+  if (start) {
+    /* Use the native idle STA path. It owns vdev creation, completion and
+     * teardown. Never start a second 11d cycle on an associated interface. */
+    const int err = nw_wifi_menu_scan(NULL, 0);
+    lx_log(err ? 4 : 6, "wifi: region discovery rc=%d", err);
+    if (err) {
+      lx_shared_spin_lock(&region_lock);
+      if (region.status.phase == NW_REGION_WAITING) region.status.phase = NW_REGION_FAILED;
+      lx_shared_spin_unlock(&region_lock);
+    }
+  }
+done:
+  wiphy_unlock(wiphy);
+  rtnl_unlock();
+}
 
 /* These callbacks also run under the ath12k data lock. Never allocate,
  * print or take a second lock in the scan event and management RX paths. */
@@ -69,8 +329,9 @@ void nw_wmi_discovery_rx(unsigned mhz) {
 
 void nw_wmi_scan_result(unsigned radio, const u32 *mhz, unsigned count, int result) {
   const struct nw_scan_list_info info = nw_scan_list_info_get(mhz, count);
-  lx_log(6, "wifi: wmi scan pdev=%u channels=%u five=%u ch157=%u rc=%d seq=%u",
-         radio, count, info.band5, info.ch157, result, count_one(&nw_wifi_stats.attempts));
+  lx_log(6, "wifi: wmi scan pdev=%u channels=%u five=%u ch157=%u rc=%d seq=%u first_mhz=%u",
+         radio, count, info.band5, info.ch157, result, count_one(&nw_wifi_stats.attempts),
+         count && mhz ? mhz[0] : 0);
 }
 
 static void reset_channel_sync(void) {
@@ -100,6 +361,7 @@ static int sync_radio_channels(struct wiphy *wiphy) {
 }
 
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) {
+  region_reset();
   g_hw = hw;
   reset_channel_sync();
   nw_cfg80211_set_reg_hooks(sync_radio_channels, reset_channel_sync);
@@ -370,6 +632,7 @@ static void receive_report(void) {
  * lx_pump's own result is no guide, every handler is offered a look on each call. */
 int nw_wifi_step(void) {
   static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
+  if (g_hw) region_poll();
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + 1000;
@@ -379,6 +642,7 @@ int nw_wifi_step(void) {
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
   return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
 void nw_wifi_stop(void) {
+  region_reset();
   nw_mainline_shutdown(); nw_wifi_control_shutdown();
   nw_cfg80211_set_reg_hooks(NULL, NULL);
   reset_channel_sync();

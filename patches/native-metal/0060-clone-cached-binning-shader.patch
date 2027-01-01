@@ -1,0 +1,24 @@
+Subject: [TB710FU] Retain the position-only shader in compiled function clones
+Origin-Commit: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+Upstream-Ref: UniXNU/NativeMetal@7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+
+The AIR-enabled specialization cache hands out complete function clones.
+Preserve the cached vertex shader and its compile-attempt bit together
+under the lock used by both binning pipeline builders. The original
+test_library_specialized_function_cache checks every compiled ivar.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -23208,6 +23208,11 @@
+         fn->_airReflectionArguments = src->_airReflectionArguments;
+         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
+         fn->_airStageInputAttributes = src->_airStageInputAttributes;
++#if NM_V2_HAS_AIR_COMPILER
++        // Take the same locked snapshot as the depth and color pipelines.
++        fn->_binningVariant = src->_binningVariant;
++        fn->_binningVariantAttempted = src->_binningVariantAttempted;
++#endif
+     }
+     fn->_ir3Bytecode = src->_ir3Bytecode;
+     fn->_immWordsData = src->_immWordsData;

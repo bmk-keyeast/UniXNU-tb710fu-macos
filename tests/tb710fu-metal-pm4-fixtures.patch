@@ -1,0 +1,84 @@
+Subject: [TB710FU] Exercise both CopyBuf paths, both A740 cache events and UBWC GMEM
+Upstream-Ref: UniXNU/NativeMetal@7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+
+Apply only to the host fixture copy. Keep the original decode checks and
+also require the 32-byte CP_MEMCPY and shader-only CACHE_CLEAN paths.
+Do not change any runtime option or production input.
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -373,6 +373,31 @@
+         rels.push_back(NmRelocEntry{8, 6, 0, ress[6].gpu_addr.va, 2, 0});
+     }
+
++    // Keep both sides of the 32-byte CopyBuf threshold in the decoded stream.
++    // The original 32-byte copy now selects CP_MEMCPY on this board.
++    {
++        NmCommandRecord small = cmds[4];
++        small.inline_args[0] += 32;
++        small.inline_args[1] += 32;
++        small.inline_args[2] = 16;
++        cmds.push_back(small);
++        rels.push_back(NmRelocEntry{9, 2, 32, ress[2].gpu_addr.va + 32, 1, 0});
++        rels.push_back(NmRelocEntry{9, 3, 32, ress[3].gpu_addr.va + 32, 2, 0});
++    }
++    // The first dispatch only needs CACHE_CLEAN. Exercise a second barrier
++    // with both a shader write and a CP memory write pending (CACHE_FLUSH7).
++    {
++        const NmCommandRecord bind = cmds[0];
++        const NmCommandRecord dispatch = cmds[1];
++        NmCommandRecord fill = cmds[3];
++        fill.inline_args[0] += 128; // Keep the CP write disjoint from the earlier copies.
++        const NmCommandRecord barrier = cmds[2];
++        cmds.insert(cmds.end(), {bind, dispatch, fill, barrier});
++        rels.push_back(NmRelocEntry{10, 0, 0x80, ress[0].gpu_addr.va + 0x80, 4, 0});
++        rels.push_back(NmRelocEntry{11, 1, 0, ress[1].gpu_addr.va, 1, 0});
++        rels.push_back(NmRelocEntry{12, 2, 128, ress[2].gpu_addr.va + 128, 2, 0});
++    }
++
+     NmFenceDependency sig{};
+     sig.token.backend_kind = NM_BACKEND_LINUX_MSM;
+     sig.token.ctx_id = 1;
+@@ -388,7 +413,7 @@
+     assert(res.segment_count == 1);
+     assert(res.word_count > 60);
+     assert(res.bo_ref_count == 8);
+-    assert(res.reloc_count == 11);
++    assert(res.reloc_count == 16);
+     assert(res.fence_count == 1);
+
+     if (rd_out_path) {
+@@ -2551,6 +2576,9 @@
+     auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
+     NmPm4SegmentedResult res{};
+     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
++    // Exercise the UBWC GMEM load/store requested by this fixture even when
++    // the default single-sample policy would choose system memory.
++    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
+     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+     if (rd_ubwc_path) {
+--- a/tools/run_cpp_tests.py
++++ b/tools/run_cpp_tests.py
+@@ -155,9 +155,11 @@
+             "SP_CS_NDRANGE_7",
+             "CP_EXEC_CS",
+             "CP_EVENT_WRITE7",
++            "CACHE_CLEAN",
+             "CACHE_FLUSH7",
+             "CACHE_INVALIDATE7",
+             "CP_MEM_WRITE",
++            "CP_MEMCPY",
+             "CP_MEM_TO_MEM",
+             "RB_A2D_BLT_CNTL",
+             "SP_A2D_OUTPUT_INFO",
+@@ -685,4 +687,9 @@
+
+
+ if __name__ == "__main__":
++    import argparse
++
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--cffdump", type=Path, default=GOLDEN_CFFDUMP)
++    GOLDEN_CFFDUMP = parser.parse_args().cffdump
+     raise SystemExit(main())
