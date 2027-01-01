@@ -209,6 +209,7 @@ void thread_wakeup(event_t e) { assert(e == &gTouchResume && scanout); ++touchWa
 bool gTorchBoardRestored;
 void (*tb710fu_lpm_exit_masked)();
 void tb710fu_deep_will_sleep() {}
+bool tb710fu_deep_sound_off() { return true; }
 void tb710fu_deep_restore() {}
 void tb710fu_gop_dark(bool) { assert(locked); }
 void *gKeysDevice;

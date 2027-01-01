@@ -29,7 +29,7 @@ uint32_t gPinCfg[kPins];
 bool gPinsSaved;
 
 // kern.tb710fu_sleep_parts: what else stops while the cluster is off.
-enum : int { kPartAoss = 1, kPartDisplay = 8, kPartGpu = 32 };
+enum : int { kPartAoss = 1, kPartDisplay = 8, kPartGpu = 32, kPartSound = 64 };
 int gParts;
 int gAossRc[4] = {-1, -1, -1, -1};
 uintptr_t gGcc, gDispCc, gGpuCc, gMdp;
@@ -171,7 +171,7 @@ int partsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     int v = gParts;
     const int err = sysctl_handle_int(oid, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0 || (v & ~(kPartAoss | kPartDisplay | kPartGpu))) return EINVAL;
+    if (v < 0 || (v & ~(kPartAoss | kPartDisplay | kPartGpu | kPartSound))) return EINVAL;
     if (v && !gReady) return ENXIO;
     gParts = v; // the AOSS message goes out in tb710fu_deep_will_sleep
     return 0;
@@ -209,7 +209,7 @@ int statusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 } // namespace
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_parts, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, partsSysctl, "I",
-            "TB710FU stopped while asleep: 1 AOSS holds, 8 display, 32 GPU");
+            "TB710FU stopped while asleep: 1 AOSS holds, 8 display, 32 GPU, 64 sound graph");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, statusSysctl, "A",
             "TB710FU sleep counters");
 
@@ -227,6 +227,13 @@ extern "C" void tb710fu_deep_start(void)
 }
 
 // In the blocking sleep notice, where a message to the AOSS can still wait for its answer.
+// Off by default: with the graph closed the ADSP slept 202 times in 20 s and then never answered again, so the battery
+// readings stopped until the next start (2027-01-01, merge1, AOSS holds released). Open, it stays awake.
+extern "C" bool tb710fu_deep_sound_off(void)
+{
+    return gReady && (gParts & kPartSound);
+}
+
 extern "C" void tb710fu_deep_will_sleep(void)
 {
     if (gReady && (gParts & kPartAoss)) aossRelease();

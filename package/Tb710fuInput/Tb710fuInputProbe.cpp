@@ -58,6 +58,7 @@ extern "C" uint32_t tb710fu_cdc_usb_session(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_deep_start(void);
 extern "C" void tb710fu_deep_will_sleep(void);
+extern "C" bool tb710fu_deep_sound_off(void);
 extern "C" void tb710fu_deep_prepare(bool coverClosed);
 extern "C" bool tb710fu_deep_cover_opened(void);
 extern "C" void tb710fu_deep_restore(void);
@@ -4393,7 +4394,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                 tb710fu_cdc_sleep_suspend();
         }
         if (tb710fu_a750_sleep_prepare) tb710fu_a750_sleep_prepare();
-        if (tb710fu_audio_sleep_suspend) tb710fu_audio_sleep_suspend();
+        if (tb710fu_audio_sleep_suspend && tb710fu_deep_sound_off()) tb710fu_audio_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
         if (tb710fu_lpm_before_sleep) tb710fu_lpm_before_sleep();
         tb710fu_deep_will_sleep();
