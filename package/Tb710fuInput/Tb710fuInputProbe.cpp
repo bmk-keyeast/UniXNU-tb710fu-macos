@@ -53,6 +53,7 @@ extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" const uint32_t tb710fu_deep_wake_irqs[3];
 extern "C" void tb710fu_deep_start(int ponApid);
+extern "C" void tb710fu_deep_will_sleep(void);
 extern "C" void tb710fu_deep_prepare(bool coverClosed);
 extern "C" int tb710fu_deep_wake_source(uint32_t intid);
 extern "C" void tb710fu_deep_restore(void);
@@ -2703,6 +2704,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         (void)tb710fu_backlight_power(false);
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
+        tb710fu_deep_will_sleep();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));

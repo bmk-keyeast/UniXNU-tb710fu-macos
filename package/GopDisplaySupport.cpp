@@ -2358,7 +2358,7 @@ extern "C" void tb710fu_gop_sleep_resume(void)
 /* Backlight off alone leaves the DPU fetching 3200x2136 at 120 Hz and the panel driving it.
  * hw.tb710fu_panel_dark: 1 = stop the DDR fetch, 2 = panel DCS sleep, 3 = both, 0 = neither.
  * It applies at once when the panel is already dark, so writing 0 over SSH undoes it. */
-static int gDarkMode = 0;
+static int gDarkMode = 3;
 static bool gDark, gPanelAsleep;
 static uint64_t gPanelSleepAt;
 static Tb710fuDarkFetch gDarkFetch = {};

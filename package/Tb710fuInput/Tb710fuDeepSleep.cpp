@@ -34,7 +34,9 @@ constexpr uint32_t kTcs = 0xd00u, kSleepTcs = 3u, kWakeTcs = 5u, kCommands = 16u
 
 uintptr_t gChannel, gRsc, gFrame, gStats;
 bool gReady;
-int gVotesMask;        // bit i: entry i of qcom_rpmh_votes goes to 0 while asleep
+int gVotesMask = -1;   // bit i: entry i of qcom_rpmh_votes goes to 0 while asleep; -1 kDefaultVotes
+constexpr uint32_t kMxc = 0x300a0u;
+constexpr uint32_t kDefaultVotes[] = {kMxc, 0x50004u, 0x50000u, 0x30000u, 0x30010u}; // mxc, SH0, MC0, cx, mx
 uint32_t gWakeAfter;   // seconds, for one sleep; 0 none
 uint32_t gLastProgrammed, gKeyErrors, gLastWake;
 
@@ -228,11 +230,21 @@ void displayStart()
     gDisplayStopped = false;
 }
 
+// The buses go down only together with mxc; without it the tablet resets.
+bool defaultVote(uint32_t address)
+{
+    bool listed = false, mxc = false;
+    for (const uint32_t a : kDefaultVotes) listed |= a == address;
+    for (unsigned i = 0; i < QCOM_RPMH_VOTES; ++i) mxc |= qcom_rpmh_votes[i].address == kMxc;
+    return listed && mxc;
+}
+
 bool voteSelected(unsigned i, uint32_t address)
 {
     // The display's own bus and rail only while its clocks are stopped; dropping them under it resets the tablet.
     if ((address == 0x50028u || address == 0x5002cu || address == 0x30080u) && !gDisplayStopped) return false;
     const uint32_t slave = (address >> 16) & 7u; // 3 rails (ARC), 5 buses (BCM); regulators (VRM) stay
+    if (gVotesMask < 0) return defaultVote(address);
     return (slave == 3u || slave == 5u) && i < 31u && ((gVotesMask >> i) & 1);
 }
 
@@ -282,7 +294,7 @@ int intSysctl(struct sysctl_oid *oid, void *value, int, struct sysctl_req *req)
     int v = *static_cast<int *>(value);
     const int err = sysctl_handle_int(oid, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 0) return EINVAL;
+    if (v < (value == &gVotesMask ? -1 : 0)) return EINVAL;
     *static_cast<int *>(value) = v;
     return 0;
 }
@@ -298,6 +310,15 @@ int stateSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return gReady && armcpu_sleep_psci_control(1, static_cast<uint32_t>(v)) == 0 ? 0 : ENXIO;
 }
 
+// The bootloader's own holds on the rails and the DDR; Linux gcc-sm8650.c clears the GDSC sleep votes.
+void aossRelease()
+{
+    if (gAossRc[1] == 0 || !tb710fu_aoss_qmp_send) return;
+    gAossRc[0] = tb710fu_aoss_qmp_send("{class: cx_mol, res: cx, val: off}", 1000u);
+    gAossRc[1] = tb710fu_aoss_qmp_send("{class: ddr_mol, res: ddr, val: off}", 1000u);
+    wr(gGcc + 0x52150u, 0u);
+}
+
 int partsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
     int v = gParts;
@@ -305,14 +326,7 @@ int partsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     if (err || !req->newptr) return err;
     if (v < 0 || v > 63) return EINVAL;
     if (v && (!gGcc || !gDispCc || !gGpuCc || !gMdp)) return ENXIO;
-    if ((v & kPartAoss) && gAossRc[1] != 0) {
-        // The bootloader's own holds on the rails and the DDR; Linux gcc-sm8650.c clears the GDSC sleep votes.
-        if (!tb710fu_aoss_qmp_send) return ENXIO;
-        gAossRc[0] = tb710fu_aoss_qmp_send("{class: cx_mol, res: cx, val: off}", 1000u);
-        gAossRc[1] = tb710fu_aoss_qmp_send("{class: ddr_mol, res: ddr, val: off}", 1000u);
-        wr(gGcc + 0x52150u, 0u);
-    }
-    gParts = v;
+    gParts = v; // the AOSS message goes out in tb710fu_deep_will_sleep
     return 0;
 }
 
@@ -377,7 +391,7 @@ int statusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_state, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, stateSysctl, "I",
             "TB710FU PSCI state while asleep (0 = shallow WFI)");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_votes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVotesMask, 0, intSysctl, "I",
-            "TB710FU votes dropped while asleep (bit = index in tb710fu_sleep_status)");
+            "TB710FU votes dropped while asleep (bit = index in tb710fu_sleep_status, -1 = the tested set)");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_parts, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, partsSysctl, "I",
             "TB710FU stopped while asleep: 1 AOSS holds, 2 USB clocks, 4 UFS clocks, 8 display, 16 bootloader buses, 32 GPU");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gWakeAfter, 0, intSysctl, "I",
@@ -410,7 +424,16 @@ extern "C" void tb710fu_deep_start(int ponApid)
     const IOReturn k = armcpu_spi_attach(kPmicIrq, false, unusedIrq, nullptr, &key, nullptr);
     const IOReturn t = armcpu_spi_attach(kFrameTimerIrq, false, unusedIrq, nullptr, &timer, nullptr);
     gReady = k == kIOReturnSuccess && t == kIOReturnSuccess && gKeyErrors == 0;
+    // The set that slept 16 h at 1.1 W. kern.tb710fu_sleep_state=0 goes back to the shallow sleep.
+    if (gReady && gGcc && gDispCc && gGpuCc && gMdp && armcpu_sleep_psci_control(1, 0x4100c344u) == 0)
+        gParts = kPartAoss | kPartDisplay | kPartGpu;
     printf("TB710FU sleep: deep sleep ready=%d key=%x/%x timer=%x/%x key_errors=%u\n", gReady, k, key, t, timer, gKeyErrors);
+}
+
+// In the blocking sleep notice, where a message to the AOSS can still wait for its answer.
+extern "C" void tb710fu_deep_will_sleep(void)
+{
+    if (gReady && (gParts & kPartAoss)) aossRelease();
 }
 
 // The three below run on the boot core alone with interrupts masked.
@@ -428,7 +451,9 @@ extern "C" void tb710fu_deep_prepare(bool coverClosed)
     if (gParts & kPartUfs) clocksStop(gGcc, gUfs);
     if (gParts)
         for (unsigned i = 0; i < kDomainCount; ++i) gDomainState[i] = rd(*kDomains[i].base + kDomains[i].offset);
-    if (gVotesMask || (gParts & kPartBootVotes)) programSleepVotes(true);
+    // With an external display running the display engine still reads the DDR: the buses and rails stay up.
+    const bool scanning = (gParts & kPartDisplay) && !gDisplayStopped;
+    if (!scanning && (gVotesMask || (gParts & kPartBootVotes))) programSleepVotes(true);
 }
 
 // 1 power key, 2 timer, 3 cover opened, 0 none of them.
