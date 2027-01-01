@@ -15,6 +15,7 @@ extern "C" void tb710fu_a750_wake(void);
 extern "C" const char *tb710fu_a750_sleep_report(void);
 extern "C" bool tb710fu_a750_asleep(void);
 extern "C" int tb710fu_smem_words(uint16_t remote, uint16_t item, uint32_t *out, unsigned words) __attribute__((weak_import));
+extern "C" int tb710fu_adsp_line(char *out, size_t bytes) __attribute__((weak_import));
 
 namespace {
 
@@ -200,6 +201,11 @@ int statusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         if (rc) add("%s: rc=%d\n", p.name, rc);
         else add("%s: count=%u ms=%llu in=%llu out=%llu\n", p.name, w[1], (w[6] | (static_cast<uint64_t>(w[7]) << 32)) / 19200u,
                  (w[2] | (static_cast<uint64_t>(w[3]) << 32)) / 19200u, (w[4] | (static_cast<uint64_t>(w[5]) << 32)) / 19200u);
+    }
+    if (tb710fu_adsp_line && n < kBytes) {
+        add("dsp: ");
+        n += static_cast<size_t>(tb710fu_adsp_line(text + n, kBytes - n));
+        add("\n");
     }
     const int err = SYSCTL_OUT(req, text, (n < kBytes ? n : kBytes - 1) + 1);
     IOFreeData(text, kBytes);

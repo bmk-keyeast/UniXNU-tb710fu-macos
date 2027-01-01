@@ -453,6 +453,9 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 // ---- events ----
 uint32_t gSlave;
 bool gHandedOver;
+volatile uint64_t gFatalNs, gLastGlinkNs;  // when the DSP reported a crash, and when it last sent a message
+uint64_t nowNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
+
 void serviceSmp2p() {
     if (!gP2p.in) {
         if (volatile uint8_t *in = item(kItemIn, nullptr)) gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
@@ -462,7 +465,11 @@ void serviceSmp2p() {
     if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
     gSlave = value;
     native_tb710fu_adsp_stats[3] = (int32_t)value;
-    if ((changed & value & kFatal)) readCrashReason();
+    if ((changed & value & kFatal)) {
+        readCrashReason();
+        gFatalNs = nowNs();
+        printf("TB710FU ADSP: fatal, smp2p=%#x %s\n", value, native_tb710fu_adsp_text);
+    }
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
         vote(0, 0);  // the DSP holds its own votes now
@@ -477,7 +484,7 @@ void serviceGlink() {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
-    qcom_glink_poll(&gGlink);
+    if (qcom_glink_poll(&gGlink) > 0) gLastGlinkNs = nowNs();
     pumpSends();
     uint32_t up = 0;
     IOLockLock(gClientLock);
@@ -886,6 +893,16 @@ extern "C" IOLock *tb710fu_apps_smmu_lock(void) {
         return fresh;
     IOLockFree(fresh);
     return expected;
+}
+
+// One line for kern.tb710fu_sleep_status: is the DSP still talking, and if not, which side stopped.
+extern "C" int tb710fu_adsp_line(char *out, size_t bytes) {
+    const QcomGlinkFifo &rx = gGlink.rx, &tx = gGlink.tx;
+    const bool on = gGlinkStarted;
+    return snprintf(out, bytes, "stage=%d smp2p=%#x irq=%d glink=(broken=%u rx=%u tx=%u rxfifo=%u/%u txfifo=%u/%u last=%llums) fatal=%llums now=%llums %s",
+                    native_tb710fu_adsp_stats[0], native_tb710fu_adsp_stats[3], native_tb710fu_adsp_stats[2], gGlink.broken,
+                    gGlink.rx_messages, gGlink.tx_messages, on ? *rx.head : 0u, on ? *rx.tail : 0u, on ? *tx.head : 0u,
+                    on ? *tx.tail : 0u, gLastGlinkNs / 1000000u, gFatalNs / 1000000u, nowNs() / 1000000u, native_tb710fu_adsp_text);
 }
 
 extern "C" void tb710fu_adsp_report(void) {
