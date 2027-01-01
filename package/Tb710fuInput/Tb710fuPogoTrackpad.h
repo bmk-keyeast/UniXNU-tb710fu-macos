@@ -74,7 +74,10 @@ struct tb710fu_pogo_tp_report {
 };
 
 struct tb710fu_pogo_tp_state {
-    uint16_t active;               /* raw ids currently down */
+    uint16_t active;               /* raw ids currently shown to macOS */
+    uint16_t raw_down;             /* raw ids on the pad, shown or not */
+    uint8_t one_finger_press;      /* the button went down with at most one finger */
+    uint8_t drag_id;               /* the contact shown while the others are hidden */
     uint8_t slot_id[TB710FU_POGO_TP_RAW_IDS]; /* assigned MT slot 1..15, 0 = free */
     uint16_t last_x[TB710FU_POGO_TP_RAW_IDS];
     uint16_t last_y[TB710FU_POGO_TP_RAW_IDS];

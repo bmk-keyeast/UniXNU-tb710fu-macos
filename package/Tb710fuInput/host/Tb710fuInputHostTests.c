@@ -2874,6 +2874,62 @@ static void test_pogo_scroll_speed(void)
 #undef SCROLL
 }
 
+/* One finger holds the button, a second lands and drags: macOS sees one finger. */
+static void test_pogo_trackpad_click_drag(void)
+{
+    struct tb710fu_pogo_tp_state state;
+    struct tb710fu_pogo_tp_contact c[2];
+    struct tb710fu_pogo_tp_report r[TB710FU_POGO_TP_MAX_REPORTS];
+    const uint64_t ms = 1000000ull;
+    unsigned anchor_slot, drag_slot;
+
+    tb710fu_pogo_tp_init(&state);
+    mt2_contact(&c[0], 1u, 1u, 100u, 1800u);
+    mt2_contact(&c[1], 2u, 1u, 1500u, 900u);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 10u * ms, c, 1u, 0u, r), 1u);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 20u * ms, c, 1u, 1u, r), 1u);
+    CHECK_EQ(r[0].length, 4u + 9u);
+    anchor_slot = r[0].bytes[4 + 8] & 0x0Fu;
+
+    /* Second finger lands: it starts, the holding finger stops, button stays. */
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 30u * ms, c, 2u, 1u, r), 1u);
+    CHECK_EQ(r[0].length, 4u + 18u);
+    CHECK_EQ(r[0].bytes[1] & 1u, 1u);
+    drag_slot = r[0].bytes[4 + 8] & 0x0Fu;
+    CHECK(drag_slot != anchor_slot);
+    CHECK_EQ(r[0].bytes[4 + 3] >> 5, TB710FU_MT2_STATE_START);
+    CHECK_EQ(r[0].bytes[13 + 8] & 0x0Fu, anchor_slot);
+    CHECK_EQ(r[0].bytes[13 + 3] >> 5, TB710FU_MT2_STATE_STOP);
+
+    /* It moves: one active contact, and the frame still counts as pure motion. */
+    c[1].x = 1600u;
+    CHECK_EQ(tb710fu_pogo_tp_is_pure_move(&state, c, 2u, 1u), 1);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 40u * ms, c, 2u, 1u, r), 1u);
+    CHECK_EQ(r[0].length, 4u + 9u);
+    CHECK_EQ(r[0].bytes[4 + 8] & 0x0Fu, drag_slot);
+    CHECK_EQ(r[0].bytes[4 + 3] >> 5, TB710FU_MT2_STATE_ACTIVE);
+
+    /* It lifts and lands again for a longer drag: the button never drops. */
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 50u * ms, c, 1u, 1u, r), 1u);
+    CHECK_EQ(r[0].bytes[1] & 1u, 1u);
+    CHECK_EQ(r[0].bytes[4 + 3] >> 5, TB710FU_MT2_STATE_START);
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 60u * ms, c, 2u, 1u, r), 1u);
+    CHECK_EQ(r[0].bytes[1] & 1u, 1u);
+    CHECK_EQ(r[0].bytes[4 + 3] >> 5, TB710FU_MT2_STATE_START);
+
+    /* Button up: both fingers are shown again. */
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 70u * ms, c, 2u, 0u, r), 1u);
+    CHECK_EQ(r[0].length, 4u + 18u);
+    CHECK_EQ(r[0].bytes[1] & 1u, 0u);
+
+    /* Two fingers down before the press stay two (secondary click). */
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 80u * ms, c, 2u, 1u, r), 1u);
+    CHECK_EQ(r[0].length, 4u + 18u);
+    c[1].x = 1700u;
+    CHECK_EQ(tb710fu_pogo_tp_feed(&state, 90u * ms, c, 2u, 1u, r), 1u);
+    CHECK_EQ(r[0].length, 4u + 18u);
+}
+
 static void test_pogo_trackpad_ts21_wrap(void)
 {
     /* The 21-bit ms timestamp wraps every 0x200000 ms (~34.95 min).  A plain
@@ -2941,6 +2997,7 @@ int main(void)
     test_pogo_key_state_machine();
     test_pogo_trackpad_descriptor();
     test_pogo_trackpad_reports();
+    test_pogo_trackpad_click_drag();
     test_pogo_trackpad_ts21_wrap();
     test_pogo_trackpad_features();
     test_pogo_trackpad_curve_scale();

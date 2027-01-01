@@ -219,6 +219,40 @@ static void build_report(struct tb710fu_pogo_tp_report *report,
                                count * TB710FU_MT2_FINGER_BYTES);
 }
 
+/* Click and drag: one finger holds the button, another lands and moves.  Show
+ * macOS only the finger that landed last, so it drags like a single finger.
+ * Two fingers already down at the press stay as they are (secondary click).
+ * shortcut: follows the newest finger, not the moving one; compare movement if
+ * a resting palm ever stalls a drag.
+ * Returns the contact to show alone, or NULL to show all of them. */
+static const struct tb710fu_pogo_tp_contact *
+drag_contact(struct tb710fu_pogo_tp_state *state,
+             const struct tb710fu_pogo_tp_contact *contacts,
+             unsigned count, unsigned pressed)
+{
+    const struct tb710fu_pogo_tp_contact *newest = NULL, *shown = NULL, *first = NULL;
+    const uint16_t before = state->raw_down;
+    unsigned tips = 0u, i;
+
+    state->raw_down = 0u;
+    for (i = 0u; i < count; ++i) {
+        const uint16_t bit = (uint16_t)(1u << raw_id(&contacts[i]));
+        if (!contacts[i].tip || (state->raw_down & bit)) continue;
+        state->raw_down |= bit;
+        ++tips;
+        if (!first) first = &contacts[i];
+        if (!(before & bit)) newest = &contacts[i];
+        if (raw_id(&contacts[i]) == state->drag_id) shown = &contacts[i];
+    }
+    if (!pressed) state->one_finger_press = 0u;
+    else if (!state->last_button) state->one_finger_press = tips <= 1u;
+    if (!state->one_finger_press || tips == 0u) return NULL;
+    if (newest) shown = newest;
+    if (!shown) shown = first;
+    state->drag_id = (uint8_t)raw_id(shown);
+    return tips > 1u ? shown : NULL;
+}
+
 unsigned tb710fu_pogo_tp_feed(struct tb710fu_pogo_tp_state *state,
                               uint64_t now_ns,
                               const struct tb710fu_pogo_tp_contact *contacts,
@@ -247,6 +281,15 @@ unsigned tb710fu_pogo_tp_feed(struct tb710fu_pogo_tp_state *state,
     if (!state->started) {
         state->epoch_ns = now_ns;
         state->started = 1u;
+    }
+
+    {
+        const struct tb710fu_pogo_tp_contact *only =
+            drag_contact(state, contacts, count, pressed);
+        if (only) {
+            contacts = only;
+            count = 1u;
+        }
     }
 
     prior = state->active;
@@ -366,7 +409,7 @@ int tb710fu_pogo_tp_is_pure_move(const struct tb710fu_pogo_tp_state *state,
             tips |= (uint16_t)(1u << (contacts[i].id & 0x0Fu));
         }
     }
-    return tips == state->active &&
+    return tips == state->raw_down &&
            ((button != 0u) == (state->last_button != 0u));
 }
 
